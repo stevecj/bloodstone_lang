@@ -1,0 +1,178 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "bloodstone-test-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn compiler() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_bloodstone"))
+}
+
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn run_program(path: &Path) -> Vec<u8> {
+    let output = Command::new(path).output().unwrap();
+    assert_success(&output);
+    output.stdout
+}
+
+#[test]
+fn compiles_and_runs_string_literals() {
+    let dir = TestDir::new();
+    let source = dir.path("example.bls");
+    fs::write(
+        &source,
+        r##"println('Hello world!')
+println("quotes: \" \\ \n\t \u{1F600} \xC3\xA9")
+println('single: \' \\ \n')
+println("{} {danger} # and 😀")
+println("nul:\0end")
+println('multiple
+lines')
+"##,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert_eq!(
+        run_program(&dir.path("example")),
+        "Hello world!\nquotes: \" \\ \n\t 😀 é\nsingle: ' \\ \\n\n{} {danger} # and 😀\nnul:\0end\nmultiple\nlines\n".as_bytes()
+    );
+}
+
+#[test]
+fn round_trips_control_characters_and_unicode_through_rust() {
+    let dir = TestDir::new();
+    let source = dir.path("characters.bls");
+    let mut value: String = (0..=127).map(char::from).collect();
+    value.push_str("\u{85}\u{200d}\u{2028}\u{feff}é😀\u{10ffff}");
+    let mut program = String::from("println(\"");
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '"' | '#') {
+            program.push('\\');
+        }
+        program.push(ch);
+    }
+    program.push_str("\")");
+    fs::write(&source, program).unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    value.push('\n');
+    assert_eq!(run_program(&dir.path("characters")), value.as_bytes());
+}
+
+#[test]
+fn emits_rust_and_accepts_explicit_output() {
+    let dir = TestDir::new();
+    let source = dir.path("example.bls");
+    let executable = dir.path("custom-name");
+    fs::write(&source, include_str!("../examples/hello.bls")).unwrap();
+
+    let generated = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+    assert_success(&generated);
+    assert_eq!(
+        String::from_utf8(generated.stdout).unwrap(),
+        "fn main() {\n    println!(\"{}\", \"Hello world!\");\n}\n"
+    );
+    assert!(!dir.path("example").exists());
+    let output = compiler()
+        .arg("-o")
+        .arg(&executable)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_success(&output);
+    assert_eq!(run_program(&executable), b"Hello world!\n");
+}
+
+#[test]
+fn reports_source_and_command_line_errors() {
+    let dir = TestDir::new();
+    let source = dir.path("broken.bls");
+    fs::write(&source, "\nprintln(\"\\xff\")").unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("broken.bls:2:"), "{stderr}");
+    assert!(stderr.contains("not valid UTF-8"), "{stderr}");
+    assert!(!dir.path("broken").exists());
+
+    fs::write(&source, "println('safe')").unwrap();
+    let output = compiler()
+        .arg("-o")
+        .arg(&source)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(fs::read_to_string(&source).unwrap(), "println('safe')");
+
+    #[cfg(unix)]
+    {
+        let hard_link = dir.path("hard-link");
+        fs::hard_link(&source, &hard_link).unwrap();
+        let output = compiler()
+            .arg("-o")
+            .arg(&hard_link)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "println('safe')");
+    }
+
+    fs::write(&source, [0xff]).unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot read"));
+
+    fs::write(&source, "println('safe')").unwrap();
+    let output = compiler()
+        .env("PATH", &dir.0)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot start rustc"));
+
+    for args in [
+        vec!["--unknown"],
+        vec!["-o"],
+        vec!["missing.txt"],
+        vec!["--emit-rust", "-o", "out", "missing.bls"],
+    ] {
+        let output = compiler().args(args).output().unwrap();
+        assert!(!output.status.success());
+        assert!(!output.stderr.is_empty());
+    }
+}
