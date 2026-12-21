@@ -35,10 +35,25 @@ with newlines or semicolons. Whitespace and `#` comments are allowed between
 tokens, and strings may span multiple lines. Source files and string values
 must be valid UTF-8.
 
-An integer is a signed 64-bit value written in decimal, optionally preceded
-by `-`. Single underscores between digits are ignored, as in `1_000`.
-Literals outside the range -9,223,372,036,854,775,808 through
-9,223,372,036,854,775,807 are errors.
+Integer literals are decimal, optionally preceded by `-`. Single underscores
+between digits are ignored, as in `1_000`. An unsuffixed literal uses the
+smallest signed type that fits: `i8`, `i16`, `i32`, or `i64`. The suffix `s`
+explicitly selects the same automatic signed sizing. The suffix `u` selects
+the smallest fitting unsigned type: `u8`, `u16`, `u32`, or `u64`.
+
+Use an explicit Rust-style suffix to select a specific width, such as `42u8`
+or `-1i32`. The supported suffixes are `i8`, `i16`, `i32`, `i64`, `u8`,
+`u16`, `u32`, and `u64`. A literal outside its selected type's range, a
+negative unsigned literal, or an unsupported suffix is an error.
+
+```ruby
+127        # i8
+128        # i16
+-128s      # i8
+255u       # u8
+256u       # u16
+42i32      # i32
+```
 
 Assign variables with `name = value`; the value can be a string, an integer,
 another variable, or a method call. Names start with an ASCII letter or

@@ -135,6 +135,64 @@ println(println)
 }
 
 #[test]
+fn selects_integer_types_and_executes_all_widths() {
+    let dir = TestDir::new();
+    let source = dir.path("integer_types.bls");
+    fs::write(
+        &source,
+        r#"value = 127
+println(value.to_s())
+value = 128
+println(value)
+value = -129s
+println(value)
+value = 255u
+println(value)
+value = 256u
+println(value)
+value = 18446744073709551615u
+println(value.to_s())
+println(-32768i16)
+println(-2147483648i32)
+println(-9223372036854775808i64)
+println('types: '.concat(-128i8, ',', 1i16, ',', 1i32, ',', 1i64, ',', 255u8, ',', 1u16, ',', 1u32, ',', 1u64))
+"#,
+    )
+    .unwrap();
+    let generated = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+    assert_success(&generated);
+    let generated = String::from_utf8(generated.stdout).unwrap();
+    for expected in [
+        "let _bloodstone_0 = 127i8;",
+        "let _bloodstone_0 = 128i16;",
+        "let _bloodstone_0 = -129i16;",
+        "let _bloodstone_0 = 255u8;",
+        "let _bloodstone_0 = 256u16;",
+        "let _bloodstone_0 = 18446744073709551615u64;",
+        "-128i8",
+        "1i16",
+        "1i32",
+        "1i64",
+        "255u8",
+        "1u16",
+        "1u32",
+        "1u64",
+    ] {
+        assert!(
+            generated.contains(expected),
+            "missing {expected} in {generated}"
+        );
+    }
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert_eq!(
+        run_program(&dir.path("integer_types")),
+        b"127\n128\n-129\n255\n256\n18446744073709551615\n-32768\n\
+          -2147483648\n-9223372036854775808\ntypes: -128,1,1,1,255,1,1,1\n"
+    );
+}
+
+#[test]
 fn compiles_and_runs_string_and_integer_methods() {
     let dir = TestDir::new();
     let source = dir.path("methods.bls");
@@ -219,6 +277,10 @@ fn rejects_invalid_numbers_and_undefined_variables_before_rustc() {
         ("println(1__2)", "underscores must appear singly"),
         ("println(9223372036854775808)", "64-bit signed range"),
         ("println(-9223372036854775809)", "64-bit signed range"),
+        ("println(18446744073709551616u)", "64-bit unsigned range"),
+        ("println(128i8)", "range of i8"),
+        ("println(-0u)", "cannot be negative"),
+        ("println(1i128)", "unsupported integer suffix"),
         ("x = missing", "undefined variable 'missing'"),
     ] {
         fs::write(&source, program).unwrap();

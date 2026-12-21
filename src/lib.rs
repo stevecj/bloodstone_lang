@@ -68,10 +68,56 @@ struct Variable {
     value_type: ValueType,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntegerType {
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+impl IntegerType {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+        }
+    }
+
+    fn fits(self, value: i128) -> bool {
+        match self {
+            Self::I8 => i8::try_from(value).is_ok(),
+            Self::I16 => i16::try_from(value).is_ok(),
+            Self::I32 => i32::try_from(value).is_ok(),
+            Self::I64 => i64::try_from(value).is_ok(),
+            Self::U8 => u8::try_from(value).is_ok(),
+            Self::U16 => u16::try_from(value).is_ok(),
+            Self::U32 => u32::try_from(value).is_ok(),
+            Self::U64 => u64::try_from(value).is_ok(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IntegerLiteral {
+    value: i128,
+    integer_type: IntegerType,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Expression {
     String(String),
-    Integer(i64),
+    Integer(IntegerLiteral),
     Variable(Variable),
     Concat(Box<Expression>, Vec<Expression>),
     ToString(Box<Expression>),
@@ -94,7 +140,7 @@ impl Expression {
         match self {
             // Debug formatting produces a correctly escaped Rust string literal.
             Self::String(value) => format!("String::from({value:?})"),
-            Self::Integer(value) => format!("{value}i64"),
+            Self::Integer(value) => format!("{}{}", value.value, value.integer_type.suffix()),
             Self::Variable(variable) if variable.value_type == ValueType::String => {
                 format!("_bloodstone_{}.clone()", variable.id)
             }
@@ -336,9 +382,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn integer(&mut self) -> Result<i64, Error> {
+    fn integer(&mut self) -> Result<IntegerLiteral, Error> {
         let start = self.offset;
-        if self.peek() == Some('-') {
+        let negative = self.peek() == Some('-');
+        if negative {
             self.advance();
         }
         if !matches!(self.peek(), Some('0'..='9')) {
@@ -349,10 +396,78 @@ impl<'a> Parser<'a> {
                 return Err(self.error("underscores must appear singly between digits"));
             }
         }
-        let value = self.source[start..self.offset].replace('_', "");
-        value
-            .parse()
-            .map_err(|_| self.error("integer literal is outside the 64-bit signed range"))
+        let digits_end = self.offset;
+        while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+            self.advance();
+        }
+        let suffix = &self.source[digits_end..self.offset];
+        let (candidates, range_error): (&[IntegerType], String) = match suffix {
+            "" | "s" => (
+                &[
+                    IntegerType::I8,
+                    IntegerType::I16,
+                    IntegerType::I32,
+                    IntegerType::I64,
+                ],
+                "integer literal is outside the 64-bit signed range".into(),
+            ),
+            "u" => (
+                &[
+                    IntegerType::U8,
+                    IntegerType::U16,
+                    IntegerType::U32,
+                    IntegerType::U64,
+                ],
+                "integer literal is outside the 64-bit unsigned range".into(),
+            ),
+            "i8" => (
+                &[IntegerType::I8],
+                "integer literal is outside the range of i8".into(),
+            ),
+            "i16" => (
+                &[IntegerType::I16],
+                "integer literal is outside the range of i16".into(),
+            ),
+            "i32" => (
+                &[IntegerType::I32],
+                "integer literal is outside the range of i32".into(),
+            ),
+            "i64" => (
+                &[IntegerType::I64],
+                "integer literal is outside the range of i64".into(),
+            ),
+            "u8" => (
+                &[IntegerType::U8],
+                "integer literal is outside the range of u8".into(),
+            ),
+            "u16" => (
+                &[IntegerType::U16],
+                "integer literal is outside the range of u16".into(),
+            ),
+            "u32" => (
+                &[IntegerType::U32],
+                "integer literal is outside the range of u32".into(),
+            ),
+            "u64" => (
+                &[IntegerType::U64],
+                "integer literal is outside the range of u64".into(),
+            ),
+            _ => return Err(self.error(format!("unsupported integer suffix '{suffix}'"))),
+        };
+        if negative && suffix.starts_with('u') {
+            return Err(self.error("unsigned integer literals cannot be negative"));
+        }
+        let digits = self.source[start..digits_end].replace('_', "");
+        let value: i128 = digits.parse().map_err(|_| self.error(&range_error))?;
+        let integer_type = candidates
+            .iter()
+            .copied()
+            .find(|candidate| candidate.fits(value))
+            .ok_or_else(|| self.error(range_error))?;
+        Ok(IntegerLiteral {
+            value,
+            integer_type,
+        })
     }
 
     fn string(&mut self) -> Result<String, Error> {
@@ -511,6 +626,13 @@ mod tests {
         assert!(error.message.contains(message), "{error}");
     }
 
+    fn integer(value: i128, integer_type: IntegerType) -> Expression {
+        Expression::Integer(IntegerLiteral {
+            value,
+            integer_type,
+        })
+    }
+
     #[test]
     fn single_quoted_strings() {
         assert_eq!(
@@ -585,27 +707,54 @@ mod tests {
 
     #[test]
     fn integer_literals() {
-        assert_eq!(
-            Parser::new(
-                "println(0); println(-0); println(000_123); \
-                 println(9_223_372_036_854_775_807); \
-                 println(-9_223_372_036_854_775_808)"
-            )
-            .parse()
-            .unwrap(),
-            [
-                Statement::Print(Expression::Integer(0)),
-                Statement::Print(Expression::Integer(0)),
-                Statement::Print(Expression::Integer(123)),
-                Statement::Print(Expression::Integer(i64::MAX)),
-                Statement::Print(Expression::Integer(i64::MIN)),
-            ]
-        );
+        use IntegerType::*;
+        for (literal, value, integer_type) in [
+            ("0", 0, I8),
+            ("-0", 0, I8),
+            ("000_123", 123, I8),
+            ("127", 127, I8),
+            ("128", 128, I16),
+            ("-128", -128, I8),
+            ("-129", -129, I16),
+            ("32767s", 32767, I16),
+            ("32768s", 32768, I32),
+            ("-32768s", -32768, I16),
+            ("-32769s", -32769, I32),
+            ("2147483647", 2147483647, I32),
+            ("2147483648", 2147483648, I64),
+            ("-2147483648", -2147483648, I32),
+            ("-2147483649", -2147483649, I64),
+            ("9_223_372_036_854_775_807", i64::MAX as i128, I64),
+            ("-9_223_372_036_854_775_808", i64::MIN as i128, I64),
+            ("0u", 0, U8),
+            ("255u", 255, U8),
+            ("256u", 256, U16),
+            ("65535u", 65535, U16),
+            ("65536u", 65536, U32),
+            ("4294967295u", 4294967295, U32),
+            ("4294967296u", 4294967296, U64),
+            ("18_446_744_073_709_551_615u", u64::MAX as i128, U64),
+            ("-128i8", -128, I8),
+            ("127i8", 127, I8),
+            ("1i16", 1, I16),
+            ("1i32", 1, I32),
+            ("1i64", 1, I64),
+            ("255u8", 255, U8),
+            ("1u16", 1, U16),
+            ("1u32", 1, U32),
+            ("18446744073709551615u64", u64::MAX as i128, U64),
+        ] {
+            assert_eq!(
+                Parser::new(&format!("println({literal})")).parse().unwrap(),
+                [Statement::Print(integer(value, integer_type))],
+                "{literal}"
+            );
+        }
         assert_eq!(
             Parser::new(&format!("println({}1)", "0".repeat(100)))
                 .parse()
                 .unwrap(),
-            [Statement::Print(Expression::Integer(1))]
+            [Statement::Print(integer(1, I8))]
         );
     }
 
@@ -628,8 +777,33 @@ mod tests {
             "println(9223372036854775808)",
             "println(-9223372036854775809)",
             "println(999999999999999999999999999999999999999)",
+            "println(9223372036854775808s)",
         ] {
             rejects(source, "outside the 64-bit signed range");
+        }
+        for (source, message) in [
+            ("println(18446744073709551616u)", "64-bit unsigned range"),
+            ("println(18446744073709551616u64)", "range of u64"),
+            ("println(128i8)", "range of i8"),
+            ("println(-129i8)", "range of i8"),
+            ("println(32768i16)", "range of i16"),
+            ("println(-32769i16)", "range of i16"),
+            ("println(2147483648i32)", "range of i32"),
+            ("println(-2147483649i32)", "range of i32"),
+            ("println(9223372036854775808i64)", "range of i64"),
+            ("println(-9223372036854775809i64)", "range of i64"),
+            ("println(256u8)", "range of u8"),
+            ("println(65536u16)", "range of u16"),
+            ("println(4294967296u32)", "range of u32"),
+            ("println(-1u)", "cannot be negative"),
+            ("println(-0u8)", "cannot be negative"),
+            ("println(1i128)", "unsupported integer suffix"),
+            ("println(1u128)", "unsupported integer suffix"),
+            ("println(1s8)", "unsupported integer suffix"),
+            ("println(1u8foo)", "unsupported integer suffix"),
+            ("println(1_i8)", "underscores must appear singly"),
+        ] {
+            rejects(source, message);
         }
     }
 
@@ -642,7 +816,7 @@ mod tests {
             [
                 Statement::Assign {
                     variable: 0,
-                    value: Expression::Integer(1)
+                    value: integer(1, IntegerType::I8)
                 },
                 Statement::Assign {
                     variable: 1,
@@ -683,7 +857,7 @@ mod tests {
             [
                 Statement::Assign {
                     variable: 0,
-                    value: Expression::Integer(42),
+                    value: integer(42, IntegerType::I8),
                 },
                 Statement::Assign {
                     variable: 0,
@@ -694,7 +868,7 @@ mod tests {
                                 value_type: ValueType::Integer,
                             }
                         )))),
-                        vec![Expression::String("!".into()), Expression::Integer(-1)]
+                        vec![Expression::String("!".into()), integer(-1, IntegerType::I8)]
                     ),
                 },
                 Statement::Print(Expression::Variable(Variable {
