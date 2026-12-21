@@ -2,8 +2,8 @@
 
 Bloodstone is a small, compiled programming language. The compiler translates
 `.bls` source files into Rust and invokes `rustc` to produce native programs.
-The current language supports strings, integers, generic variables, and the
-built-in `println` function, plus string and integer methods:
+The current language supports strings, numbers, generic variables, and the
+built-in `println` function, plus string and numeric methods:
 
 ```ruby
 println('Hello world!')
@@ -55,7 +55,27 @@ negative unsigned literal, or an unsupported suffix is an error.
 42i32      # i32
 ```
 
-Assign variables with `name = value`; the value can be a string, an integer,
+Floating-point literals use decimal notation, optionally with an exponent
+and an `f32` or `f64` suffix. The default type is `f64`. As in Rust, the
+literal must start with a digit; underscores can appear after digits or
+before exponent digits, including repeated and trailing underscores.
+Values too large for their type are errors; sufficiently small values round
+to zero.
+
+```ruby
+1.          # f64
+1.25f32     # f32
+1e3         # f64
+1_2.3__4_   # f64
+```
+
+An immediately following period belongs to an unsuffixed integer literal,
+so `1.to_s()` is invalid: use `(1).to_s()` instead. A second period or a
+period after a suffix can start a method call, as in `1.0.to_s()` and
+`1i8.to_s()`. Rust-style float suffixes and exponents require digits after
+the decimal point: write `1.0f32` or `1e3`, not `1.f32` or `1.e3`.
+
+Assign variables with `name = value`; the value can be a string, a number,
 another variable, or a method call. Names start with an ASCII letter or
 underscore and continue with ASCII letters, digits, or underscores.
 Variables must be assigned before use. They are generic and can be
@@ -85,18 +105,20 @@ Strings use Ruby-style single or double quotes:
   use them are errors. Escape `#` in double-quoted strings to write a
   literal interpolation marker, for example `"\#{name}"`.
 
-`println` takes one string, integer, or variable and prints its value followed
+`println` takes one string, number, or variable and prints its value followed
 by a newline. Method-call results can also be passed to `println`.
 
 Strings have a `concat` method that returns a new string without modifying the
-receiver. It accepts any number of string or integer arguments; integers are
-converted to strings as if by their `to_s` method. Integers also provide
-`to_s()` for explicit conversion. Method calls can be nested and chained:
+receiver. It accepts any number of string or numeric arguments; numbers are
+converted to strings as if by their `to_s` method. Numbers also provide
+`to_s()` for explicit conversion. Floating-point values use Rust's debug
+format for printing and conversion: `1.0` prints as `1.0`, and scientific
+notation may be used. Method calls can be nested and chained:
 
 ```ruby
 message = 'Count: '.concat(1_000, '!')
 println(message)                  # Count: 1000!
-println(-42.to_s().concat('!'))   # -42!
+println((-42).to_s().concat('!')) # -42!
 ```
 
 ## Development

@@ -6,14 +6,16 @@ self-contained Rust program; `src/main.rs` provides the CLI and runs `rustc`.
 The generated program does not depend on the compiler at runtime.
 
 The current grammar supports generic variable assignments and built-in
-`println` calls with strings or signed and unsigned 8- to 64-bit integers.
+`println` calls with strings, fixed-width integers, or `f32`/`f64` floats.
 Integer suffixes choose explicit types or automatic signed/unsigned sizing;
-code generation emits the selected Rust type. Variables are validated in
-source order and emitted as shadowed Rust bindings so their types can change.
-Expressions include string `concat` and integer `to_s`
-method calls; string bindings are cloned when read to preserve value
-semantics. Strings have Ruby-style single- and double-quote escape rules but
-must be valid UTF-8. See README.md for supported syntax and limitations.
+unsuffixed floats default to `f64`. An immediate period after an unsuffixed
+integer starts a float, so use `(1).to_s()` instead of `1.to_s()`. Variables
+are validated in source order and emitted as shadowed Rust bindings so their
+types can change. Expressions include string `concat` and numeric `to_s`;
+float conversion and printing use Rust debug formatting. String bindings are
+cloned when read to preserve value semantics. Strings have Ruby-style single-
+and double-quote escape rules but must be valid UTF-8. See README.md for
+supported syntax and limitations.
 Parser tests exercise literals and errors; `tests/cli.rs` compiles and
 executes real programs to verify code generation and the CLI.
 

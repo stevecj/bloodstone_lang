@@ -29,7 +29,12 @@ pub fn compile(source: &str) -> Result<String, Error> {
                 ));
             }
             Statement::Print(value) => {
-                output.push_str(&format!("    println!(\"{{}}\", {});\n", value.rust()));
+                let format = if value.value_type() == ValueType::Float {
+                    "{:?}"
+                } else {
+                    "{}"
+                };
+                output.push_str(&format!("    println!(\"{format}\", {});\n", value.rust()));
             }
             Statement::Expression(value) => {
                 output.push_str(&format!("    let _ = {};\n", value.rust()));
@@ -51,6 +56,7 @@ enum Statement {
 enum ValueType {
     String,
     Integer,
+    Float,
 }
 
 impl fmt::Display for ValueType {
@@ -58,6 +64,7 @@ impl fmt::Display for ValueType {
         match self {
             Self::String => write!(f, "string"),
             Self::Integer => write!(f, "integer"),
+            Self::Float => write!(f, "float"),
         }
     }
 }
@@ -115,9 +122,16 @@ struct IntegerLiteral {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct FloatLiteral {
+    value: String,
+    suffix: &'static str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Expression {
     String(String),
     Integer(IntegerLiteral),
+    Float(FloatLiteral),
     Variable(Variable),
     Concat(Box<Expression>, Vec<Expression>),
     ToString(Box<Expression>),
@@ -128,12 +142,16 @@ impl Expression {
         match self {
             Self::String(_) | Self::Concat(..) | Self::ToString(_) => ValueType::String,
             Self::Integer(_) => ValueType::Integer,
+            Self::Float(_) => ValueType::Float,
             Self::Variable(variable) => variable.value_type,
         }
     }
 
     fn to_string_rust(&self) -> String {
-        format!("({}).to_string()", self.rust())
+        match self.value_type() {
+            ValueType::Float => format!("format!(\"{{:?}}\", {})", self.rust()),
+            _ => format!("({}).to_string()", self.rust()),
+        }
     }
 
     fn rust(&self) -> String {
@@ -141,6 +159,7 @@ impl Expression {
             // Debug formatting produces a correctly escaped Rust string literal.
             Self::String(value) => format!("String::from({value:?})"),
             Self::Integer(value) => format!("{}{}", value.value, value.integer_type.suffix()),
+            Self::Float(value) => format!("{}{}", value.value, value.suffix),
             Self::Variable(variable) if variable.value_type == ValueType::String => {
                 format!("_bloodstone_{}.clone()", variable.id)
             }
@@ -154,7 +173,7 @@ impl Expression {
                 for argument in arguments {
                     let value = match argument.value_type() {
                         ValueType::String => argument.rust(),
-                        ValueType::Integer => argument.to_string_rust(),
+                        ValueType::Integer | ValueType::Float => argument.to_string_rust(),
                     };
                     output.push_str(&format!("_bloodstone_result.push_str(&{value}); "));
                 }
@@ -339,14 +358,14 @@ impl<'a> Parser<'a> {
 
             receiver = match (receiver.value_type(), method) {
                 (ValueType::String, "concat") => Expression::Concat(Box::new(receiver), arguments),
-                (ValueType::Integer, "to_s") if arguments.is_empty() => {
+                (ValueType::Integer | ValueType::Float, "to_s") if arguments.is_empty() => {
                     Expression::ToString(Box::new(receiver))
                 }
-                (ValueType::Integer, "to_s") => {
+                (value_type @ (ValueType::Integer | ValueType::Float), "to_s") => {
                     return Err(Error {
                         line,
                         column,
-                        message: "integer method 'to_s' takes no arguments".into(),
+                        message: format!("{value_type} method 'to_s' takes no arguments"),
                     });
                 }
                 (value_type, _) => {
@@ -363,7 +382,15 @@ impl<'a> Parser<'a> {
     fn primary(&mut self) -> Result<Expression, Error> {
         match self.peek() {
             Some('\'' | '"') => Ok(Expression::String(self.string()?)),
-            Some('-' | '0'..='9') => Ok(Expression::Integer(self.integer()?)),
+            Some('-' | '0'..='9') => self.number(),
+            Some('(') => {
+                self.advance();
+                self.skip_space();
+                let value = self.expression()?;
+                self.skip_space();
+                self.expect(')')?;
+                Ok(value)
+            }
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 let line = self.line;
                 let column = self.column;
@@ -378,11 +405,13 @@ impl<'a> Parser<'a> {
                         message: format!("undefined variable '{name}'"),
                     })
             }
-            _ => Err(self.error("expected a string, integer, or variable")),
+            _ => {
+                Err(self.error("expected a string, number, variable, or parenthesized expression"))
+            }
         }
     }
 
-    fn integer(&mut self) -> Result<IntegerLiteral, Error> {
+    fn number(&mut self) -> Result<Expression, Error> {
         let start = self.offset;
         let negative = self.peek() == Some('-');
         if negative {
@@ -391,16 +420,87 @@ impl<'a> Parser<'a> {
         if !matches!(self.peek(), Some('0'..='9')) {
             return Err(self.error("expected a digit after '-'"));
         }
-        while matches!(self.peek(), Some('0'..='9' | '_')) {
-            if self.advance() == Some('_') && !matches!(self.peek(), Some('0'..='9')) {
-                return Err(self.error("underscores must appear singly between digits"));
+        self.decimal_digits();
+        let integer_end = self.offset;
+        let mut is_float = false;
+        if self.peek() == Some('.') {
+            self.advance();
+            is_float = true;
+            if matches!(self.peek(), Some('0'..='9')) {
+                self.decimal_digits();
+            } else {
+                if matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
+                    return Err(self.error(
+                        "a period after a number starts a float; use parentheses for method calls",
+                    ));
+                }
+                let value = format!("{}0", self.source[start..self.offset].replace('_', ""));
+                return self.float(value, "f64");
             }
         }
-        let digits_end = self.offset;
+        if matches!(self.peek(), Some('e' | 'E')) {
+            is_float = true;
+            self.advance();
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.advance();
+            }
+            while self.peek() == Some('_') {
+                self.advance();
+            }
+            if !matches!(self.peek(), Some('0'..='9')) {
+                return Err(self.error("expected digits in floating-point exponent"));
+            }
+            self.decimal_digits();
+        }
+        let suffix_start = self.offset;
         while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
             self.advance();
         }
-        let suffix = &self.source[digits_end..self.offset];
+        let suffix = &self.source[suffix_start..self.offset];
+        if is_float || matches!(suffix, "f32" | "f64") {
+            let value = self.source[start..suffix_start].replace('_', "");
+            return self.float(value, suffix);
+        }
+
+        let integer = &self.source[start..integer_end];
+        let digits = integer.strip_prefix('-').unwrap_or(integer);
+        if digits.ends_with('_') || digits.contains("__") {
+            return Err(self.error("underscores must appear singly between digits"));
+        }
+        self.integer(integer, suffix, negative)
+            .map(Expression::Integer)
+    }
+
+    fn decimal_digits(&mut self) {
+        while matches!(self.peek(), Some('0'..='9' | '_')) {
+            self.advance();
+        }
+    }
+
+    fn float(&self, value: String, suffix: &str) -> Result<Expression, Error> {
+        let suffix = match suffix {
+            "" | "f64" => "f64",
+            "f32" => "f32",
+            _ => return Err(self.error(format!("unsupported floating-point suffix '{suffix}'"))),
+        };
+        let finite = match suffix {
+            "f32" => value.parse::<f32>().is_ok_and(f32::is_finite),
+            _ => value.parse::<f64>().is_ok_and(f64::is_finite),
+        };
+        if !finite {
+            return Err(self.error(format!(
+                "floating-point literal is outside the range of {suffix}"
+            )));
+        }
+        Ok(Expression::Float(FloatLiteral { value, suffix }))
+    }
+
+    fn integer(
+        &self,
+        integer: &str,
+        suffix: &str,
+        negative: bool,
+    ) -> Result<IntegerLiteral, Error> {
         let (candidates, range_error): (&[IntegerType], String) = match suffix {
             "" | "s" => (
                 &[
@@ -457,7 +557,7 @@ impl<'a> Parser<'a> {
         if negative && suffix.starts_with('u') {
             return Err(self.error("unsigned integer literals cannot be negative"));
         }
-        let digits = self.source[start..digits_end].replace('_', "");
+        let digits = integer.replace('_', "");
         let value: i128 = digits.parse().map_err(|_| self.error(&range_error))?;
         let integer_type = candidates
             .iter()
@@ -768,7 +868,6 @@ mod tests {
             "println(--1)",
             "println(+1)",
             "println(1_foo)",
-            "println(1.0)",
             "println(0x10)",
         ] {
             assert!(Parser::new(source).parse().is_err(), "{source}");
@@ -883,7 +982,7 @@ mod tests {
     fn invalid_method_calls_are_errors() {
         for (source, message) in [
             (
-                "println(1.concat())",
+                "println((1).concat())",
                 "undefined method 'concat' for integer",
             ),
             ("println('x'.to_s())", "undefined method 'to_s' for string"),
@@ -891,7 +990,7 @@ mod tests {
                 "println('x'.unknown())",
                 "undefined method 'unknown' for string",
             ),
-            ("println(1.to_s(2))", "takes no arguments"),
+            ("println((1).to_s(2))", "takes no arguments"),
             (
                 "println('x'.concat(missing))",
                 "undefined variable 'missing'",
@@ -899,17 +998,89 @@ mod tests {
             ("println('x'.concat)", "expected '('"),
             (
                 "println('x'.concat(,1))",
-                "expected a string, integer, or variable",
+                "expected a string, number, variable, or parenthesized expression",
             ),
             (
                 "println('x'.concat(1,,2))",
-                "expected a string, integer, or variable",
+                "expected a string, number, variable, or parenthesized expression",
             ),
         ] {
             rejects(source, message);
         }
-        let error = compile("\nprintln(1.nope())").unwrap_err();
-        assert_eq!((error.line, error.column), (2, 11));
+        let error = compile("\nprintln((1).nope())").unwrap_err();
+        assert_eq!((error.line, error.column), (2, 13));
+    }
+
+    #[test]
+    fn floating_point_literals() {
+        for (literal, value, suffix) in [
+            ("1.", "1.0", "f64"),
+            ("-0.", "-0.0", "f64"),
+            ("1.5", "1.5", "f64"),
+            ("1.5f64", "1.5", "f64"),
+            ("1.5f32", "1.5", "f32"),
+            ("1f32", "1", "f32"),
+            ("1f64", "1", "f64"),
+            ("1e3", "1e3", "f64"),
+            ("1E+3", "1E+3", "f64"),
+            ("1.5e-2f32", "1.5e-2", "f32"),
+            ("1__2.3__4_", "12.34", "f64"),
+            ("1_2_.3_", "12.3", "f64"),
+            ("1_f32", "1", "f32"),
+            ("1e_2", "1e2", "f64"),
+            ("1.2e__3_f64", "1.2e3", "f64"),
+            ("1e-9999", "1e-9999", "f64"),
+        ] {
+            assert_eq!(
+                Parser::new(&format!("println({literal})")).parse().unwrap(),
+                [Statement::Print(Expression::Float(FloatLiteral {
+                    value: value.into(),
+                    suffix
+                }))],
+                "{literal}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_floating_point_literals() {
+        for (source, message) in [
+            ("println(1.to_s())", "use parentheses"),
+            ("println(1.f32)", "use parentheses"),
+            ("println(1._2)", "use parentheses"),
+            ("println(1e)", "expected digits in floating-point exponent"),
+            (
+                "println(1e+__)",
+                "expected digits in floating-point exponent",
+            ),
+            (
+                "println(1.0e-)",
+                "expected digits in floating-point exponent",
+            ),
+            ("println(1.0f16)", "unsupported floating-point suffix"),
+            ("println(1.0i8)", "unsupported floating-point suffix"),
+            ("println(1e9999)", "outside the range of f64"),
+            ("println(-1e9999)", "outside the range of f64"),
+            ("println(1e39f32)", "outside the range of f32"),
+        ] {
+            rejects(source, message);
+        }
+        for source in ["println(.5)", "println(+1.0)", "println(1.2.3)"] {
+            assert!(Parser::new(source).parse().is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn grouped_numbers_and_float_methods() {
+        assert!(compile(
+            "println(((1)).to_s()); println(1i8.to_s()); \
+             println(1.0.to_s()); println(1f32.to_s()); println(1..to_s())"
+        )
+        .is_ok());
+        rejects(
+            "println(1.0.to_s(2))",
+            "float method 'to_s' takes no arguments",
+        );
     }
 
     #[test]
