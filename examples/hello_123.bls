@@ -1,6 +1,0 @@
-hello = 'Hello world!'
-num = 123
-
-
-println(hello)
-println(123)

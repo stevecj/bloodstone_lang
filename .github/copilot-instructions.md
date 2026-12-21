@@ -8,10 +8,12 @@ The generated program does not depend on the compiler at runtime.
 The current grammar supports generic variable assignments and built-in
 `println` calls with strings or signed 64-bit integers. Variables are
 validated in source order and emitted as shadowed Rust bindings so their
-types can change. Strings have Ruby-style single- and double-quote escape
-rules but must be valid UTF-8. See README.md for supported syntax and
-limitations. Parser tests exercise literals and errors; `tests/cli.rs`
-compiles and executes real programs to verify code generation and the CLI.
+types can change. Expressions include string `concat` and integer `to_s`
+method calls; string bindings are cloned when read to preserve value
+semantics. Strings have Ruby-style single- and double-quote escape rules but
+must be valid UTF-8. See README.md for supported syntax and limitations.
+Parser tests exercise literals and errors; `tests/cli.rs` compiles and
+executes real programs to verify code generation and the CLI.
 
 - Build: `cargo build`.
 - Test: `cargo test`; run a single test with, for example,

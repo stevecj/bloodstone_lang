@@ -135,6 +135,83 @@ println(println)
 }
 
 #[test]
+fn compiles_and_runs_string_and_integer_methods() {
+    let dir = TestDir::new();
+    let source = dir.path("methods.bls");
+    fs::write(
+        &source,
+        r#"original = 'hello'
+alias = original
+result = original.concat(', ', '世界', ' ', 42, -5, '!')
+println(result)
+println(original)
+println(alias)
+println('empty'.concat())
+println(''.concat('', 0, ''))
+println('x'.concat('y'.concat('z', 1), -2.to_s(),))
+println('x'.concat(
+    "\n", # control characters and a UTF-8 argument
+    '😀', "\0", 9_223_372_036_854_775_807
+))
+println('chain'.concat().concat(7))
+println(123.to_s().concat('!', 0))
+println(-9_223_372_036_854_775_808.to_s())
+original = original.concat(original)
+println(original)
+println(alias)
+saved = result
+result = 99
+println(saved.concat(result))
+'discarded'.concat(' value')
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        run_program(&dir.path("methods")),
+        "hello, 世界 42-5!\nhello\nhello\nempty\n0\nxyz1-2\n\
+         x\n😀\09223372036854775807\nchain7\n123!0\n\
+         -9223372036854775808\nhellohello\nhello\nhello, 世界 42-5!99\n"
+            .as_bytes()
+    );
+}
+
+#[test]
+fn reports_invalid_method_calls_before_rustc() {
+    let dir = TestDir::new();
+    let source = dir.path("methods.bls");
+    for (program, expected) in [
+        (
+            "println(1.concat('x'))",
+            "undefined method 'concat' for integer",
+        ),
+        (
+            "println('x'.missing())",
+            "undefined method 'missing' for string",
+        ),
+        ("println(1.to_s(1))", "takes no arguments"),
+        (
+            "println('x'.concat(unknown))",
+            "undefined variable 'unknown'",
+        ),
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{program}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("methods.bls:1:"), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!dir.path("methods").exists());
+    }
+}
+
+#[test]
 fn rejects_invalid_numbers_and_undefined_variables_before_rustc() {
     let dir = TestDir::new();
     let source = dir.path("invalid.bls");
@@ -165,7 +242,7 @@ fn emits_rust_and_accepts_explicit_output() {
     assert_success(&generated);
     assert_eq!(
         String::from_utf8(generated.stdout).unwrap(),
-        "fn main() {\n    println!(\"{}\", \"Hello world!\");\n}\n"
+        "fn main() {\n    println!(\"{}\", String::from(\"Hello world!\"));\n}\n"
     );
     assert!(!dir.path("example").exists());
     let output = compiler()

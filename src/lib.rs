@@ -31,6 +31,9 @@ pub fn compile(source: &str) -> Result<String, Error> {
             Statement::Print(value) => {
                 output.push_str(&format!("    println!(\"{{}}\", {});\n", value.rust()));
             }
+            Statement::Expression(value) => {
+                output.push_str(&format!("    let _ = {};\n", value.rust()));
+            }
         }
     }
     output.push_str("}\n");
@@ -41,22 +44,77 @@ pub fn compile(source: &str) -> Result<String, Error> {
 enum Statement {
     Assign { variable: usize, value: Expression },
     Print(Expression),
+    Expression(Expression),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValueType {
+    String,
+    Integer,
+}
+
+impl fmt::Display for ValueType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::String => write!(f, "string"),
+            Self::Integer => write!(f, "integer"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Variable {
+    id: usize,
+    value_type: ValueType,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Expression {
     String(String),
     Integer(i64),
-    Variable(usize),
+    Variable(Variable),
+    Concat(Box<Expression>, Vec<Expression>),
+    ToString(Box<Expression>),
 }
 
 impl Expression {
+    fn value_type(&self) -> ValueType {
+        match self {
+            Self::String(_) | Self::Concat(..) | Self::ToString(_) => ValueType::String,
+            Self::Integer(_) => ValueType::Integer,
+            Self::Variable(variable) => variable.value_type,
+        }
+    }
+
+    fn to_string_rust(&self) -> String {
+        format!("({}).to_string()", self.rust())
+    }
+
     fn rust(&self) -> String {
         match self {
             // Debug formatting produces a correctly escaped Rust string literal.
-            Self::String(value) => format!("{value:?}"),
+            Self::String(value) => format!("String::from({value:?})"),
             Self::Integer(value) => format!("{value}i64"),
-            Self::Variable(variable) => format!("_bloodstone_{variable}"),
+            Self::Variable(variable) if variable.value_type == ValueType::String => {
+                format!("_bloodstone_{}.clone()", variable.id)
+            }
+            Self::Variable(variable) => format!("_bloodstone_{}", variable.id),
+            Self::ToString(value) => value.to_string_rust(),
+            Self::Concat(receiver, arguments) => {
+                if arguments.is_empty() {
+                    return receiver.rust();
+                }
+                let mut output = format!("{{ let mut _bloodstone_result = {}; ", receiver.rust());
+                for argument in arguments {
+                    let value = match argument.value_type() {
+                        ValueType::String => argument.rust(),
+                        ValueType::Integer => argument.to_string_rust(),
+                    };
+                    output.push_str(&format!("_bloodstone_result.push_str(&{value}); "));
+                }
+                output.push_str("_bloodstone_result }");
+                output
+            }
         }
     }
 }
@@ -66,7 +124,7 @@ struct Parser<'a> {
     offset: usize,
     line: usize,
     column: usize,
-    variables: HashMap<String, usize>,
+    variables: HashMap<String, Variable>,
 }
 
 impl<'a> Parser<'a> {
@@ -154,6 +212,17 @@ impl<'a> Parser<'a> {
                 return Ok(statements);
             }
 
+            statements.push(self.statement()?);
+            self.skip_inline_space();
+            if !matches!(self.peek(), None | Some('\n' | ';')) {
+                return Err(self.error("expected a newline or ';' after the statement"));
+            }
+        }
+    }
+
+    fn statement(&mut self) -> Result<Statement, Error> {
+        if matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
+            let position = (self.offset, self.line, self.column);
             let name = self.identifier()?;
             self.skip_space();
             if self.peek() == Some('=') {
@@ -161,26 +230,27 @@ impl<'a> Parser<'a> {
                 self.skip_space();
                 let value = self.expression()?;
                 let next_variable = self.variables.len();
-                let variable = *self
-                    .variables
-                    .entry(name.to_owned())
-                    .or_insert(next_variable);
-                statements.push(Statement::Assign { variable, value });
-            } else if name == "println" {
-                self.expect('(')?;
+                let variable = self.variables.entry(name.to_owned()).or_insert(Variable {
+                    id: next_variable,
+                    value_type: value.value_type(),
+                });
+                variable.value_type = value.value_type();
+                return Ok(Statement::Assign {
+                    variable: variable.id,
+                    value,
+                });
+            }
+            if name == "println" && self.peek() == Some('(') {
+                self.advance();
                 self.skip_space();
                 let value = self.expression()?;
                 self.skip_space();
                 self.expect(')')?;
-                statements.push(Statement::Print(value));
-            } else {
-                return Err(self.error("expected '=' after variable name"));
+                return Ok(Statement::Print(value));
             }
-            self.skip_inline_space();
-            if !matches!(self.peek(), None | Some('\n' | ';')) {
-                return Err(self.error("expected a newline or ';' after the statement"));
-            }
+            (self.offset, self.line, self.column) = position;
         }
+        Ok(Statement::Expression(self.expression()?))
     }
 
     fn identifier(&mut self) -> Result<&'a str, Error> {
@@ -196,6 +266,55 @@ impl<'a> Parser<'a> {
     }
 
     fn expression(&mut self) -> Result<Expression, Error> {
+        let mut receiver = self.primary()?;
+        loop {
+            self.skip_inline_space();
+            if self.peek() != Some('.') {
+                return Ok(receiver);
+            }
+            self.advance();
+            self.skip_space();
+            let (line, column) = (self.line, self.column);
+            let method = self.identifier()?;
+            self.skip_space();
+            self.expect('(')?;
+            self.skip_space();
+            let mut arguments = Vec::new();
+            while self.peek() != Some(')') {
+                arguments.push(self.expression()?);
+                self.skip_space();
+                if self.peek() != Some(',') {
+                    break;
+                }
+                self.advance();
+                self.skip_space();
+            }
+            self.expect(')')?;
+
+            receiver = match (receiver.value_type(), method) {
+                (ValueType::String, "concat") => Expression::Concat(Box::new(receiver), arguments),
+                (ValueType::Integer, "to_s") if arguments.is_empty() => {
+                    Expression::ToString(Box::new(receiver))
+                }
+                (ValueType::Integer, "to_s") => {
+                    return Err(Error {
+                        line,
+                        column,
+                        message: "integer method 'to_s' takes no arguments".into(),
+                    });
+                }
+                (value_type, _) => {
+                    return Err(Error {
+                        line,
+                        column,
+                        message: format!("undefined method '{method}' for {value_type}"),
+                    });
+                }
+            };
+        }
+    }
+
+    fn primary(&mut self) -> Result<Expression, Error> {
         match self.peek() {
             Some('\'' | '"') => Ok(Expression::String(self.string()?)),
             Some('-' | '0'..='9') => Ok(Expression::Integer(self.integer()?)),
@@ -527,14 +646,23 @@ mod tests {
                 },
                 Statement::Assign {
                     variable: 1,
-                    value: Expression::Variable(0)
+                    value: Expression::Variable(Variable {
+                        id: 0,
+                        value_type: ValueType::Integer,
+                    })
                 },
                 Statement::Assign {
                     variable: 0,
                     value: Expression::String("hello".into())
                 },
-                Statement::Print(Expression::Variable(0)),
-                Statement::Print(Expression::Variable(1)),
+                Statement::Print(Expression::Variable(Variable {
+                    id: 0,
+                    value_type: ValueType::String,
+                })),
+                Statement::Print(Expression::Variable(Variable {
+                    id: 1,
+                    value_type: ValueType::Integer,
+                })),
             ]
         );
         for source in ["println(x)", "x = x", "x = y; y = 1", "println(x); x = 1"] {
@@ -543,6 +671,71 @@ mod tests {
         let error = compile("\nx = missing").unwrap_err();
         assert_eq!((error.line, error.column), (2, 5));
         assert_eq!(error.message, "undefined variable 'missing'");
+    }
+
+    #[test]
+    fn method_calls_are_typed_and_can_be_chained() {
+        let statements = Parser::new("x = 42; x = x.to_s().concat('!', -1); println(x)")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            statements,
+            [
+                Statement::Assign {
+                    variable: 0,
+                    value: Expression::Integer(42),
+                },
+                Statement::Assign {
+                    variable: 0,
+                    value: Expression::Concat(
+                        Box::new(Expression::ToString(Box::new(Expression::Variable(
+                            Variable {
+                                id: 0,
+                                value_type: ValueType::Integer,
+                            }
+                        )))),
+                        vec![Expression::String("!".into()), Expression::Integer(-1)]
+                    ),
+                },
+                Statement::Print(Expression::Variable(Variable {
+                    id: 0,
+                    value_type: ValueType::String,
+                })),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_method_calls_are_errors() {
+        for (source, message) in [
+            (
+                "println(1.concat())",
+                "undefined method 'concat' for integer",
+            ),
+            ("println('x'.to_s())", "undefined method 'to_s' for string"),
+            (
+                "println('x'.unknown())",
+                "undefined method 'unknown' for string",
+            ),
+            ("println(1.to_s(2))", "takes no arguments"),
+            (
+                "println('x'.concat(missing))",
+                "undefined variable 'missing'",
+            ),
+            ("println('x'.concat)", "expected '('"),
+            (
+                "println('x'.concat(,1))",
+                "expected a string, integer, or variable",
+            ),
+            (
+                "println('x'.concat(1,,2))",
+                "expected a string, integer, or variable",
+            ),
+        ] {
+            rejects(source, message);
+        }
+        let error = compile("\nprintln(1.nope())").unwrap_err();
+        assert_eq!((error.line, error.column), (2, 11));
     }
 
     #[test]
