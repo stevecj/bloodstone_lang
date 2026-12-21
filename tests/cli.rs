@@ -92,6 +92,69 @@ fn round_trips_control_characters_and_unicode_through_rust() {
 }
 
 #[test]
+fn compiles_and_runs_integers_and_generic_variables() {
+    let dir = TestDir::new();
+    let source = dir.path("values.bls");
+    fs::write(
+        &source,
+        r#"println(0)
+println(-0)
+println(000_012)
+println(9_223_372_036_854_775_807)
+println(-9_223_372_036_854_775_808)
+value = 1_234
+saved = value
+value = "hello 😀"
+println(value)
+println(saved)
+saved = value
+value = -2
+println(saved)
+println(value)
+match = 42
+_name9 = match
+println(_name9)
+println = "still callable"
+println(println)
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        run_program(&dir.path("values")),
+        "0\n0\n12\n9223372036854775807\n-9223372036854775808\n\
+         hello 😀\n1234\nhello 😀\n-2\n42\nstill callable\n"
+            .as_bytes()
+    );
+}
+
+#[test]
+fn rejects_invalid_numbers_and_undefined_variables_before_rustc() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid.bls");
+    for (program, expected) in [
+        ("println(1__2)", "underscores must appear singly"),
+        ("println(9223372036854775808)", "64-bit signed range"),
+        ("println(-9223372036854775809)", "64-bit signed range"),
+        ("x = missing", "undefined variable 'missing'"),
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{program}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("invalid.bls:1:"), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!dir.path("invalid").exists());
+    }
+}
+
+#[test]
 fn emits_rust_and_accepts_explicit_output() {
     let dir = TestDir::new();
     let source = dir.path("example.bls");

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -17,14 +18,47 @@ impl std::error::Error for Error {}
 
 /// Compile a Bloodstone source file into a self-contained Rust program.
 pub fn compile(source: &str) -> Result<String, Error> {
-    let strings = Parser::new(source).parse()?;
+    let statements = Parser::new(source).parse()?;
     let mut output = String::from("fn main() {\n");
-    for string in strings {
-        // Debug formatting produces a correctly escaped Rust string literal.
-        output.push_str(&format!("    println!(\"{{}}\", {string:?});\n"));
+    for statement in statements {
+        match statement {
+            Statement::Assign { variable, value } => {
+                output.push_str(&format!(
+                    "    let _bloodstone_{variable} = {};\n",
+                    value.rust()
+                ));
+            }
+            Statement::Print(value) => {
+                output.push_str(&format!("    println!(\"{{}}\", {});\n", value.rust()));
+            }
+        }
     }
     output.push_str("}\n");
     Ok(output)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Statement {
+    Assign { variable: usize, value: Expression },
+    Print(Expression),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Expression {
+    String(String),
+    Integer(i64),
+    Variable(usize),
+}
+
+impl Expression {
+    fn rust(&self) -> String {
+        match self {
+            // Debug formatting produces a correctly escaped Rust string literal.
+            Self::String(value) => format!("{value:?}"),
+            Self::Integer(value) => format!("{value}i64"),
+            Self::Variable(variable) => format!("_bloodstone_{variable}"),
+        }
+    }
 }
 
 struct Parser<'a> {
@@ -32,6 +66,7 @@ struct Parser<'a> {
     offset: usize,
     line: usize,
     column: usize,
+    variables: HashMap<String, usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -41,6 +76,7 @@ impl<'a> Parser<'a> {
             offset: 0,
             line: 1,
             column: 1,
+            variables: HashMap::new(),
         }
     }
 
@@ -106,7 +142,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse(mut self) -> Result<Vec<String>, Error> {
+    fn parse(mut self) -> Result<Vec<Statement>, Error> {
         let mut statements = Vec::new();
         loop {
             self.skip_space();
@@ -118,24 +154,86 @@ impl<'a> Parser<'a> {
                 return Ok(statements);
             }
 
-            let start = self.offset;
-            while matches!(self.peek(), Some(c) if c.is_alphanumeric() || c == '_') {
+            let name = self.identifier()?;
+            self.skip_space();
+            if self.peek() == Some('=') {
                 self.advance();
+                self.skip_space();
+                let value = self.expression()?;
+                let next_variable = self.variables.len();
+                let variable = *self
+                    .variables
+                    .entry(name.to_owned())
+                    .or_insert(next_variable);
+                statements.push(Statement::Assign { variable, value });
+            } else if name == "println" {
+                self.expect('(')?;
+                self.skip_space();
+                let value = self.expression()?;
+                self.skip_space();
+                self.expect(')')?;
+                statements.push(Statement::Print(value));
+            } else {
+                return Err(self.error("expected '=' after variable name"));
             }
-            if &self.source[start..self.offset] != "println" {
-                return Err(self.error("expected a println call"));
-            }
-            self.skip_space();
-            self.expect('(')?;
-            self.skip_space();
-            statements.push(self.string()?);
-            self.skip_space();
-            self.expect(')')?;
             self.skip_inline_space();
             if !matches!(self.peek(), None | Some('\n' | ';')) {
-                return Err(self.error("expected a newline or ';' after the call"));
+                return Err(self.error("expected a newline or ';' after the statement"));
             }
         }
+    }
+
+    fn identifier(&mut self) -> Result<&'a str, Error> {
+        let start = self.offset;
+        if !matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
+            return Err(self.error("expected a variable name or println call"));
+        }
+        self.advance();
+        while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+            self.advance();
+        }
+        Ok(&self.source[start..self.offset])
+    }
+
+    fn expression(&mut self) -> Result<Expression, Error> {
+        match self.peek() {
+            Some('\'' | '"') => Ok(Expression::String(self.string()?)),
+            Some('-' | '0'..='9') => Ok(Expression::Integer(self.integer()?)),
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                let line = self.line;
+                let column = self.column;
+                let name = self.identifier()?;
+                self.variables
+                    .get(name)
+                    .copied()
+                    .map(Expression::Variable)
+                    .ok_or_else(|| Error {
+                        line,
+                        column,
+                        message: format!("undefined variable '{name}'"),
+                    })
+            }
+            _ => Err(self.error("expected a string, integer, or variable")),
+        }
+    }
+
+    fn integer(&mut self) -> Result<i64, Error> {
+        let start = self.offset;
+        if self.peek() == Some('-') {
+            self.advance();
+        }
+        if !matches!(self.peek(), Some('0'..='9')) {
+            return Err(self.error("expected a digit after '-'"));
+        }
+        while matches!(self.peek(), Some('0'..='9' | '_')) {
+            if self.advance() == Some('_') && !matches!(self.peek(), Some('0'..='9')) {
+                return Err(self.error("underscores must appear singly between digits"));
+            }
+        }
+        let value = self.source[start..self.offset].replace('_', "");
+        value
+            .parse()
+            .map_err(|_| self.error("integer literal is outside the 64-bit signed range"))
     }
 
     fn string(&mut self) -> Result<String, Error> {
@@ -278,7 +376,15 @@ mod tests {
     use super::*;
 
     fn parsed(source: &str) -> Vec<String> {
-        Parser::new(source).parse().unwrap()
+        Parser::new(source)
+            .parse()
+            .unwrap()
+            .into_iter()
+            .map(|statement| match statement {
+                Statement::Print(Expression::String(value)) => value,
+                other => panic!("expected a string print, got {other:?}"),
+            })
+            .collect()
     }
 
     fn rejects(source: &str, message: &str) {
@@ -356,6 +462,87 @@ mod tests {
         ] {
             assert!(Parser::new(source).parse().is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn integer_literals() {
+        assert_eq!(
+            Parser::new(
+                "println(0); println(-0); println(000_123); \
+                 println(9_223_372_036_854_775_807); \
+                 println(-9_223_372_036_854_775_808)"
+            )
+            .parse()
+            .unwrap(),
+            [
+                Statement::Print(Expression::Integer(0)),
+                Statement::Print(Expression::Integer(0)),
+                Statement::Print(Expression::Integer(123)),
+                Statement::Print(Expression::Integer(i64::MAX)),
+                Statement::Print(Expression::Integer(i64::MIN)),
+            ]
+        );
+        assert_eq!(
+            Parser::new(&format!("println({}1)", "0".repeat(100)))
+                .parse()
+                .unwrap(),
+            [Statement::Print(Expression::Integer(1))]
+        );
+    }
+
+    #[test]
+    fn invalid_integer_literals() {
+        for source in [
+            "println(1_)",
+            "println(1__2)",
+            "println(-_1)",
+            "println(-)",
+            "println(--1)",
+            "println(+1)",
+            "println(1_foo)",
+            "println(1.0)",
+            "println(0x10)",
+        ] {
+            assert!(Parser::new(source).parse().is_err(), "{source}");
+        }
+        for source in [
+            "println(9223372036854775808)",
+            "println(-9223372036854775809)",
+            "println(999999999999999999999999999999999999999)",
+        ] {
+            rejects(source, "outside the 64-bit signed range");
+        }
+    }
+
+    #[test]
+    fn variables_are_defined_in_statement_order() {
+        assert_eq!(
+            Parser::new("x = 1; y = x; x = 'hello'; println(x); println(y)")
+                .parse()
+                .unwrap(),
+            [
+                Statement::Assign {
+                    variable: 0,
+                    value: Expression::Integer(1)
+                },
+                Statement::Assign {
+                    variable: 1,
+                    value: Expression::Variable(0)
+                },
+                Statement::Assign {
+                    variable: 0,
+                    value: Expression::String("hello".into())
+                },
+                Statement::Print(Expression::Variable(0)),
+                Statement::Print(Expression::Variable(1)),
+            ]
+        );
+        for source in ["println(x)", "x = x", "x = y; y = 1", "println(x); x = 1"] {
+            rejects(source, "undefined variable");
+        }
+        let error = compile("\nx = missing").unwrap_err();
+        assert_eq!((error.line, error.column), (2, 5));
+        assert_eq!(error.message, "undefined variable 'missing'");
     }
 
     #[test]

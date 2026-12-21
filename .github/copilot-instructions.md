@@ -5,11 +5,13 @@ native executables. `src/lib.rs` parses and validates source and generates a
 self-contained Rust program; `src/main.rs` provides the CLI and runs `rustc`.
 The generated program does not depend on the compiler at runtime.
 
-The current grammar supports string arguments to built-in `println` calls.
-Strings have Ruby-style single- and double-quote escape rules but must be
-valid UTF-8. See README.md for supported escapes and language limitations.
-Parser tests exercise literal semantics and errors; `tests/cli.rs` compiles
-and executes real programs to verify the generated Rust and CLI behavior.
+The current grammar supports generic variable assignments and built-in
+`println` calls with strings or signed 64-bit integers. Variables are
+validated in source order and emitted as shadowed Rust bindings so their
+types can change. Strings have Ruby-style single- and double-quote escape
+rules but must be valid UTF-8. See README.md for supported syntax and
+limitations. Parser tests exercise literals and errors; `tests/cli.rs`
+compiles and executes real programs to verify code generation and the CLI.
 
 - Build: `cargo build`.
 - Test: `cargo test`; run a single test with, for example,
