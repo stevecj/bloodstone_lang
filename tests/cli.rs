@@ -48,6 +48,294 @@ fn run_program(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn defines_classes_with_declared_members_and_methods() {
+    let dir = TestDir::new();
+    let source = dir.path("classes.bls");
+    fs::write(
+        &source,
+        r#"class Person
+  name = 'anonymous'
+  age = 0
+  note = nil
+  def init(name)
+    @name = name
+  end
+  def describe()
+    'Hello '.concat(name, ' ', age)
+  end
+  def rename(name)
+    @name = name
+  end
+  def local(name)
+    name
+  end
+  def explicit()
+    @name
+  end
+  def via_self()
+    self.name
+  end
+  def helper()
+    'method'
+  end
+  def call_helper()
+    helper()
+  end
+  def call_global()
+    global()
+  end
+  def to_s()
+    @name
+  end
+end
+def helper()
+  'global helper'
+end
+def global()
+  'global'
+end
+class Box
+  def get()
+    value
+  end
+  value = 2
+end
+class Empty
+end
+first = Person.new('Ada')
+alias = first
+second = Person.new('Grace')
+println(first.describe())
+println(first.local('local'))
+println(first.explicit())
+println(first.via_self())
+println(first.call_helper())
+println(first.call_global())
+println('person='.concat(first))
+println(first.note)
+first.age = 42
+println(alias.rename('Lovelace'))
+println(first.name)
+println(first.age)
+println(second.name)
+println(second.age)
+println(Box.new().get())
+println(Empty.new())
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        run_program(&dir.path("classes")),
+        b"Hello Ada 0\nlocal\nAda\nAda\nmethod\nglobal\nperson=Ada\n\nLovelace\nLovelace\n42\nGrace\n0\n2\n#<Empty>\n"
+    );
+}
+
+#[test]
+fn class_references_and_member_assignment_evaluate_once() {
+    let dir = TestDir::new();
+    let source = dir.path("object_references.bls");
+    fs::write(
+        &source,
+        r#"class Holder
+  item = nil
+  def init(item)
+    @item = item
+  end
+  def clear()
+    @item = nil
+  end
+end
+def receiver(value)
+  println('receiver')
+  value
+end
+def replacement()
+  println('replacement')
+  'changed'
+end
+original = Holder.new(1.0f32)
+wrapper = Holder.new(original)
+println(wrapper.item.item)
+receiver(wrapper).item = replacement()
+println(wrapper.item)
+println(original.item)
+println(original.clear())
+println(original.item)
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("object_references")),
+        b"1.0\nreceiver\nreplacement\nchanged\n1.0\n\n\n"
+    );
+}
+
+#[test]
+fn class_and_method_names_do_not_collide_in_generated_rust() {
+    let dir = TestDir::new();
+    let source = dir.path("class_names.bls");
+    fs::write(
+        &source,
+        "class A\n def B_c()\n  'first'\n end\nend\n\
+         class A_B\n def c()\n  'second'\n end\nend\n\
+         println(A.new().B_c())\nprintln(A_B.new().c())",
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(run_program(&dir.path("class_names")), b"first\nsecond\n");
+}
+
+#[test]
+fn initialize_is_an_ordinary_method_not_a_constructor() {
+    let dir = TestDir::new();
+    let source = dir.path("initializers.bls");
+    fs::write(
+        &source,
+        r#"class Legacy
+  value = 'default'
+  def initialize(value)
+    @value = value
+  end
+end
+class Current
+  value = 'default'
+  def init(value)
+    @value = value
+  end
+  def initialize(value)
+    @value = value
+  end
+end
+legacy = Legacy.new()
+println(legacy.value)
+legacy.initialize('manual')
+println(legacy.value)
+current = Current.new('constructed')
+println(current.value)
+current.initialize('manual')
+println(current.value)
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("initializers")),
+        b"default\nmanual\nconstructed\nmanual\n"
+    );
+}
+
+#[test]
+fn rejects_invalid_class_definitions_and_constructors() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_class.bls");
+    for (program, expected) in [
+        ("class bad\nend", "class names must start"),
+        ("class A\nend\nclass A\nend", "already defined"),
+        (
+            "class A\n x = 1\n x = 2\nend",
+            "member 'x' is already defined",
+        ),
+        (
+            "class A\n def f()\n end\n def f()\n end\nend",
+            "method 'f' is already defined",
+        ),
+        (
+            "class A\n def f()\n @missing = 1\n end\nend",
+            "undefined member 'missing'",
+        ),
+        (
+            "class A\n def f()\n missing\n end\nend",
+            "undefined member 'missing'",
+        ),
+        (
+            "class A\n x = 1\n def f()\n self.x = 2\n end\nend",
+            "use '@x' to assign",
+        ),
+        (
+            "class A\n x = println('bad')\nend",
+            "class member defaults must be literals",
+        ),
+        ("class A\n println('bad')\nend", "expected '='"),
+        (
+            "class A < B\nend",
+            "expected a newline or ';' after class header",
+        ),
+        (
+            "class A\nend\nA.new(1)",
+            "expects 0 constructor argument(s), got 1",
+        ),
+        (
+            "class A\n def init(x)\n end\nend\nA.new()",
+            "expects 1 constructor argument(s), got 0",
+        ),
+        (
+            "class A\n def initialize(x)\n end\nend\nA.new(1)",
+            "expects 0 constructor argument(s), got 1",
+        ),
+        ("Missing.new()", "undefined class 'Missing'"),
+        ("@name = 1", "only available inside methods"),
+        (
+            "class A\n def f()\n missing()\n end\nend",
+            "undefined function or method 'missing'",
+        ),
+        (
+            "class A\n def f(x)\n end\n def g()\n f()\n end\nend",
+            "expects 1 argument(s), got 0",
+        ),
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{program}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("invalid_class.bls:"), "{stderr}");
+        assert!(stderr.contains(expected), "{program}: {stderr}");
+        assert!(!dir.path("invalid_class").exists());
+    }
+}
+
+#[test]
+fn rejects_undeclared_members_and_invalid_methods_at_runtime() {
+    let dir = TestDir::new();
+    let source = dir.path("class_error.bls");
+    for (program, expected) in [
+        (
+            "class A\n x = 1\nend\na = A.new()\nprintln(a.missing)",
+            "undefined member 'missing' for A",
+        ),
+        (
+            "class A\n x = 1\nend\na = A.new()\na.missing = 2",
+            "undefined member 'missing' for A",
+        ),
+        (
+            "class A\nend\nA.new().missing()",
+            "undefined method 'missing' for A",
+        ),
+        (
+            "class A\n def f(x)\n end\nend\nA.new().f()",
+            "method 'f' expects 1 argument(s), got 0",
+        ),
+        (
+            "class A\n def to_s()\n 1\n end\nend\nprintln(A.new())",
+            "to_s must return a string",
+        ),
+    ] {
+        fs::write(&source, program).unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("class_error")).output().unwrap();
+        assert!(!output.status.success(), "{program}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+}
+
+#[test]
 fn defines_and_calls_generic_functions() {
     let dir = TestDir::new();
     let source = dir.path("functions.bls");

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -23,41 +23,228 @@ pub fn compile(source: &str) -> Result<String, Error> {
     if statements.iter().any(Statement::needs_runtime) {
         output.push_str(include_str!("runtime.rs"));
         output.push('\n');
+        emit_dispatch(&mut output, &statements);
     }
     for statement in &statements {
-        if let Statement::Function {
-            name,
-            parameters,
-            body,
-        } = statement
-        {
-            output.push_str(&format!(
-                "#[allow(dead_code, non_snake_case, unreachable_code)]\nfn _bloodstone_function_{name}("
-            ));
-            for index in 0..*parameters {
-                if index > 0 {
-                    output.push_str(", ");
+        match statement {
+            Statement::Function {
+                name,
+                parameters,
+                body,
+            } => {
+                emit_function(
+                    &mut output,
+                    &format!("_bloodstone_function_{name}"),
+                    *parameters,
+                    body,
+                    false,
+                );
+            }
+            Statement::Class(class) => {
+                for method in &class.methods {
+                    if let Statement::Function {
+                        name,
+                        parameters,
+                        body,
+                    } = method
+                    {
+                        emit_function(
+                            &mut output,
+                            &format!(
+                                "_bloodstone_method_{}_{}_{}",
+                                class.name.len(),
+                                class.name,
+                                name
+                            ),
+                            *parameters,
+                            body,
+                            true,
+                        );
+                    }
                 }
-                output.push_str(&format!("_bloodstone_{index}: BloodstoneValue"));
+                emit_constructor(&mut output, class);
             }
-            output.push_str(") -> BloodstoneValue {\n");
-            for (index, statement) in body.iter().enumerate() {
-                emit_statement(&mut output, statement, index + 1 == body.len());
-            }
-            if body.is_empty() {
-                output.push_str("    BloodstoneValue::Nil\n");
-            }
-            output.push_str("}\n");
+            _ => {}
         }
     }
     output.push_str("fn main() {\n");
     for statement in &statements {
-        if !matches!(statement, Statement::Function { .. }) {
+        if !matches!(statement, Statement::Function { .. } | Statement::Class(_)) {
             emit_statement(&mut output, statement, false);
         }
     }
     output.push_str("}\n");
     Ok(output)
+}
+
+fn emit_function(
+    output: &mut String,
+    name: &str,
+    parameters: usize,
+    body: &[Statement],
+    method: bool,
+) {
+    output.push_str(&format!(
+        "#[allow(dead_code, non_snake_case, unreachable_code)]\nfn {name}("
+    ));
+    if method {
+        output.push_str("_bloodstone_self: BloodstoneValue");
+    }
+    for index in 0..parameters {
+        if method || index > 0 {
+            output.push_str(", ");
+        }
+        output.push_str(&format!("_bloodstone_{index}: BloodstoneValue"));
+    }
+    output.push_str(") -> BloodstoneValue {\n");
+    for (index, statement) in body.iter().enumerate() {
+        emit_statement(output, statement, index + 1 == body.len());
+    }
+    if body.is_empty() {
+        output.push_str("    BloodstoneValue::Nil\n");
+    }
+    output.push_str("}\n");
+}
+
+fn emit_constructor(output: &mut String, class: &Class) {
+    output.push_str(&format!("#[allow(dead_code, non_snake_case)]\nfn _bloodstone_construct_{}(arguments: Vec<BloodstoneValue>) -> BloodstoneValue {{\n", class.name));
+    if class.fields.is_empty() {
+        output.push_str("    let fields = std::collections::HashMap::new();\n");
+    } else {
+        output.push_str("    let mut fields = std::collections::HashMap::new();\n");
+    }
+    for (name, value) in &class.fields {
+        output.push_str(&format!(
+            "    fields.insert({name:?}, BloodstoneValue::from({}));\n",
+            value.rust()
+        ));
+    }
+    output.push_str(&format!("    let instance = BloodstoneValue::Object(std::rc::Rc::new(std::cell::RefCell::new(BloodstoneObject {{ class: {:?}, fields }})));\n", class.name));
+    if class
+        .methods
+        .iter()
+        .any(|method| matches!(method, Statement::Function { name, .. } if name == "init"))
+    {
+        output.push_str("    let _ = _bloodstone_invoke(instance.clone(), \"init\", arguments);\n");
+    } else {
+        output.push_str("    _bloodstone_arity(\"new\", 0, arguments.len());\n");
+    }
+    output.push_str("    instance\n}\n");
+}
+
+fn emit_dispatch(output: &mut String, statements: &[Statement]) {
+    output.push_str(r#"
+fn _bloodstone_arity(name: &str, expected: usize, actual: usize) {
+    if expected != actual {
+        eprintln!("bloodstone: method '{name}' expects {expected} argument(s), got {actual}");
+        std::process::exit(1);
+    }
+}
+fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    if let BloodstoneValue::Object(object) = &receiver {
+        let class = object.borrow().class;
+        match (class, name) {
+"#);
+    for statement in statements {
+        if let Statement::Class(class) = statement {
+            for method in &class.methods {
+                if let Statement::Function {
+                    name, parameters, ..
+                } = method
+                {
+                    output.push_str(&format!("            ({:?}, {name:?}) => {{\n", class.name));
+                    output.push_str(&format!(
+                        "                _bloodstone_arity(name, {parameters}, arguments.len());\n"
+                    ));
+                    if *parameters > 0 {
+                        output.push_str(
+                            "                let mut arguments = arguments.into_iter();\n",
+                        );
+                    }
+                    output.push_str(&format!(
+                        "                return _bloodstone_method_{}_{}_{}(receiver",
+                        class.name.len(),
+                        class.name,
+                        name
+                    ));
+                    for _ in 0..*parameters {
+                        output.push_str(", arguments.next().expect(\"arity checked\")");
+                    }
+                    output.push_str(");\n            }\n");
+                }
+            }
+        }
+    }
+    output.push_str(r##"            (_, "to_s") => {
+                _bloodstone_arity(name, 0, arguments.len());
+                return BloodstoneValue::String(format!("#<{}>", class));
+            }
+            _ => {
+                eprintln!("bloodstone: undefined method '{name}' for {class}");
+                std::process::exit(1);
+            }
+        }
+    }
+    match (receiver, name) {
+        (BloodstoneValue::String(value), "concat") => BloodstoneValue::String(BloodstoneValue::String(value).concat(arguments)),
+        (value, "to_s") => {
+            _bloodstone_arity(name, 0, arguments.len());
+            BloodstoneValue::String(value.numeric_to_s())
+        }
+        (value, _) => {
+            eprintln!("bloodstone: undefined method '{name}' for {}", value.kind());
+            std::process::exit(1);
+        }
+    }
+}
+"##);
+    output.push_str(r#"
+#[allow(dead_code)]
+fn _bloodstone_implicit_call(receiver: BloodstoneValue, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    let class = match &receiver {
+        BloodstoneValue::Object(object) => object.borrow().class,
+        _ => unreachable!("method receiver must be an object"),
+    };
+    match (class, name) {
+"#);
+    for statement in statements {
+        if let Statement::Class(class) = statement {
+            for method in &class.methods {
+                if let Statement::Function { name, .. } = method {
+                    output.push_str(&format!("        ({:?}, {name:?}) => return _bloodstone_invoke(receiver, name, arguments),\n", class.name));
+                }
+            }
+        }
+    }
+    output.push_str("        _ => {}\n    }\n    match name {\n");
+    for statement in statements {
+        if let Statement::Function {
+            name, parameters, ..
+        } = statement
+        {
+            output.push_str(&format!("        {name:?} => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n"));
+            if *parameters > 0 {
+                output.push_str("            let mut arguments = arguments.into_iter();\n");
+            }
+            output.push_str(&format!("            _bloodstone_function_{name}("));
+            for index in 0..*parameters {
+                if index > 0 {
+                    output.push_str(", ");
+                }
+                output.push_str("arguments.next().expect(\"arity checked\")");
+            }
+            output.push_str(")\n        }\n");
+        }
+    }
+    output.push_str(
+        r#"        _ => {
+            eprintln!("bloodstone: undefined function or method '{name}'");
+            std::process::exit(1);
+        }
+    }
+}
+"#,
+    );
 }
 
 fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
@@ -93,7 +280,25 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
             )),
             None => output.push_str("    return BloodstoneValue::Nil;\n"),
         },
-        Statement::Function { .. } => unreachable!("nested functions are rejected by the parser"),
+        Statement::SetMember {
+            receiver,
+            name,
+            value,
+        } => {
+            let expr = format!(
+                "({}).set_field({name:?}, BloodstoneValue::from({}))",
+                receiver.rust(),
+                value.rust()
+            );
+            if is_last {
+                output.push_str(&format!("    {expr}\n"));
+            } else {
+                output.push_str(&format!("    let _ = {expr};\n"));
+            }
+        }
+        Statement::Function { .. } | Statement::Class(_) => {
+            unreachable!("nested definitions are rejected by the parser")
+        }
     }
     if is_last && matches!(statement, Statement::Return(_)) {
         output.push_str("    BloodstoneValue::Nil\n");
@@ -123,12 +328,25 @@ enum Statement {
         parameters: usize,
         body: Vec<Statement>,
     },
+    Class(Class),
+    SetMember {
+        receiver: Expression,
+        name: String,
+        value: Expression,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Class {
+    name: String,
+    fields: Vec<(String, Expression)>,
+    methods: Vec<Statement>,
 }
 
 impl Statement {
     fn needs_runtime(&self) -> bool {
         match self {
-            Self::Function { .. } => true,
+            Self::Function { .. } | Self::Class(_) | Self::SetMember { .. } => true,
             Self::Assign { value, .. } | Self::Print(value) | Self::Expression(value) => {
                 value.needs_runtime()
             }
@@ -143,6 +361,7 @@ enum ValueType {
     Integer,
     Float,
     Dynamic,
+    Class,
 }
 
 impl fmt::Display for ValueType {
@@ -152,6 +371,7 @@ impl fmt::Display for ValueType {
             Self::Integer => write!(f, "integer"),
             Self::Float => write!(f, "float"),
             Self::Dynamic => write!(f, "value"),
+            Self::Class => write!(f, "class"),
         }
     }
 }
@@ -222,27 +442,47 @@ enum Expression {
     Variable(Variable),
     Concat(Box<Expression>, Vec<Expression>),
     ToString(Box<Expression>),
-    DynamicConcat(Box<Expression>, Vec<Expression>),
     Call(String, Vec<Expression>),
     BuiltinPrint(Box<Expression>),
+    Nil,
+    SelfRef,
+    ClassRef(String),
+    Construct(String, Vec<Expression>),
+    Member(Box<Expression>, String, bool),
+    Method(Box<Expression>, String, Vec<Expression>),
+    ImplicitCall(String, Vec<Expression>),
 }
 
 impl Expression {
     fn value_type(&self) -> ValueType {
         match self {
-            Self::String(_) | Self::Concat(..) | Self::DynamicConcat(..) | Self::ToString(_) => {
-                ValueType::String
-            }
+            Self::String(_) | Self::Concat(..) | Self::ToString(_) => ValueType::String,
             Self::Integer(_) => ValueType::Integer,
             Self::Float(_) => ValueType::Float,
-            Self::Call(..) | Self::BuiltinPrint(..) => ValueType::Dynamic,
+            Self::Call(..)
+            | Self::BuiltinPrint(..)
+            | Self::Nil
+            | Self::SelfRef
+            | Self::Construct(..)
+            | Self::Member(..)
+            | Self::Method(..)
+            | Self::ImplicitCall(..) => ValueType::Dynamic,
+            Self::ClassRef(..) => ValueType::Class,
             Self::Variable(variable) => variable.value_type,
         }
     }
 
     fn needs_runtime(&self) -> bool {
         match self {
-            Self::Call(..) | Self::DynamicConcat(..) | Self::BuiltinPrint(..) => true,
+            Self::Call(..)
+            | Self::BuiltinPrint(..)
+            | Self::Nil
+            | Self::SelfRef
+            | Self::ClassRef(..)
+            | Self::Construct(..)
+            | Self::Member(..)
+            | Self::Method(..)
+            | Self::ImplicitCall(..) => true,
             Self::ToString(value) => value.needs_runtime(),
             Self::Concat(receiver, arguments) => {
                 receiver.needs_runtime() || arguments.iter().any(Self::needs_runtime)
@@ -272,6 +512,37 @@ impl Expression {
                 format!("_bloodstone_{}.clone()", variable.id)
             }
             Self::Variable(variable) => format!("_bloodstone_{}", variable.id),
+            Self::Nil => "BloodstoneValue::Nil".into(),
+            Self::SelfRef => "_bloodstone_self.clone()".into(),
+            Self::ClassRef(_) => unreachable!("class references can only be used with .new()"),
+            Self::Construct(name, arguments) => {
+                let arguments = arguments
+                    .iter()
+                    .map(|arg| format!("BloodstoneValue::from({})", arg.rust()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("_bloodstone_construct_{name}(vec![{arguments}])")
+            }
+            Self::Member(receiver, name, _) => format!("({}).get_field({name:?})", receiver.rust()),
+            Self::Method(receiver, name, arguments) => {
+                let arguments = arguments
+                    .iter()
+                    .map(|arg| format!("BloodstoneValue::from({})", arg.rust()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "_bloodstone_invoke({}, {name:?}, vec![{arguments}])",
+                    receiver.rust()
+                )
+            }
+            Self::ImplicitCall(name, arguments) => {
+                let arguments = arguments
+                    .iter()
+                    .map(|arg| format!("BloodstoneValue::from({})", arg.rust()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("_bloodstone_implicit_call(_bloodstone_self.clone(), {name:?}, vec![{arguments}])")
+            }
             Self::ToString(value) => value.to_string_rust(),
             Self::Call(name, arguments) => {
                 let arguments = arguments
@@ -287,14 +558,6 @@ impl Expression {
                 output.push_str("    BloodstoneValue::Nil\n}");
                 output
             }
-            Self::DynamicConcat(receiver, arguments) => {
-                let arguments = arguments
-                    .iter()
-                    .map(|arg| format!("BloodstoneValue::from({})", arg.rust()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("({}).concat(vec![{arguments}])", receiver.rust())
-            }
             Self::Concat(receiver, arguments) => {
                 if arguments.is_empty() {
                     return receiver.rust();
@@ -305,6 +568,7 @@ impl Expression {
                         ValueType::String => argument.rust(),
                         ValueType::Integer | ValueType::Float => argument.to_string_rust(),
                         ValueType::Dynamic => format!("({}).text()", argument.rust()),
+                        ValueType::Class => unreachable!("class references are not values"),
                     };
                     output.push_str(&format!("_bloodstone_result.push_str(&{value}); "));
                 }
@@ -324,6 +588,11 @@ struct Parser<'a> {
     functions: HashMap<String, usize>,
     calls: Vec<(String, usize, usize, usize)>,
     in_function: bool,
+    current_class: Option<String>,
+    member_uses: Vec<(String, String, usize, usize)>,
+    constructors: Vec<(String, usize, usize, usize)>,
+    class_names: HashSet<String>,
+    implicit_calls: Vec<(String, String, usize, usize, usize)>,
 }
 
 impl<'a> Parser<'a> {
@@ -337,6 +606,11 @@ impl<'a> Parser<'a> {
             functions: HashMap::new(),
             calls: Vec::new(),
             in_function: false,
+            current_class: None,
+            member_uses: Vec::new(),
+            constructors: Vec::new(),
+            class_names: HashSet::new(),
+            implicit_calls: Vec::new(),
         }
     }
 
@@ -404,6 +678,82 @@ impl<'a> Parser<'a> {
 
     fn parse(mut self) -> Result<Vec<Statement>, Error> {
         let statements = self.block(false)?;
+        let classes: HashMap<&str, &Class> = statements
+            .iter()
+            .filter_map(|statement| match statement {
+                Statement::Class(class) => Some((class.name.as_str(), class)),
+                _ => None,
+            })
+            .collect();
+        for (class, name, line, column) in &self.member_uses {
+            let definition = classes
+                .get(class.as_str())
+                .expect("method belongs to a class");
+            if !definition.fields.iter().any(|(field, _)| field == name) {
+                return Err(Error {
+                    line: *line,
+                    column: *column,
+                    message: format!("undefined member '{name}' for {class}"),
+                });
+            }
+        }
+        for (name, count, line, column) in &self.constructors {
+            let class = classes.get(name.as_str()).ok_or_else(|| Error {
+                line: *line,
+                column: *column,
+                message: format!("undefined class '{name}'"),
+            })?;
+            let expected = class
+                .methods
+                .iter()
+                .find_map(|method| match method {
+                    Statement::Function {
+                        name, parameters, ..
+                    } if name == "init" => Some(*parameters),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            if *count != expected {
+                return Err(Error {
+                    line: *line,
+                    column: *column,
+                    message: format!(
+                        "class '{name}' expects {expected} constructor argument(s), got {count}"
+                    ),
+                });
+            }
+        }
+        for (class, name, count, line, column) in &self.implicit_calls {
+            let definition = classes
+                .get(class.as_str())
+                .expect("method belongs to a class");
+            let expected = definition
+                .methods
+                .iter()
+                .find_map(|method| match method {
+                    Statement::Function {
+                        name: method,
+                        parameters,
+                        ..
+                    } if method == name => Some(*parameters),
+                    _ => None,
+                })
+                .or_else(|| self.functions.get(name).copied())
+                .ok_or_else(|| Error {
+                    line: *line,
+                    column: *column,
+                    message: format!("undefined function or method '{name}'"),
+                })?;
+            if expected != *count {
+                return Err(Error {
+                    line: *line,
+                    column: *column,
+                    message: format!(
+                        "function or method '{name}' expects {expected} argument(s), got {count}"
+                    ),
+                });
+            }
+        }
         for (name, count, line, column) in &self.calls {
             match self.functions.get(name) {
                 None => {
@@ -468,6 +818,15 @@ impl<'a> Parser<'a> {
     }
 
     fn statement(&mut self) -> Result<Statement, Error> {
+        if self.at_keyword("class") {
+            if self.in_function {
+                return Err(self.error("nested class definitions are not supported"));
+            }
+            for _ in 0..5 {
+                self.advance();
+            }
+            return self.class();
+        }
         if self.at_keyword("def") {
             if self.in_function {
                 return Err(self.error("nested function definitions are not supported"));
@@ -497,6 +856,9 @@ impl<'a> Parser<'a> {
             let name = self.identifier()?;
             self.skip_space();
             if self.peek() == Some('=') {
+                if matches!(name, "nil" | "self") {
+                    return Err(self.error(format!("cannot assign to '{name}'")));
+                }
                 self.advance();
                 self.skip_space();
                 let value = self.expression()?;
@@ -521,16 +883,118 @@ impl<'a> Parser<'a> {
             }
             (self.offset, self.line, self.column) = position;
         }
-        Ok(Statement::Expression(self.expression()?))
+        let expression = self.expression()?;
+        if self.peek() == Some('=') {
+            if let Expression::Member(receiver, name, via_at) = expression {
+                if self.in_function && matches!(*receiver, Expression::SelfRef) && !via_at {
+                    return Err(
+                        self.error(format!("use '@{name}' to assign to an instance member"))
+                    );
+                }
+                self.advance();
+                self.skip_space();
+                let value = self.expression()?;
+                return Ok(Statement::SetMember {
+                    receiver: *receiver,
+                    name,
+                    value,
+                });
+            }
+            return Err(self.error("invalid assignment target"));
+        }
+        Ok(Statement::Expression(expression))
+    }
+
+    fn class(&mut self) -> Result<Statement, Error> {
+        self.skip_inline_space();
+        let name = self.identifier()?.to_owned();
+        if !matches!(name.chars().next(), Some('A'..='Z')) {
+            return Err(self.error("class names must start with an uppercase ASCII letter"));
+        }
+        if !self.class_names.insert(name.clone()) {
+            return Err(self.error(format!("class '{name}' is already defined")));
+        }
+        self.skip_inline_space();
+        if !matches!(self.peek(), Some('\n' | ';')) {
+            return Err(self.error("expected a newline or ';' after class header"));
+        }
+        self.current_class = Some(name.clone());
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        loop {
+            self.skip_space();
+            while self.peek() == Some(';') {
+                self.advance();
+                self.skip_space();
+            }
+            if self.peek().is_none() {
+                return Err(self.error("expected 'end' to close class"));
+            }
+            if self.at_keyword("end") {
+                for _ in 0..3 {
+                    self.advance();
+                }
+                break;
+            }
+            if self.at_keyword("def") {
+                for _ in 0..3 {
+                    self.advance();
+                }
+                let method = self.function()?;
+                if let Statement::Function { name, .. } = &method {
+                    if methods.iter().any(|item| matches!(item, Statement::Function { name: existing, .. } if existing == name)) {
+                        return Err(self.error(format!("method '{name}' is already defined")));
+                    }
+                }
+                methods.push(method);
+            } else {
+                let field = self.identifier()?.to_owned();
+                if matches!(
+                    field.as_str(),
+                    "class" | "def" | "end" | "return" | "self" | "nil"
+                ) {
+                    return Err(self.error(format!("invalid member name '{field}'")));
+                }
+                if fields.iter().any(|(existing, _)| existing == &field) {
+                    return Err(self.error(format!("member '{field}' is already defined")));
+                }
+                self.skip_inline_space();
+                self.expect('=')?;
+                self.skip_space();
+                let value = self.primary()?;
+                if !matches!(
+                    value,
+                    Expression::String(_)
+                        | Expression::Integer(_)
+                        | Expression::Float(_)
+                        | Expression::Nil
+                ) {
+                    return Err(self.error("class member defaults must be literals"));
+                }
+                fields.push((field, value));
+            }
+            self.skip_inline_space();
+            if !matches!(self.peek(), Some('\n' | ';')) {
+                return Err(self.error("expected a newline or ';' after class member"));
+            }
+        }
+        self.current_class = None;
+        Ok(Statement::Class(Class {
+            name,
+            fields,
+            methods,
+        }))
     }
 
     fn function(&mut self) -> Result<Statement, Error> {
         self.skip_inline_space();
         let name = self.identifier()?.to_owned();
-        if matches!(name.as_str(), "println" | "def" | "end" | "return") {
+        if matches!(name.as_str(), "def" | "end" | "return" | "class")
+            || (name == "println" && self.current_class.is_none())
+        {
             return Err(self.error(format!("cannot define function '{name}'")));
         }
-        if self.functions.contains_key(&name) {
+        if self.current_class.is_none() && self.functions.contains_key(&name) {
             return Err(self.error(format!("function '{name}' is already defined")));
         }
         self.skip_inline_space();
@@ -548,7 +1012,10 @@ impl<'a> Parser<'a> {
         if has_parameters {
             loop {
                 let param = self.identifier()?.to_owned();
-                if matches!(param.as_str(), "def" | "end" | "return") {
+                if matches!(
+                    param.as_str(),
+                    "def" | "end" | "return" | "class" | "self" | "nil"
+                ) {
                     return Err(self.error(format!("invalid parameter name '{param}'")));
                 }
                 let id = parameters.len();
@@ -588,7 +1055,9 @@ impl<'a> Parser<'a> {
             return Err(self.error("expected a newline or ';' after function header"));
         }
         let count = parameters.len();
-        self.functions.insert(name.clone(), count);
+        if self.current_class.is_none() {
+            self.functions.insert(name.clone(), count);
+        }
         let outer_variables = std::mem::replace(&mut self.variables, parameters);
         self.in_function = true;
         let body = self.block(true)?;
@@ -618,13 +1087,23 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_inline_space();
             if self.peek() != Some('.') {
+                if matches!(receiver, Expression::ClassRef(_)) {
+                    return Err(self.error("class names can only be used with .new()"));
+                }
                 return Ok(receiver);
             }
             self.advance();
             self.skip_space();
             let (line, column) = (self.line, self.column);
             let method = self.identifier()?;
-            self.skip_space();
+            self.skip_inline_space();
+            if self.peek() != Some('(') {
+                if receiver.value_type() != ValueType::Dynamic {
+                    return Err(self.error("member access requires an instance"));
+                }
+                receiver = Expression::Member(Box::new(receiver), method.to_owned(), false);
+                continue;
+            }
             self.expect('(')?;
             self.skip_space();
             let mut arguments = Vec::new();
@@ -639,20 +1118,28 @@ impl<'a> Parser<'a> {
             }
             self.expect(')')?;
 
+            if let Expression::ClassRef(name) = receiver {
+                if method != "new" {
+                    return Err(Error {
+                        line,
+                        column,
+                        message: "only .new() is supported on classes".into(),
+                    });
+                }
+                self.constructors
+                    .push((name.clone(), arguments.len(), line, column));
+                receiver = Expression::Construct(name, arguments);
+                continue;
+            }
             receiver = match (receiver.value_type(), method) {
                 (ValueType::String, "concat") => Expression::Concat(Box::new(receiver), arguments),
-                (ValueType::Dynamic, "concat") => {
-                    Expression::DynamicConcat(Box::new(receiver), arguments)
+                (ValueType::Dynamic, _) => {
+                    Expression::Method(Box::new(receiver), method.to_owned(), arguments)
                 }
-                (ValueType::Integer | ValueType::Float | ValueType::Dynamic, "to_s")
-                    if arguments.is_empty() =>
-                {
+                (ValueType::Integer | ValueType::Float, "to_s") if arguments.is_empty() => {
                     Expression::ToString(Box::new(receiver))
                 }
-                (
-                    value_type @ (ValueType::Integer | ValueType::Float | ValueType::Dynamic),
-                    "to_s",
-                ) => {
+                (value_type @ (ValueType::Integer | ValueType::Float), "to_s") => {
                     return Err(Error {
                         line,
                         column,
@@ -681,6 +1168,26 @@ impl<'a> Parser<'a> {
                 self.skip_space();
                 self.expect(')')?;
                 Ok(value)
+            }
+            Some('@') => {
+                let (line, column) = (self.line, self.column);
+                self.advance();
+                let name = self.identifier()?.to_owned();
+                let class = self
+                    .current_class
+                    .clone()
+                    .filter(|_| self.in_function)
+                    .ok_or_else(|| Error {
+                        line,
+                        column,
+                        message: "instance members are only available inside methods".into(),
+                    })?;
+                self.member_uses.push((class, name.clone(), line, column));
+                Ok(Expression::Member(
+                    Box::new(Expression::SelfRef),
+                    name,
+                    true,
+                ))
             }
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 let line = self.line;
@@ -714,19 +1221,46 @@ impl<'a> Parser<'a> {
                         }
                         return Ok(Expression::BuiltinPrint(Box::new(arguments.remove(0))));
                     }
+                    if let Some(class) = self.current_class.clone().filter(|_| self.in_function) {
+                        self.implicit_calls.push((
+                            class,
+                            name.to_owned(),
+                            arguments.len(),
+                            line,
+                            column,
+                        ));
+                        return Ok(Expression::ImplicitCall(name.to_owned(), arguments));
+                    }
                     self.calls
                         .push((name.to_owned(), arguments.len(), line, column));
                     return Ok(Expression::Call(name.to_owned(), arguments));
                 }
-                self.variables
-                    .get(name)
-                    .copied()
-                    .map(Expression::Variable)
-                    .ok_or_else(|| Error {
-                        line,
-                        column,
-                        message: format!("undefined variable '{name}'"),
-                    })
+                if name == "nil" {
+                    return Ok(Expression::Nil);
+                }
+                if name == "self" && self.in_function && self.current_class.is_some() {
+                    return Ok(Expression::SelfRef);
+                }
+                if let Some(variable) = self.variables.get(name) {
+                    return Ok(Expression::Variable(*variable));
+                }
+                if matches!(name.chars().next(), Some('A'..='Z')) && self.peek() == Some('.') {
+                    return Ok(Expression::ClassRef(name.to_owned()));
+                }
+                if let Some(class) = self.current_class.clone().filter(|_| self.in_function) {
+                    self.member_uses
+                        .push((class, name.to_owned(), line, column));
+                    return Ok(Expression::Member(
+                        Box::new(Expression::SelfRef),
+                        name.to_owned(),
+                        false,
+                    ));
+                }
+                Err(Error {
+                    line,
+                    column,
+                    message: format!("undefined variable '{name}'"),
+                })
             }
             _ => {
                 Err(self.error("expected a string, number, variable, or parenthesized expression"))
@@ -1318,7 +1852,7 @@ mod tests {
                 "println('x'.concat(missing))",
                 "undefined variable 'missing'",
             ),
-            ("println('x'.concat)", "expected '('"),
+            ("println('x'.concat)", "member access requires an instance"),
             (
                 "println('x'.concat(,1))",
                 "expected a string, number, variable, or parenthesized expression",

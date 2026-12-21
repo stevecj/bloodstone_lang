@@ -2,9 +2,8 @@
 
 Bloodstone is a small, compiled programming language. The compiler translates
 `.bls` source files into Rust and invokes `rustc` to produce native programs.
-The current language supports strings, numbers, generic variables,
-user-defined functions, and the built-in `println` function, plus string and
-numeric methods:
+The current language supports strings, numbers, generic variables, functions,
+classes, and the built-in `println` function, plus string and numeric methods:
 
 ```ruby
 println('Hello world!')
@@ -30,11 +29,11 @@ of compiling it.
 
 ## Language
 
-Programs consist of function definitions, variable assignments, expressions,
-and `println` calls. Parentheses are required for function and method calls.
-Separate statements with newlines or semicolons. Whitespace and `#` comments
-are allowed between tokens, and strings may span multiple lines. Source files
-and string values must be valid UTF-8.
+Programs consist of class and function definitions, variable assignments,
+expressions, and `println` calls. Parentheses are required for function and
+method calls. Separate statements with newlines or semicolons. Whitespace and
+`#` comments are allowed between tokens, and strings may span multiple lines.
+Source files and string values must be valid UTF-8.
 
 Integer literals are decimal, optionally preceded by `-`. Single underscores
 between digits are ignored, as in `1_000`. An unsuffixed literal uses the
@@ -108,6 +107,43 @@ are top-level, cannot be redefined, and can be called before or after their
 definition. Zero-argument definitions may omit the parentheses; positional
 parameters may also be written without them. Default, keyword, and variadic
 parameters and nested function definitions are not yet supported.
+
+Classes use `class` and `end`. Assignments in the class body declare
+per-instance members and their defaults; defaults must be string, numeric, or
+`nil` literals. These declarations are processed at compile time. The only
+other permitted class-body statements are method definitions.
+
+```ruby
+class Person
+  name = 'anonymous'
+
+  def init(name)
+    @name = name
+  end
+
+  def greeting()
+    'Hello '.concat(name)
+  end
+end
+
+person = Person.new('Ada')
+println(person.name)
+person.name = 'Grace'
+println(person.greeting())
+```
+
+`ClassName.new(...)` creates an instance and calls `init(...)` if it is
+defined. Without `init`, `new()` takes no arguments. Instances are references,
+so assigning one to another variable shares the same instance. Reference cycles
+are not currently reclaimed.
+
+Members are accessed directly as `instance.name` or `instance.name = value`;
+they must have been declared in the class body. Inside an instance method,
+write members with `@name = value`; reads can use `@name` or bare `name`.
+Local variables and parameters take precedence for bare reads. `self` refers
+to the current instance; calls like `method()` resolve to an instance method
+before a top-level function. Class definitions and their members are fixed;
+inheritance and nested class definitions are not supported.
 
 Strings use Ruby-style single or double quotes:
 

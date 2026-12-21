@@ -13,6 +13,12 @@ enum BloodstoneValue {
     U64(u64),
     F32(f32),
     F64(f64),
+    Object(std::rc::Rc<std::cell::RefCell<BloodstoneObject>>),
+}
+
+struct BloodstoneObject {
+    class: &'static str,
+    fields: std::collections::HashMap<&'static str, BloodstoneValue>,
 }
 
 macro_rules! bloodstone_value_from {
@@ -37,6 +43,7 @@ impl BloodstoneValue {
             Self::Nil => "nil",
             Self::String(_) => "string",
             Self::F32(_) | Self::F64(_) => "float",
+            Self::Object(value) => value.borrow().class,
             _ => "integer",
         }
     }
@@ -55,11 +62,21 @@ impl BloodstoneValue {
             Self::U64(value) => value.to_string(),
             Self::F32(value) => format!("{value:?}"),
             Self::F64(value) => format!("{value:?}"),
+            Self::Object(value) => match _bloodstone_invoke(Self::Object(value), "to_s", vec![]) {
+                Self::String(value) => value,
+                other => {
+                    eprintln!(
+                        "bloodstone: to_s must return a string, got {}",
+                        other.kind()
+                    );
+                    std::process::exit(1);
+                }
+            },
         }
     }
 
     fn numeric_to_s(self) -> String {
-        if matches!(self, Self::Nil | Self::String(_)) {
+        if matches!(self, Self::Nil | Self::String(_) | Self::Object(_)) {
             eprintln!("bloodstone: undefined method 'to_s' for {}", self.kind());
             std::process::exit(1);
         }
@@ -76,6 +93,41 @@ impl BloodstoneValue {
             }
             other => {
                 eprintln!("bloodstone: undefined method 'concat' for {}", other.kind());
+                std::process::exit(1);
+            }
+        }
+    }
+
+    fn get_field(self, name: &str) -> Self {
+        match self {
+            Self::Object(object) => {
+                let object = object.borrow();
+                object.fields.get(name).cloned().unwrap_or_else(|| {
+                    eprintln!("bloodstone: undefined member '{name}' for {}", object.class);
+                    std::process::exit(1);
+                })
+            }
+            other => {
+                eprintln!("bloodstone: undefined member '{name}' for {}", other.kind());
+                std::process::exit(1);
+            }
+        }
+    }
+
+    fn set_field(self, name: &str, value: Self) -> Self {
+        match self {
+            Self::Object(object) => {
+                let mut object = object.borrow_mut();
+                let class = object.class;
+                let field = object.fields.get_mut(name).unwrap_or_else(|| {
+                    eprintln!("bloodstone: undefined member '{name}' for {class}");
+                    std::process::exit(1);
+                });
+                *field = value.clone();
+                value
+            }
+            other => {
+                eprintln!("bloodstone: undefined member '{name}' for {}", other.kind());
                 std::process::exit(1);
             }
         }
