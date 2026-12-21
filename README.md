@@ -2,6 +2,10 @@
 
 Bloodstone is a small, compiled programming language. The compiler translates
 `.bls` source files into Rust and invokes `rustc` to produce native programs.
+The current and only cross-compiler implementation is **Basic**, which
+prioritizes clarity and ease of modification. An optimizing **Release**
+implementation is planned for later.
+
 The current language supports strings, numbers, generic variables, functions,
 classes, and the built-in `println` function, plus string and numeric methods:
 

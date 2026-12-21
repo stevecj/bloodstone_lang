@@ -50,12 +50,7 @@ pub fn compile(source: &str) -> Result<String, Error> {
                     {
                         emit_function(
                             &mut output,
-                            &format!(
-                                "_bloodstone_method_{}_{}_{}",
-                                class.name.len(),
-                                class.name,
-                                name
-                            ),
+                            &method_rust_name(&class.name, name),
                             *parameters,
                             body,
                             true,
@@ -75,6 +70,10 @@ pub fn compile(source: &str) -> Result<String, Error> {
     }
     output.push_str("}\n");
     Ok(output)
+}
+
+fn method_rust_name(class: &str, method: &str) -> String {
+    format!("_bloodstone_method_{}_{}_{}", class.len(), class, method)
 }
 
 fn emit_function(
@@ -162,10 +161,8 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
                         );
                     }
                     output.push_str(&format!(
-                        "                return _bloodstone_method_{}_{}_{}(receiver",
-                        class.name.len(),
-                        class.name,
-                        name
+                        "                return {}(receiver",
+                        method_rust_name(&class.name, name)
                     ));
                     for _ in 0..*parameters {
                         output.push_str(", arguments.next().expect(\"arity checked\")");
@@ -454,6 +451,14 @@ enum Expression {
 }
 
 impl Expression {
+    fn arguments_rust(arguments: &[Self]) -> String {
+        arguments
+            .iter()
+            .map(|arg| format!("BloodstoneValue::from({})", arg.rust()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     fn value_type(&self) -> ValueType {
         match self {
             Self::String(_) | Self::Concat(..) | Self::ToString(_) => ValueType::String,
@@ -516,40 +521,24 @@ impl Expression {
             Self::SelfRef => "_bloodstone_self.clone()".into(),
             Self::ClassRef(_) => unreachable!("class references can only be used with .new()"),
             Self::Construct(name, arguments) => {
-                let arguments = arguments
-                    .iter()
-                    .map(|arg| format!("BloodstoneValue::from({})", arg.rust()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let arguments = Self::arguments_rust(arguments);
                 format!("_bloodstone_construct_{name}(vec![{arguments}])")
             }
             Self::Member(receiver, name, _) => format!("({}).get_field({name:?})", receiver.rust()),
             Self::Method(receiver, name, arguments) => {
-                let arguments = arguments
-                    .iter()
-                    .map(|arg| format!("BloodstoneValue::from({})", arg.rust()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let arguments = Self::arguments_rust(arguments);
                 format!(
                     "_bloodstone_invoke({}, {name:?}, vec![{arguments}])",
                     receiver.rust()
                 )
             }
             Self::ImplicitCall(name, arguments) => {
-                let arguments = arguments
-                    .iter()
-                    .map(|arg| format!("BloodstoneValue::from({})", arg.rust()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let arguments = Self::arguments_rust(arguments);
                 format!("_bloodstone_implicit_call(_bloodstone_self.clone(), {name:?}, vec![{arguments}])")
             }
             Self::ToString(value) => value.to_string_rust(),
             Self::Call(name, arguments) => {
-                let arguments = arguments
-                    .iter()
-                    .map(|arg| format!("BloodstoneValue::from({})", arg.rust()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let arguments = Self::arguments_rust(arguments);
                 format!("_bloodstone_function_{name}({arguments})")
             }
             Self::BuiltinPrint(value) => {

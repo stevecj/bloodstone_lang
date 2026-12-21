@@ -1,9 +1,11 @@
 # Bloodstone Repository Instructions
 
 Bloodstone compiles `.bls` source to Rust, then invokes `rustc` to produce
-native executables. `src/lib.rs` parses and validates source and generates a
-self-contained Rust program; `src/main.rs` provides the CLI and runs `rustc`.
-The generated program does not depend on the compiler at runtime.
+native executables. The current cross-compiler is Basic, prioritizing clarity
+and ease of modification; a performance-focused Release implementation is
+planned. `src/lib.rs` parses and validates source and generates a self-contained
+Rust program; `src/main.rs` provides the CLI and runs `rustc`. The generated
+program does not depend on the compiler at runtime.
 
 The grammar supports generic variables, Ruby-style functions and classes,
 and built-in `println` calls with strings, numbers, or objects.

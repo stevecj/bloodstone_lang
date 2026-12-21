@@ -5,11 +5,16 @@ implemented yet. See [README.md](README.md) for the current language.
 
 ## Compiler implementations
 
-Bloodstone will have two cross-compiler implementations:
+Bloodstone currently has only the **Basic** cross-compiler implementation.
+It prioritizes clarity of intent and ease of modification and enhancement.
+A separate **Release** implementation will be introduced later to optimize
+generated code for performance.
 
-- **Base** will express intent as clearly as possible and prioritize ease
-  of modification and enhancement.
-- **Release** will optimize the generated code for performance.
+The current Basic implementation emits Rust directly and uses a dynamic
+value runtime where needed. It uses shared, single-threaded references for
+class instances; it does not yet support concurrency. Some primitive values
+are emitted as native Rust values. These choices do not imply that the
+Release implementation will use the same representations.
 
 Both target an application language, not a systems language. Release should
 produce executables with good performance, but Bloodstone programs should
@@ -31,10 +36,12 @@ assigning a wrapped value to a typed variable will automatically unwrap it.
 ## Memory management
 
 From the programmer's perspective, memory will be managed using reference
-counting. For maximum versatility, Base will generally represent values in
-Rust wrapped in `Arc` instances. Release should decide whether that
-wrapping is needed; for example, a program with no possible concurrency
-may not need any `Arc` wrapping.
+counting. Once concurrency is supported, Basic will generally represent
+immutable values in Rust wrapped in `Arc` instances for versatility, and
+use an appropriate thread-safe sharing strategy for mutable objects.
+These representation changes are postponed until concurrency is supported.
+Release should decide whether such wrapping is needed; for example, a
+program with no possible concurrency may not need any `Arc` wrapping.
 
 Bloodstone will provide an event capability similar to Visual Basic 6's as
 a way to help programmers avoid circular references. Its form and syntax
