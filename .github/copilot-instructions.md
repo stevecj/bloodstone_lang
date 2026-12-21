@@ -17,7 +17,8 @@ Instances use shared references; their fixed fields are declared by
 literal-valued class-body assignments. Inside methods `@field` writes a
 member; reads may omit `@` when no local shadows it. Functions and methods
 have local scope and implicit returns. Float printing uses Rust debug format.
-See README.md for supported syntax and limitations.
+See README.md for supported syntax and limitations, and PLANNING.md for
+future design direction.
 Parser tests exercise literals and errors; `tests/cli.rs` compiles and
 executes real programs to verify code generation and the CLI.
 

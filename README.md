@@ -9,6 +9,15 @@ classes, and the built-in `println` function, plus string and numeric methods:
 println('Hello world!')
 ```
 
+Bloodstone is intended as an application language. Its future optimizing
+compiler should produce performant executables, but programs should not be
+expected to match the performance of code written directly in Rust. In almost
+all respects, executables should be as secure as Rust code; intentional
+exceptions will be documented.
+
+See [PLANNING.md](PLANNING.md) for design direction and features that are not
+yet implemented.
+
 ## Requirements
 
 Install the Rust toolchain, including `cargo` and `rustc`. `rustc` must be on
@@ -145,7 +154,8 @@ to the current instance; calls like `method()` resolve to an instance method
 before a top-level function. Class definitions and their members are fixed;
 inheritance and nested class definitions are not supported.
 
-Strings use Ruby-style single or double quotes:
+The default string type is immutable. Strings use Ruby-style single or double
+quotes:
 
 - In single-quoted strings, `\\` represents a backslash and `\'` a single
   quote. Other backslashes are preserved.
