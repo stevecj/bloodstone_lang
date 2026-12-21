@@ -19,37 +19,122 @@ impl std::error::Error for Error {}
 /// Compile a Bloodstone source file into a self-contained Rust program.
 pub fn compile(source: &str) -> Result<String, Error> {
     let statements = Parser::new(source).parse()?;
-    let mut output = String::from("fn main() {\n");
-    for statement in statements {
-        match statement {
-            Statement::Assign { variable, value } => {
-                output.push_str(&format!(
-                    "    let _bloodstone_{variable} = {};\n",
-                    value.rust()
-                ));
+    let mut output = String::new();
+    if statements.iter().any(Statement::needs_runtime) {
+        output.push_str(include_str!("runtime.rs"));
+        output.push('\n');
+    }
+    for statement in &statements {
+        if let Statement::Function {
+            name,
+            parameters,
+            body,
+        } = statement
+        {
+            output.push_str(&format!(
+                "#[allow(dead_code, non_snake_case, unreachable_code)]\nfn _bloodstone_function_{name}("
+            ));
+            for index in 0..*parameters {
+                if index > 0 {
+                    output.push_str(", ");
+                }
+                output.push_str(&format!("_bloodstone_{index}: BloodstoneValue"));
             }
-            Statement::Print(value) => {
-                let format = if value.value_type() == ValueType::Float {
-                    "{:?}"
-                } else {
-                    "{}"
-                };
-                output.push_str(&format!("    println!(\"{format}\", {});\n", value.rust()));
+            output.push_str(") -> BloodstoneValue {\n");
+            for (index, statement) in body.iter().enumerate() {
+                emit_statement(&mut output, statement, index + 1 == body.len());
             }
-            Statement::Expression(value) => {
-                output.push_str(&format!("    let _ = {};\n", value.rust()));
+            if body.is_empty() {
+                output.push_str("    BloodstoneValue::Nil\n");
             }
+            output.push_str("}\n");
+        }
+    }
+    output.push_str("fn main() {\n");
+    for statement in &statements {
+        if !matches!(statement, Statement::Function { .. }) {
+            emit_statement(&mut output, statement, false);
         }
     }
     output.push_str("}\n");
     Ok(output)
 }
 
+fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
+    match statement {
+        Statement::Assign { variable, value } => {
+            output.push_str(&format!(
+                "    let _bloodstone_{variable} = {};\n",
+                value.rust()
+            ));
+            if is_last {
+                output.push_str(&format!(
+                    "    BloodstoneValue::from(_bloodstone_{variable})\n"
+                ));
+            }
+        }
+        Statement::Print(value) => {
+            emit_print(output, value);
+            if is_last {
+                output.push_str("    BloodstoneValue::Nil\n");
+            }
+        }
+        Statement::Expression(value) => {
+            if is_last {
+                output.push_str(&format!("    BloodstoneValue::from({})\n", value.rust()));
+            } else {
+                output.push_str(&format!("    let _ = {};\n", value.rust()));
+            }
+        }
+        Statement::Return(value) => match value {
+            Some(value) => output.push_str(&format!(
+                "    return BloodstoneValue::from({});\n",
+                value.rust()
+            )),
+            None => output.push_str("    return BloodstoneValue::Nil;\n"),
+        },
+        Statement::Function { .. } => unreachable!("nested functions are rejected by the parser"),
+    }
+    if is_last && matches!(statement, Statement::Return(_)) {
+        output.push_str("    BloodstoneValue::Nil\n");
+    }
+}
+
+fn emit_print(output: &mut String, value: &Expression) {
+    let (format, value) = match value.value_type() {
+        ValueType::Float => ("{:?}", value.rust()),
+        ValueType::Dynamic => ("{}", format!("({}).text()", value.rust())),
+        _ => ("{}", value.rust()),
+    };
+    output.push_str(&format!("    println!(\"{format}\", {value});\n"));
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Statement {
-    Assign { variable: usize, value: Expression },
+    Assign {
+        variable: usize,
+        value: Expression,
+    },
     Print(Expression),
     Expression(Expression),
+    Return(Option<Expression>),
+    Function {
+        name: String,
+        parameters: usize,
+        body: Vec<Statement>,
+    },
+}
+
+impl Statement {
+    fn needs_runtime(&self) -> bool {
+        match self {
+            Self::Function { .. } => true,
+            Self::Assign { value, .. } | Self::Print(value) | Self::Expression(value) => {
+                value.needs_runtime()
+            }
+            Self::Return(value) => value.as_ref().is_some_and(Expression::needs_runtime),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +142,7 @@ enum ValueType {
     String,
     Integer,
     Float,
+    Dynamic,
 }
 
 impl fmt::Display for ValueType {
@@ -65,6 +151,7 @@ impl fmt::Display for ValueType {
             Self::String => write!(f, "string"),
             Self::Integer => write!(f, "integer"),
             Self::Float => write!(f, "float"),
+            Self::Dynamic => write!(f, "value"),
         }
     }
 }
@@ -135,21 +222,40 @@ enum Expression {
     Variable(Variable),
     Concat(Box<Expression>, Vec<Expression>),
     ToString(Box<Expression>),
+    DynamicConcat(Box<Expression>, Vec<Expression>),
+    Call(String, Vec<Expression>),
+    BuiltinPrint(Box<Expression>),
 }
 
 impl Expression {
     fn value_type(&self) -> ValueType {
         match self {
-            Self::String(_) | Self::Concat(..) | Self::ToString(_) => ValueType::String,
+            Self::String(_) | Self::Concat(..) | Self::DynamicConcat(..) | Self::ToString(_) => {
+                ValueType::String
+            }
             Self::Integer(_) => ValueType::Integer,
             Self::Float(_) => ValueType::Float,
+            Self::Call(..) | Self::BuiltinPrint(..) => ValueType::Dynamic,
             Self::Variable(variable) => variable.value_type,
+        }
+    }
+
+    fn needs_runtime(&self) -> bool {
+        match self {
+            Self::Call(..) | Self::DynamicConcat(..) | Self::BuiltinPrint(..) => true,
+            Self::ToString(value) => value.needs_runtime(),
+            Self::Concat(receiver, arguments) => {
+                receiver.needs_runtime() || arguments.iter().any(Self::needs_runtime)
+            }
+            Self::Variable(variable) => variable.value_type == ValueType::Dynamic,
+            _ => false,
         }
     }
 
     fn to_string_rust(&self) -> String {
         match self.value_type() {
             ValueType::Float => format!("format!(\"{{:?}}\", {})", self.rust()),
+            ValueType::Dynamic => format!("({}).numeric_to_s()", self.rust()),
             _ => format!("({}).to_string()", self.rust()),
         }
     }
@@ -160,11 +266,35 @@ impl Expression {
             Self::String(value) => format!("String::from({value:?})"),
             Self::Integer(value) => format!("{}{}", value.value, value.integer_type.suffix()),
             Self::Float(value) => format!("{}{}", value.value, value.suffix),
-            Self::Variable(variable) if variable.value_type == ValueType::String => {
+            Self::Variable(variable)
+                if matches!(variable.value_type, ValueType::String | ValueType::Dynamic) =>
+            {
                 format!("_bloodstone_{}.clone()", variable.id)
             }
             Self::Variable(variable) => format!("_bloodstone_{}", variable.id),
             Self::ToString(value) => value.to_string_rust(),
+            Self::Call(name, arguments) => {
+                let arguments = arguments
+                    .iter()
+                    .map(|arg| format!("BloodstoneValue::from({})", arg.rust()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("_bloodstone_function_{name}({arguments})")
+            }
+            Self::BuiltinPrint(value) => {
+                let mut output = String::from("{\n");
+                emit_print(&mut output, value);
+                output.push_str("    BloodstoneValue::Nil\n}");
+                output
+            }
+            Self::DynamicConcat(receiver, arguments) => {
+                let arguments = arguments
+                    .iter()
+                    .map(|arg| format!("BloodstoneValue::from({})", arg.rust()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({}).concat(vec![{arguments}])", receiver.rust())
+            }
             Self::Concat(receiver, arguments) => {
                 if arguments.is_empty() {
                     return receiver.rust();
@@ -174,6 +304,7 @@ impl Expression {
                     let value = match argument.value_type() {
                         ValueType::String => argument.rust(),
                         ValueType::Integer | ValueType::Float => argument.to_string_rust(),
+                        ValueType::Dynamic => format!("({}).text()", argument.rust()),
                     };
                     output.push_str(&format!("_bloodstone_result.push_str(&{value}); "));
                 }
@@ -190,6 +321,9 @@ struct Parser<'a> {
     line: usize,
     column: usize,
     variables: HashMap<String, Variable>,
+    functions: HashMap<String, usize>,
+    calls: Vec<(String, usize, usize, usize)>,
+    in_function: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -200,6 +334,9 @@ impl<'a> Parser<'a> {
             line: 1,
             column: 1,
             variables: HashMap::new(),
+            functions: HashMap::new(),
+            calls: Vec::new(),
+            in_function: false,
         }
     }
 
@@ -266,6 +403,32 @@ impl<'a> Parser<'a> {
     }
 
     fn parse(mut self) -> Result<Vec<Statement>, Error> {
+        let statements = self.block(false)?;
+        for (name, count, line, column) in &self.calls {
+            match self.functions.get(name) {
+                None => {
+                    return Err(Error {
+                        line: *line,
+                        column: *column,
+                        message: format!("undefined function '{name}'"),
+                    })
+                }
+                Some(expected) if expected != count => {
+                    return Err(Error {
+                        line: *line,
+                        column: *column,
+                        message: format!(
+                            "function '{name}' expects {expected} argument(s), got {count}"
+                        ),
+                    })
+                }
+                _ => {}
+            }
+        }
+        Ok(statements)
+    }
+
+    fn block(&mut self, in_function: bool) -> Result<Vec<Statement>, Error> {
         let mut statements = Vec::new();
         loop {
             self.skip_space();
@@ -274,6 +437,19 @@ impl<'a> Parser<'a> {
                 self.skip_space();
             }
             if self.peek().is_none() {
+                return if in_function {
+                    Err(self.error("expected 'end' to close function"))
+                } else {
+                    Ok(statements)
+                };
+            }
+            if self.at_keyword("end") {
+                if !in_function {
+                    return Err(self.error("unexpected 'end'"));
+                }
+                for _ in 0..3 {
+                    self.advance();
+                }
                 return Ok(statements);
             }
 
@@ -285,7 +461,37 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn at_keyword(&self, keyword: &str) -> bool {
+        self.source[self.offset..]
+            .strip_prefix(keyword)
+            .is_some_and(|rest| !matches!(rest.chars().next(), Some(c) if c.is_ascii_alphanumeric() || c == '_'))
+    }
+
     fn statement(&mut self) -> Result<Statement, Error> {
+        if self.at_keyword("def") {
+            if self.in_function {
+                return Err(self.error("nested function definitions are not supported"));
+            }
+            for _ in 0..3 {
+                self.advance();
+            }
+            return self.function();
+        }
+        if self.at_keyword("return") {
+            if !self.in_function {
+                return Err(self.error("'return' is only allowed inside a function"));
+            }
+            for _ in 0..6 {
+                self.advance();
+            }
+            self.skip_inline_space();
+            let value = if matches!(self.peek(), None | Some('\n' | ';')) {
+                None
+            } else {
+                Some(self.expression()?)
+            };
+            return Ok(Statement::Return(value));
+        }
         if matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
             let position = (self.offset, self.line, self.column);
             let name = self.identifier()?;
@@ -316,6 +522,83 @@ impl<'a> Parser<'a> {
             (self.offset, self.line, self.column) = position;
         }
         Ok(Statement::Expression(self.expression()?))
+    }
+
+    fn function(&mut self) -> Result<Statement, Error> {
+        self.skip_inline_space();
+        let name = self.identifier()?.to_owned();
+        if matches!(name.as_str(), "println" | "def" | "end" | "return") {
+            return Err(self.error(format!("cannot define function '{name}'")));
+        }
+        if self.functions.contains_key(&name) {
+            return Err(self.error(format!("function '{name}' is already defined")));
+        }
+        self.skip_inline_space();
+        let parenthesized = self.peek() == Some('(');
+        if parenthesized {
+            self.advance();
+            self.skip_space();
+        }
+        let mut parameters = HashMap::new();
+        let has_parameters = if parenthesized {
+            self.peek() != Some(')')
+        } else {
+            !matches!(self.peek(), None | Some('\n' | ';'))
+        };
+        if has_parameters {
+            loop {
+                let param = self.identifier()?.to_owned();
+                if matches!(param.as_str(), "def" | "end" | "return") {
+                    return Err(self.error(format!("invalid parameter name '{param}'")));
+                }
+                let id = parameters.len();
+                if parameters
+                    .insert(
+                        param.clone(),
+                        Variable {
+                            id,
+                            value_type: ValueType::Dynamic,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(self.error(format!("duplicate parameter '{param}'")));
+                }
+                if parenthesized {
+                    self.skip_space();
+                } else {
+                    self.skip_inline_space();
+                }
+                if self.peek() != Some(',') {
+                    break;
+                }
+                self.advance();
+                if parenthesized {
+                    self.skip_space();
+                } else {
+                    self.skip_inline_space();
+                }
+            }
+        }
+        if parenthesized {
+            self.expect(')')?;
+            self.skip_inline_space();
+        }
+        if !matches!(self.peek(), Some('\n' | ';')) {
+            return Err(self.error("expected a newline or ';' after function header"));
+        }
+        let count = parameters.len();
+        self.functions.insert(name.clone(), count);
+        let outer_variables = std::mem::replace(&mut self.variables, parameters);
+        self.in_function = true;
+        let body = self.block(true)?;
+        self.in_function = false;
+        self.variables = outer_variables;
+        Ok(Statement::Function {
+            name,
+            parameters: count,
+            body,
+        })
     }
 
     fn identifier(&mut self) -> Result<&'a str, Error> {
@@ -358,10 +641,18 @@ impl<'a> Parser<'a> {
 
             receiver = match (receiver.value_type(), method) {
                 (ValueType::String, "concat") => Expression::Concat(Box::new(receiver), arguments),
-                (ValueType::Integer | ValueType::Float, "to_s") if arguments.is_empty() => {
+                (ValueType::Dynamic, "concat") => {
+                    Expression::DynamicConcat(Box::new(receiver), arguments)
+                }
+                (ValueType::Integer | ValueType::Float | ValueType::Dynamic, "to_s")
+                    if arguments.is_empty() =>
+                {
                     Expression::ToString(Box::new(receiver))
                 }
-                (value_type @ (ValueType::Integer | ValueType::Float), "to_s") => {
+                (
+                    value_type @ (ValueType::Integer | ValueType::Float | ValueType::Dynamic),
+                    "to_s",
+                ) => {
                     return Err(Error {
                         line,
                         column,
@@ -395,6 +686,38 @@ impl<'a> Parser<'a> {
                 let line = self.line;
                 let column = self.column;
                 let name = self.identifier()?;
+                self.skip_inline_space();
+                if self.peek() == Some('(') {
+                    self.advance();
+                    self.skip_space();
+                    let mut arguments = Vec::new();
+                    while self.peek() != Some(')') {
+                        arguments.push(self.expression()?);
+                        self.skip_space();
+                        if self.peek() != Some(',') {
+                            break;
+                        }
+                        self.advance();
+                        self.skip_space();
+                    }
+                    self.expect(')')?;
+                    if name == "println" {
+                        if arguments.len() != 1 {
+                            return Err(Error {
+                                line,
+                                column,
+                                message: format!(
+                                    "function 'println' expects 1 argument, got {}",
+                                    arguments.len()
+                                ),
+                            });
+                        }
+                        return Ok(Expression::BuiltinPrint(Box::new(arguments.remove(0))));
+                    }
+                    self.calls
+                        .push((name.to_owned(), arguments.len(), line, column));
+                    return Ok(Expression::Call(name.to_owned(), arguments));
+                }
                 self.variables
                     .get(name)
                     .copied()

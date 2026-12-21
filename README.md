@@ -2,8 +2,9 @@
 
 Bloodstone is a small, compiled programming language. The compiler translates
 `.bls` source files into Rust and invokes `rustc` to produce native programs.
-The current language supports strings, numbers, generic variables, and the
-built-in `println` function, plus string and numeric methods:
+The current language supports strings, numbers, generic variables,
+user-defined functions, and the built-in `println` function, plus string and
+numeric methods:
 
 ```ruby
 println('Hello world!')
@@ -29,11 +30,11 @@ of compiling it.
 
 ## Language
 
-Programs consist of variable assignments, expressions, and `println` calls.
-Parentheses are required for function and method calls. Separate statements
-with newlines or semicolons. Whitespace and `#` comments are allowed between
-tokens, and strings may span multiple lines. Source files and string values
-must be valid UTF-8.
+Programs consist of function definitions, variable assignments, expressions,
+and `println` calls. Parentheses are required for function and method calls.
+Separate statements with newlines or semicolons. Whitespace and `#` comments
+are allowed between tokens, and strings may span multiple lines. Source files
+and string values must be valid UTF-8.
 
 Integer literals are decimal, optionally preceded by `-`. Single underscores
 between digits are ignored, as in `1_000`. An unsuffixed literal uses the
@@ -88,6 +89,26 @@ value = 'hello'
 println(value)
 ```
 
+Define functions with `def` and `end`. Parameters are positional, named,
+and generic; calls must provide exactly the declared number of arguments.
+The last expression or assignment supplies the return value, or `return`
+can be used explicitly. A bare `return`, an empty body, or a final `println`
+returns `nil`, which prints as an empty line.
+
+```ruby
+def greeting(name, count)
+  'Hello '.concat(name, ' ', count)
+end
+
+println(greeting('world', 2))
+```
+
+Function parameters and variables are local to the function. Definitions
+are top-level, cannot be redefined, and can be called before or after their
+definition. Zero-argument definitions may omit the parentheses; positional
+parameters may also be written without them. Default, keyword, and variadic
+parameters and nested function definitions are not yet supported.
+
 Strings use Ruby-style single or double quotes:
 
 - In single-quoted strings, `\\` represents a backslash and `\'` a single
@@ -105,8 +126,8 @@ Strings use Ruby-style single or double quotes:
   use them are errors. Escape `#` in double-quoted strings to write a
   literal interpolation marker, for example `"\#{name}"`.
 
-`println` takes one string, number, or variable and prints its value followed
-by a newline. Method-call results can also be passed to `println`.
+`println` takes one value and prints it followed by a newline. It returns
+`nil`.
 
 Strings have a `concat` method that returns a new string without modifying the
 receiver. It accepts any number of string or numeric arguments; numbers are

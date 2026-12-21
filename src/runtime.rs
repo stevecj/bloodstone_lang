@@ -1,0 +1,83 @@
+#[allow(dead_code)]
+#[derive(Clone)]
+enum BloodstoneValue {
+    Nil,
+    String(String),
+    I8(i8),
+    I16(i16),
+    I32(i32),
+    I64(i64),
+    U8(u8),
+    U16(u16),
+    U32(u32),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+}
+
+macro_rules! bloodstone_value_from {
+    ($($ty:ty => $variant:ident),* $(,)?) => {
+        $(impl From<$ty> for BloodstoneValue {
+            fn from(value: $ty) -> Self {
+                Self::$variant(value)
+            }
+        })*
+    };
+}
+
+bloodstone_value_from! {
+    String => String, i8 => I8, i16 => I16, i32 => I32, i64 => I64,
+    u8 => U8, u16 => U16, u32 => U32, u64 => U64, f32 => F32, f64 => F64,
+}
+
+#[allow(dead_code)]
+impl BloodstoneValue {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Nil => "nil",
+            Self::String(_) => "string",
+            Self::F32(_) | Self::F64(_) => "float",
+            _ => "integer",
+        }
+    }
+
+    fn text(self) -> String {
+        match self {
+            Self::Nil => String::new(),
+            Self::String(value) => value,
+            Self::I8(value) => value.to_string(),
+            Self::I16(value) => value.to_string(),
+            Self::I32(value) => value.to_string(),
+            Self::I64(value) => value.to_string(),
+            Self::U8(value) => value.to_string(),
+            Self::U16(value) => value.to_string(),
+            Self::U32(value) => value.to_string(),
+            Self::U64(value) => value.to_string(),
+            Self::F32(value) => format!("{value:?}"),
+            Self::F64(value) => format!("{value:?}"),
+        }
+    }
+
+    fn numeric_to_s(self) -> String {
+        if matches!(self, Self::Nil | Self::String(_)) {
+            eprintln!("bloodstone: undefined method 'to_s' for {}", self.kind());
+            std::process::exit(1);
+        }
+        self.text()
+    }
+
+    fn concat(self, arguments: Vec<Self>) -> String {
+        match self {
+            Self::String(mut value) => {
+                for argument in arguments {
+                    value.push_str(&argument.text());
+                }
+                value
+            }
+            other => {
+                eprintln!("bloodstone: undefined method 'concat' for {}", other.kind());
+                std::process::exit(1);
+            }
+        }
+    }
+}

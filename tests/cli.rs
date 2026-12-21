@@ -48,6 +48,158 @@ fn run_program(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn defines_and_calls_generic_functions() {
+    let dir = TestDir::new();
+    let source = dir.path("functions.bls");
+    fs::write(
+        &source,
+        r#"println(identity('forward'))
+def identity(value)
+  value
+end
+def greet(name, suffix)
+  'Hello '.concat(name, suffix)
+end
+def CamelCase(value)
+  return value
+  println('unreachable')
+end
+def assignment()
+  value = 18446744073709551615u64
+end
+def empty
+end
+def printing(value)
+  println(value)
+end
+def wrap value
+  return identity(value)
+end
+def join(left, right)
+  left.concat(right)
+end
+def side(value)
+  println(value)
+  value
+end
+def change(value)
+  value = 'inside'
+end
+outer = 'outside'
+println(change(outer))
+println(outer)
+println(greet('world', '!'))
+println(identity(42))
+println(identity(1.0f32))
+println(identity(-0.0))
+println(assignment())
+println(CamelCase('returned'))
+println(wrap('nested'))
+println(join('A', 2))
+println(identity('a').concat('b', empty()))
+println(join(side('left'), side('right')))
+println('value: '.concat(identity(1.0)))
+println(identity(7).to_s())
+println(empty())
+println(printing('side effect'))
+println(println('nested print'))
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        run_program(&dir.path("functions")),
+        b"forward\ninside\noutside\nHello world!\n42\n1.0\n-0.0\n18446744073709551615\n\
+          returned\nnested\nA2\nab\nleft\nright\nleftright\nvalue: 1.0\n7\n\
+          \nside effect\n\nnested print\n\n"
+    );
+}
+
+#[test]
+fn nested_print_and_recursive_function_compile() {
+    let dir = TestDir::new();
+    let source = dir.path("nested_print.bls");
+    fs::write(&source, "println(println('inner'))").unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(run_program(&dir.path("nested_print")), b"inner\n\n");
+
+    fs::write(&source, "def unused()\n 1\nend").unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    fs::write(&source, "def repeat(value)\n repeat(value)\nend").unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+}
+
+#[test]
+fn reports_invalid_function_definitions_and_calls() {
+    let dir = TestDir::new();
+    let source = dir.path("functions.bls");
+    for (program, expected) in [
+        ("missing()", "undefined function 'missing'"),
+        ("def f(a)\n a\nend\nf()", "expects 1 argument(s), got 0"),
+        ("def f(a)\n a\nend\nf(1, 2)", "expects 1 argument(s), got 2"),
+        ("def f(a, a)\nend", "duplicate parameter 'a'"),
+        ("def f()\nend\ndef f()\nend", "already defined"),
+        ("def f()\n 1", "expected 'end'"),
+        ("return 1", "only allowed inside a function"),
+        ("end", "unexpected 'end'"),
+        ("def f()\n def g()\n end\nend", "nested function"),
+        (
+            "outer = 1\ndef f()\n outer\nend",
+            "undefined variable 'outer'",
+        ),
+        ("def f(a = 1)\n a\nend", "expected ')'"),
+        (
+            "def println(x)\n x\nend",
+            "cannot define function 'println'",
+        ),
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{program}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("functions.bls:"), "{stderr}");
+        assert!(stderr.contains(expected), "{program}: {stderr}");
+        assert!(!dir.path("functions").exists());
+    }
+}
+
+#[test]
+fn reports_dynamic_method_errors_at_runtime() {
+    let dir = TestDir::new();
+    let source = dir.path("runtime_error.bls");
+    for (program, expected) in [
+        (
+            "def f(x)\n x.concat('!')\nend\nf(1)",
+            "undefined method 'concat' for integer",
+        ),
+        (
+            "def f(x)\n x.to_s()\nend\nf('x')",
+            "undefined method 'to_s' for string",
+        ),
+    ] {
+        fs::write(&source, program).unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("runtime_error")).output().unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}
+
+#[test]
 fn compiles_and_runs_string_literals() {
     let dir = TestDir::new();
     let source = dir.path("example.bls");

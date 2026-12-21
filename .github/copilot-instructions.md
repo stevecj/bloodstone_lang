@@ -5,17 +5,18 @@ native executables. `src/lib.rs` parses and validates source and generates a
 self-contained Rust program; `src/main.rs` provides the CLI and runs `rustc`.
 The generated program does not depend on the compiler at runtime.
 
-The current grammar supports generic variable assignments and built-in
-`println` calls with strings, fixed-width integers, or `f32`/`f64` floats.
+The grammar supports generic variables, top-level Ruby-style functions, and
+built-in `println` calls with strings, integers, or `f32`/`f64` floats.
 Integer suffixes choose explicit types or automatic signed/unsigned sizing;
 unsuffixed floats default to `f64`. An immediate period after an unsuffixed
 integer starts a float, so use `(1).to_s()` instead of `1.to_s()`. Variables
-are validated in source order and emitted as shadowed Rust bindings so their
-types can change. Expressions include string `concat` and numeric `to_s`;
-float conversion and printing use Rust debug formatting. String bindings are
-cloned when read to preserve value semantics. Strings have Ruby-style single-
-and double-quote escape rules but must be valid UTF-8. See README.md for
-supported syntax and limitations.
+are validated in source order and emitted as shadowed Rust bindings. Generic
+function arguments and return values use the generated `BloodstoneValue`
+runtime in `src/runtime.rs`, which is embedded into generated Rust when
+needed. Functions have local scope and implicit returns. Expressions include
+string `concat` and numeric `to_s`; float printing uses Rust debug format.
+String bindings are cloned when read to preserve value semantics. See
+README.md for supported syntax, string escapes, and limitations.
 Parser tests exercise literals and errors; `tests/cli.rs` compiles and
 executes real programs to verify code generation and the CLI.
 
