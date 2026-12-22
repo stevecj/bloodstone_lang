@@ -48,27 +48,79 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
         (name, BloodstoneValue::Object(object)) => object.borrow().class == name,
         _ => false,
     };
-    if !matches {
-        let actual = match &value {
-            BloodstoneValue::Null => "null",
-            BloodstoneValue::Bool(_) => "bool",
-            BloodstoneValue::String(_) => "string",
-            BloodstoneValue::I8(_) => "i8",
-            BloodstoneValue::I16(_) => "i16",
-            BloodstoneValue::I32(_) => "i32",
-            BloodstoneValue::I64(_) => "i64",
-            BloodstoneValue::U8(_) => "u8",
-            BloodstoneValue::U16(_) => "u16",
-            BloodstoneValue::U32(_) => "u32",
-            BloodstoneValue::U64(_) => "u64",
-            BloodstoneValue::F32(_) => "f32",
-            BloodstoneValue::F64(_) => "f64",
-            BloodstoneValue::Object(object) => object.borrow().class,
-        };
-        eprintln!("bloodstone: expected {expected}, got {actual}");
-        std::process::exit(1);
+    if matches {
+        return value;
     }
-    value
+    let integer = match &value {
+        BloodstoneValue::I8(v) => Some(i128::from(*v)),
+        BloodstoneValue::I16(v) => Some(i128::from(*v)),
+        BloodstoneValue::I32(v) => Some(i128::from(*v)),
+        BloodstoneValue::I64(v) => Some(i128::from(*v)),
+        BloodstoneValue::U8(v) => Some(i128::from(*v)),
+        BloodstoneValue::U16(v) => Some(i128::from(*v)),
+        BloodstoneValue::U32(v) => Some(i128::from(*v)),
+        BloodstoneValue::U64(v) => Some(i128::from(*v)),
+        _ => None,
+    };
+    if let Some(integer) = integer {
+        let converted = match expected {
+            "i8" => i8::try_from(integer).ok().map(BloodstoneValue::I8),
+            "i16" => i16::try_from(integer).ok().map(BloodstoneValue::I16),
+            "i32" => i32::try_from(integer).ok().map(BloodstoneValue::I32),
+            "i64" => i64::try_from(integer).ok().map(BloodstoneValue::I64),
+            "u8" => u8::try_from(integer).ok().map(BloodstoneValue::U8),
+            "u16" => u16::try_from(integer).ok().map(BloodstoneValue::U16),
+            "u32" => u32::try_from(integer).ok().map(BloodstoneValue::U32),
+            "u64" => u64::try_from(integer).ok().map(BloodstoneValue::U64),
+            _ => None,
+        };
+        if let Some(converted) = converted {
+            return converted;
+        }
+    }
+    let source = match &value {
+        BloodstoneValue::I8(_) => "i8",
+        BloodstoneValue::I16(_) => "i16",
+        BloodstoneValue::I32(_) => "i32",
+        BloodstoneValue::I64(_) => "i64",
+        BloodstoneValue::U8(_) => "u8",
+        BloodstoneValue::U16(_) => "u16",
+        BloodstoneValue::U32(_) => "u32",
+        BloodstoneValue::U64(_) => "u64",
+        BloodstoneValue::F32(_) => "f32",
+        BloodstoneValue::F64(_) => "f64",
+        _ => "",
+    };
+    if numeric::represents_all(expected, source) {
+        if let Some(integer) = integer {
+            match expected {
+                "f32" => return BloodstoneValue::F32(integer as f32),
+                "f64" => return BloodstoneValue::F64(integer as f64),
+                _ => {}
+            }
+        }
+        if let (BloodstoneValue::F32(number), "f64") = (&value, expected) {
+            return BloodstoneValue::F64(f64::from(*number));
+        }
+    }
+    let actual = match &value {
+        BloodstoneValue::Null => "null",
+        BloodstoneValue::Bool(_) => "bool",
+        BloodstoneValue::String(_) => "string",
+        BloodstoneValue::I8(_) => "i8",
+        BloodstoneValue::I16(_) => "i16",
+        BloodstoneValue::I32(_) => "i32",
+        BloodstoneValue::I64(_) => "i64",
+        BloodstoneValue::U8(_) => "u8",
+        BloodstoneValue::U16(_) => "u16",
+        BloodstoneValue::U32(_) => "u32",
+        BloodstoneValue::U64(_) => "u64",
+        BloodstoneValue::F32(_) => "f32",
+        BloodstoneValue::F64(_) => "f64",
+        BloodstoneValue::Object(object) => object.borrow().class,
+    };
+    eprintln!("bloodstone: expected {expected}, got {actual}");
+    std::process::exit(1);
 }
 
 macro_rules! bloodstone_value_from {

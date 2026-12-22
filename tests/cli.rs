@@ -905,9 +905,9 @@ fn typed_conflicts_are_reported_before_rustc() {
     let dir = TestDir::new();
     let source = dir.path("type_errors.bls");
     for program in [
-        "x: i16 = 1",
+        "x: i8 = 1i16",
         "var x: i8 = 1\nx = 'bad'",
-        "x = 1\ndef f(x: i16)\nend\nf(x)",
+        "x = 1i16\ndef f(x: i8)\nend\nf(x)",
         "def f() -> bool\n  'bad'\nend",
         "def f() -> bool\n  return null\nend",
         "def f() -> bool\n  if true\n    true\n  else\n    1\n  end\nend",
@@ -917,8 +917,8 @@ fn typed_conflicts_are_reported_before_rustc() {
         "class A\n def f(x: bool)\n end\nend\na = A.new()\na.f(1)",
         "def f(x: i8)\n y: i8 = x.to_s()\nend",
         "def f(x) -> bool\n y: i8 = x\nend",
-        "use_it(1)\ndef use_it(x: i16)\nend",
-        "value = get()\ndef get() -> i8\n 1\nend\ndef use_it(x: i16)\nend\nuse_it(value)",
+        "use_it(1i16)\ndef use_it(x: i8)\nend",
+        "value = get()\ndef get() -> i16\n 1\nend\ndef use_it(x: i8)\nend\nuse_it(value)",
         "class A\nend\nclass B\nend\nvalue = A.new()\ndef use_it(x: B)\nend\nuse_it(value)",
         "def f() -> Missing\n null\nend",
         "x: Unknown = 1",
@@ -967,11 +967,11 @@ m: null = null
     assert_success(&compiler().arg(&source).output().unwrap());
     assert_eq!(run_program(&dir.path("type_literals")), b"1\n2\n");
 
-    fs::write(&source, "\n\n  value: i16 = 1\n").unwrap();
+    fs::write(&source, "\n\n  value: i8 = 1i16\n").unwrap();
     let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr)
-        .contains(":3:3: type mismatch: expected i16, got i8"));
+        .contains(":3:3: type mismatch: expected i8, got i16"));
 }
 
 #[test]
@@ -994,7 +994,7 @@ fn any_to_typed_boundaries_are_checked_at_runtime() {
             "expected i8",
         ),
         (
-            "def f(x: i8)\n x\nend\ndef call(x)\n f(x)\nend\ncall(1i16)",
+            "def f(x: i8)\n x\nend\ndef call(x)\n f(x)\nend\ncall(128i16)",
             "expected i8, got i16",
         ),
         (
@@ -1008,6 +1008,121 @@ fn any_to_typed_boundaries_are_checked_at_runtime() {
         let output = Command::new(dir.path("dynamic_types")).output().unwrap();
         assert!(!output.status.success(), "accepted {program}");
         assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+}
+
+#[test]
+fn numeric_coercions_apply_at_typed_boundaries() {
+    let dir = TestDir::new();
+    let source = dir.path("numeric_coercions.bls");
+    fs::write(
+        &source,
+        r#"class Box
+  var number: f32 = 2i8
+  def set(value: i16)
+    @number = value
+  end
+  def get() -> f64
+    @number
+  end
+end
+def widen(value: u8) -> i16
+  return value
+end
+def narrow(value) -> i8
+  value
+end
+def update(var value: u8, next) -> u8
+  value = next
+end
+def assign(box, value)
+  box.number = value
+end
+def as_float(value: f32) -> f32
+  value
+end
+var number: i16 = 1i8
+number = 255u8
+println(number)
+println(widen(255u8))
+println(narrow(127i64))
+println(narrow(-128i64))
+println(as_float(narrow(127i64)))
+println(update(0u8, 255i64))
+box = Box.new()
+println(box.number)
+box.set(3i8)
+println(box.get())
+assign(box, 4i16)
+println(box.number)
+def convert(value) -> f64
+  value
+end
+println(convert(123i32))
+println(convert(1.5f32))
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        run_program(&dir.path("numeric_coercions")),
+        b"255\n255\n127\n-128\n127.0\n255\n2.0\n3.0\n4.0\n123.0\n1.5\n"
+    );
+}
+
+#[test]
+fn numeric_coercions_reject_unsafe_static_types() {
+    let dir = TestDir::new();
+    let source = dir.path("static_numeric_errors.bls");
+    for program in [
+        "x: i8 = 1i16",
+        "x: u8 = 1i8",
+        "x: i8 = 1u8",
+        "x: f32 = 1i32",
+        "x: f32 = 1u32",
+        "x: f64 = 1i64",
+        "x: f64 = 1u64",
+        "x: f32 = 1f64",
+        "x: i64 = 1f32",
+        "class A\n x: f32 = 1i32\nend",
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "accepted {program}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("type mismatch"));
+    }
+}
+
+#[test]
+fn numeric_coercions_from_any_reject_range_and_precision_loss() {
+    let dir = TestDir::new();
+    let source = dir.path("dynamic_numeric_errors.bls");
+    for (target, value, actual) in [
+        ("i8", "128i16", "i16"),
+        ("i8", "-129i16", "i16"),
+        ("u8", "-1i8", "i8"),
+        ("u8", "256u16", "u16"),
+        ("i64", "18446744073709551615u64", "u64"),
+        ("f32", "1i32", "i32"),
+        ("f64", "1u64", "u64"),
+        ("f32", "1f64", "f64"),
+        ("i32", "1f32", "f32"),
+    ] {
+        let program = format!("def convert(value) -> {target}\n value\nend\nconvert({value})");
+        fs::write(&source, &program).unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("dynamic_numeric_errors"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "accepted {program}");
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains(&format!("expected {target}, got {actual}")));
     }
 }
 

@@ -131,16 +131,21 @@ Types are optional: write `name: type = value` for a variable or member,
 `argument: type` for a parameter, and `-> type` after a function's
 parameters for its return value. Supported types are `any`, `null`, `bool`,
 `string`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`,
-`f64`, and programmer-defined class names. Numeric types have distinct
-widths and do not implicitly convert; use a literal suffix when needed.
-Only `any` or `null` accepts `null`.
+`f64`, and programmer-defined class names. Numeric values convert
+automatically when the target can represent every value of the known source
+type exactly. For example, `i8` converts to `i16` or `f32`, but not to
+`u8`, and `i32` converts to `f64` but not `f32`. Only `any` or `null`
+accepts `null`.
 
 Reassignable variables, parameters, and return values default to `any`,
 which accepts any value. An immutable variable without an annotation
 instead takes the type of its initializer, or `any` if that type is not
 known. Known type conflicts are compile errors. When a value of type `any`
 is assigned or passed to a typed target, or returned from a typed function,
-its type is checked at runtime.
+its type is checked at runtime. Integer-to-integer conversions from `any`
+are allowed when the value fits the target range. Other numeric conversions
+are allowed only when the source and target types guarantee no precision
+loss for any source value, even if the actual value could be represented.
 
 ```ruby
 var count: i16 = 1i16

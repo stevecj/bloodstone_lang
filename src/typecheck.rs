@@ -95,7 +95,11 @@ impl Checker {
     }
 
     fn compatible(&self, expected: &str, actual: &str) -> Result<(), Error> {
-        if expected == "any" || actual == "any" || expected == actual {
+        if expected == "any"
+            || actual == "any"
+            || expected == actual
+            || super::numeric::represents_all(expected, actual)
+        {
             Ok(())
         } else {
             Err(self.error(format!("type mismatch: expected {expected}, got {actual}")))

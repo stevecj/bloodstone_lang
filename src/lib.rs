@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+mod numeric;
 mod typecheck;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -23,6 +24,9 @@ pub fn compile(source: &str) -> Result<String, Error> {
     let statements = Parser::new(source).parse()?;
     let mut output = String::new();
     if statements.iter().any(Statement::needs_runtime) {
+        output.push_str("mod numeric {\n");
+        output.push_str(include_str!("numeric.rs"));
+        output.push_str("\n}\n");
         output.push_str(include_str!("runtime.rs"));
         output.push('\n');
         emit_dispatch(&mut output, &statements);
@@ -182,10 +186,16 @@ fn emit_constructor(output: &mut String, class: &Class) {
         output.push_str("    let mut fields = std::collections::HashMap::new();\n");
     }
     for member in &class.fields {
+        let value = format!("BloodstoneValue::from({})", member.default.rust());
+        let value = match member.annotation.as_deref().filter(|ty| *ty != "any") {
+            Some(annotation) => {
+                format!("_bloodstone_check_type({value}, {annotation:?})")
+            }
+            None => value,
+        };
         output.push_str(&format!(
-            "    fields.insert({:?}, BloodstoneField {{ mutable: {mutable}, value: BloodstoneValue::from({}), type_name: {:?} }});\n",
+            "    fields.insert({:?}, BloodstoneField {{ mutable: {mutable}, value: {value}, type_name: {:?} }});\n",
             member.name,
-            member.default.rust(),
             member.annotation.as_deref().filter(|ty| *ty != "any"),
             mutable = member.mutable,
         ));
