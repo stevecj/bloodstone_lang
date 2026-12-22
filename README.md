@@ -93,6 +93,20 @@ enabled = false
 println(enabled)
 ```
 
+Conditional blocks use Ruby-style `if`, `elif`, `else`, and `end`:
+
+```ruby
+if false
+  println('never')
+elif nil
+  println('also never')
+else
+  println('always')
+end
+```
+
+Only `false` and `nil` are falsy. Every other value is truthy.
+
 An immediately following period belongs to an unsuffixed integer literal,
 so `1.to_s()` is invalid: use `(1).to_s()` instead. A second period or a
 period after a suffix can start a method call, as in `1.0.to_s()` and

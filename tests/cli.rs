@@ -267,6 +267,8 @@ fn rejects_invalid_class_definitions_and_constructors() {
         ("false = 1", "cannot assign to 'false'"),
         ("var true = 1", "cannot declare variable 'true'"),
         ("def f(true)\nend", "invalid parameter name 'true'"),
+        ("if true\n  1", "expected 'end' to close conditional"),
+        ("if\n  1\nend", "expected a string, number"),
         (
             "class A\n x = println('bad')\nend",
             "class member defaults must be literals",
@@ -656,12 +658,12 @@ println('types: '.concat(-128i8, ',', 1i16, ',', 1i32, ',', 1i64, ',', 255u8, ',
     assert_success(&generated);
     let generated = String::from_utf8(generated.stdout).unwrap();
     for expected in [
-        "let _bloodstone_0 = 127i8;",
-        "let _bloodstone_0 = 128i16;",
-        "let _bloodstone_0 = -129i16;",
-        "let _bloodstone_0 = 255u8;",
-        "let _bloodstone_0 = 256u16;",
-        "let _bloodstone_0 = 18446744073709551615u64;",
+        "let mut _bloodstone_0 = BloodstoneValue::from(127i8);",
+        "_bloodstone_0 = BloodstoneValue::from(128i16);",
+        "_bloodstone_0 = BloodstoneValue::from(-129i16);",
+        "_bloodstone_0 = BloodstoneValue::from(255u8);",
+        "_bloodstone_0 = BloodstoneValue::from(256u16);",
+        "_bloodstone_0 = BloodstoneValue::from(18446744073709551615u64);",
         "-128i8",
         "1i16",
         "1i32",
@@ -682,6 +684,56 @@ println('types: '.concat(-128i8, ',', 1i16, ',', 1i32, ',', 1i64, ',', 255u8, ',
         run_program(&dir.path("integer_types")),
         b"127\n128\n-129\n255\n256\n18446744073709551615\n-32768\n\
           -2147483648\n-9223372036854775808\ntypes: -128,1,1,1,255,1,1,1\n"
+    );
+}
+
+#[test]
+fn compiles_and_runs_conditional_blocks() {
+    let dir = TestDir::new();
+    let source = dir.path("conditionals.bls");
+    fs::write(
+        &source,
+        r#"if false
+  println('no')
+elif nil
+  println('also no')
+elif 0
+  println('zero')
+else
+  println('wrong')
+end
+
+if true
+  println('yes')
+else
+  println('no')
+end
+
+var value = 'before'
+if false
+  value = 'no'
+else
+  value = 'after'
+end
+println(value)
+
+def choose(value)
+  if value
+    'chosen'
+  else
+    'fallback'
+  end
+end
+println(choose(false))
+println(choose('anything'))
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert_eq!(
+        run_program(&dir.path("conditionals")),
+        b"zero\nyes\nafter\nfallback\nchosen\n"
     );
 }
 

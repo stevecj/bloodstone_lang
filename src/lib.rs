@@ -76,6 +76,35 @@ fn method_rust_name(class: &str, method: &str) -> String {
     format!("_bloodstone_method_{}_{}_{}", class.len(), class, method)
 }
 
+fn statement_mutates_parameter(statement: &Statement, index: usize) -> bool {
+    match statement {
+        Statement::Assign {
+            variable,
+            mutable,
+            declaration: false,
+            ..
+        } => *mutable && *variable == index,
+        Statement::Conditional {
+            then_body,
+            elifs,
+            else_body,
+            ..
+        } => {
+            then_body
+                .iter()
+                .any(|body| statement_mutates_parameter(body, index))
+                || elifs.iter().any(|(_, body)| {
+                    body.iter()
+                        .any(|body| statement_mutates_parameter(body, index))
+                })
+                || else_body
+                    .iter()
+                    .any(|body| statement_mutates_parameter(body, index))
+        }
+        _ => false,
+    }
+}
+
 fn emit_function(
     output: &mut String,
     name: &str,
@@ -93,7 +122,14 @@ fn emit_function(
         if method || index > 0 {
             output.push_str(", ");
         }
-        output.push_str(&format!("_bloodstone_{index}: BloodstoneValue"));
+        if body
+            .iter()
+            .any(|statement| statement_mutates_parameter(statement, index))
+        {
+            output.push_str(&format!("mut _bloodstone_{index}: BloodstoneValue"));
+        } else {
+            output.push_str(&format!("_bloodstone_{index}: BloodstoneValue"));
+        }
     }
     output.push_str(") -> BloodstoneValue {\n");
     for (index, statement) in body.iter().enumerate() {
@@ -198,7 +234,7 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
 }
 "##);
     output.push_str(r#"
-#[allow(dead_code)]
+#[allow(dead_code, unused_variables)]
 fn _bloodstone_implicit_call(receiver: BloodstoneValue, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
     let class = match &receiver {
         BloodstoneValue::Object(object) => object.borrow().class,
@@ -248,15 +284,31 @@ fn _bloodstone_implicit_call(receiver: BloodstoneValue, name: &str, arguments: V
 
 fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
     match statement {
-        Statement::Assign { variable, value } => {
-            output.push_str(&format!(
-                "    let _bloodstone_{variable} = {};\n",
-                value.rust()
-            ));
-            if is_last {
+        Statement::Assign {
+            variable,
+            value,
+            declaration,
+            mutable,
+        } => {
+            if *declaration {
+                let binding = if *mutable { "let mut " } else { "let " };
                 output.push_str(&format!(
-                    "    BloodstoneValue::from(_bloodstone_{variable})\n"
+                    "    {binding}_bloodstone_{variable} = {};\n",
+                    value.bloodstone_rust()
                 ));
+                if is_last {
+                    output.push_str(&format!("    _bloodstone_{variable}.clone()\n"));
+                }
+            } else if *mutable {
+                output.push_str(&format!(
+                    "    _bloodstone_{variable} = {};\n",
+                    value.bloodstone_rust()
+                ));
+                if is_last {
+                    output.push_str(&format!("    _bloodstone_{variable}.clone()\n"));
+                }
+            } else {
+                unreachable!("immutable rebindings are rejected by the parser")
             }
         }
         Statement::Print(value) => {
@@ -267,16 +319,13 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
         }
         Statement::Expression(value) => {
             if is_last {
-                output.push_str(&format!("    BloodstoneValue::from({})\n", value.rust()));
+                output.push_str(&format!("    {}\n", value.bloodstone_rust()));
             } else {
                 output.push_str(&format!("    let _ = {};\n", value.rust()));
             }
         }
         Statement::Return(value) => match value {
-            Some(value) => output.push_str(&format!(
-                "    return BloodstoneValue::from({});\n",
-                value.rust()
-            )),
+            Some(value) => output.push_str(&format!("    return {};\n", value.bloodstone_rust())),
             None => output.push_str("    return BloodstoneValue::Nil;\n"),
         },
         Statement::SetMember {
@@ -285,14 +334,53 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
             value,
         } => {
             let expr = format!(
-                "({}).set_field({name:?}, BloodstoneValue::from({}))",
+                "({}).set_field({name:?}, {})",
                 receiver.rust(),
-                value.rust()
+                value.bloodstone_rust()
             );
             if is_last {
                 output.push_str(&format!("    {expr}\n"));
             } else {
                 output.push_str(&format!("    let _ = {expr};\n"));
+            }
+        }
+        Statement::Conditional {
+            condition,
+            then_body,
+            elifs,
+            else_body,
+        } => {
+            let emit_branch = |body: &[Statement]| {
+                let mut branch = String::from("{\n");
+                if body.is_empty() {
+                    branch.push_str("    BloodstoneValue::Nil\n");
+                } else {
+                    let mut emitted = String::new();
+                    for (index, statement) in body.iter().enumerate() {
+                        emit_statement(&mut emitted, statement, index + 1 == body.len());
+                    }
+                    branch.push_str(&emitted);
+                }
+                branch.push('}');
+                branch
+            };
+            let mut expression =
+                format!("{{ if _bloodstone_truthy({}) ", condition.bloodstone_rust());
+            expression.push_str(&emit_branch(then_body));
+            for (condition, body) in elifs {
+                expression.push_str(&format!(
+                    " else if _bloodstone_truthy({}) ",
+                    condition.bloodstone_rust()
+                ));
+                expression.push_str(&emit_branch(body));
+            }
+            expression.push_str(" else ");
+            expression.push_str(&emit_branch(else_body));
+            expression.push('}');
+            if is_last {
+                output.push_str(&format!("    {expression}\n"));
+            } else {
+                output.push_str(&format!("    let _ = {expression};\n"));
             }
         }
         Statement::Function { .. } | Statement::Class(_) => {
@@ -305,6 +393,13 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
 }
 
 fn emit_print(output: &mut String, value: &Expression) {
+    if matches!(value, Expression::Variable(_)) {
+        output.push_str(&format!(
+            "    println!(\"{{}}\", ({}).text());\n",
+            value.rust()
+        ));
+        return;
+    }
     let (format, value) = match value.value_type() {
         ValueType::Float => ("{:?}", value.rust()),
         ValueType::Dynamic => ("{}", format!("({}).text()", value.rust())),
@@ -318,6 +413,8 @@ enum Statement {
     Assign {
         variable: usize,
         value: Expression,
+        declaration: bool,
+        mutable: bool,
     },
     Print(Expression),
     Expression(Expression),
@@ -332,6 +429,12 @@ enum Statement {
         receiver: Expression,
         name: String,
         value: Expression,
+    },
+    Conditional {
+        condition: Expression,
+        then_body: Vec<Statement>,
+        elifs: Vec<(Expression, Vec<Statement>)>,
+        else_body: Vec<Statement>,
     },
 }
 
@@ -349,14 +452,34 @@ struct Member {
     mutable: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ConditionalDelimiter {
+    Elif,
+    Else,
+    End,
+}
+
 impl Statement {
     fn needs_runtime(&self) -> bool {
         match self {
             Self::Function { .. } | Self::Class(_) | Self::SetMember { .. } => true,
-            Self::Assign { value, .. } | Self::Print(value) | Self::Expression(value) => {
-                value.needs_runtime()
-            }
+            Self::Assign { .. } => true,
+            Self::Print(value) | Self::Expression(value) => value.needs_runtime(),
             Self::Return(value) => value.as_ref().is_some_and(Expression::needs_runtime),
+            Self::Conditional {
+                condition,
+                then_body,
+                elifs,
+                else_body,
+            } => {
+                condition.needs_runtime()
+                    || then_body.iter().any(Self::needs_runtime)
+                    || elifs.iter().any(|(condition, body)| {
+                        condition.needs_runtime() || body.iter().any(Self::needs_runtime)
+                    })
+                    || else_body.iter().any(Self::needs_runtime)
+                    || true
+            }
         }
     }
 }
@@ -388,6 +511,7 @@ impl fmt::Display for ValueType {
 struct Variable {
     id: usize,
     value_type: ValueType,
+    mutable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,10 +587,25 @@ enum Expression {
 }
 
 impl Expression {
+    fn bloodstone_rust(&self) -> String {
+        match self {
+            Self::Variable(..)
+            | Self::Call(..)
+            | Self::BuiltinPrint(..)
+            | Self::Nil
+            | Self::SelfRef
+            | Self::Construct(..)
+            | Self::Member(..)
+            | Self::Method(..)
+            | Self::ImplicitCall(..) => self.rust(),
+            _ => format!("BloodstoneValue::from({})", self.rust()),
+        }
+    }
+
     fn arguments_rust(arguments: &[Self]) -> String {
         arguments
             .iter()
-            .map(|arg| format!("BloodstoneValue::from({})", arg.rust()))
+            .map(|arg| arg.bloodstone_rust())
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -505,12 +644,15 @@ impl Expression {
             Self::Concat(receiver, arguments) => {
                 receiver.needs_runtime() || arguments.iter().any(Self::needs_runtime)
             }
-            Self::Variable(variable) => variable.value_type == ValueType::Dynamic,
+            Self::Variable(_) => true,
             _ => false,
         }
     }
 
     fn to_string_rust(&self) -> String {
+        if matches!(self, Self::Variable(_)) {
+            return format!("({}).text()", self.rust());
+        }
         match self.value_type() {
             ValueType::Float => format!("format!(\"{{:?}}\", {})", self.rust()),
             ValueType::Dynamic => format!("({}).numeric_to_s()", self.rust()),
@@ -526,15 +668,7 @@ impl Expression {
             Self::Integer(value) => format!("{}{}", value.value, value.integer_type.suffix()),
             Self::Float(value) => format!("{}{}", value.value, value.suffix),
             Self::Bool(value) => value.to_string(),
-            Self::Variable(variable)
-                if matches!(
-                    variable.value_type,
-                    ValueType::String | ValueType::Bool | ValueType::Dynamic
-                ) =>
-            {
-                format!("_bloodstone_{}.clone()", variable.id)
-            }
-            Self::Variable(variable) => format!("_bloodstone_{}", variable.id),
+            Self::Variable(variable) => format!("_bloodstone_{}.clone()", variable.id),
             Self::Nil => "BloodstoneValue::Nil".into(),
             Self::SelfRef => "_bloodstone_self.clone()".into(),
             Self::ClassRef(_) => unreachable!("class references can only be used with .new()"),
@@ -569,9 +703,17 @@ impl Expression {
                 if arguments.is_empty() {
                     return receiver.rust();
                 }
-                let mut output = format!("{{ let mut _bloodstone_result = {}; ", receiver.rust());
+                let receiver_rust = if matches!(receiver.as_ref(), Self::Variable(_)) {
+                    format!("({}).text()", receiver.rust())
+                } else {
+                    receiver.rust()
+                };
+                let mut output = format!("{{ let mut _bloodstone_result = {receiver_rust}; ");
                 for argument in arguments {
                     let value = match argument.value_type() {
+                        ValueType::String if matches!(argument, Self::Variable(_)) => {
+                            format!("({}).text()", argument.rust())
+                        }
                         ValueType::String => argument.rust(),
                         ValueType::Integer | ValueType::Float | ValueType::Bool => {
                             argument.to_string_rust()
@@ -846,7 +988,101 @@ impl<'a> Parser<'a> {
             .is_some_and(|rest| !matches!(rest.chars().next(), Some(c) if c.is_ascii_alphanumeric() || c == '_'))
     }
 
+    fn conditional_separator(&mut self) -> Result<(), Error> {
+        self.skip_inline_space();
+        if self.peek() == Some('\n') {
+            self.advance();
+            Ok(())
+        } else if self.peek() == Some(';') {
+            self.advance();
+            self.skip_inline_space();
+            Ok(())
+        } else {
+            Err(self.error("expected a newline or ';' after conditional header"))
+        }
+    }
+
+    fn conditional_block(&mut self) -> Result<(Vec<Statement>, ConditionalDelimiter), Error> {
+        let mut statements = Vec::new();
+        loop {
+            self.skip_space();
+            while self.peek() == Some(';') {
+                self.advance();
+                self.skip_space();
+            }
+            if self.at_keyword("elif") {
+                return Ok((statements, ConditionalDelimiter::Elif));
+            }
+            if self.at_keyword("else") {
+                return Ok((statements, ConditionalDelimiter::Else));
+            }
+            if self.at_keyword("end") {
+                return Ok((statements, ConditionalDelimiter::End));
+            }
+            if self.peek().is_none() {
+                return Err(self.error("expected 'end' to close conditional"));
+            }
+            statements.push(self.statement()?);
+            self.skip_inline_space();
+            if !matches!(self.peek(), None | Some('\n' | ';')) {
+                return Err(self.error("expected a newline or ';' after the statement"));
+            }
+        }
+    }
+
+    fn conditional(&mut self) -> Result<Statement, Error> {
+        self.skip_inline_space();
+        let condition = self.expression()?;
+        self.conditional_separator()?;
+
+        let (then_body, delimiter) = self.conditional_block()?;
+        let mut elifs = Vec::new();
+        let mut delimiter = delimiter;
+        let mut else_body = Vec::new();
+
+        while matches!(delimiter, ConditionalDelimiter::Elif) {
+            for _ in 0..4 {
+                self.advance();
+            }
+            self.skip_inline_space();
+            let elif_condition = self.expression()?;
+            self.conditional_separator()?;
+            let (body, next_delimiter) = self.conditional_block()?;
+            elifs.push((elif_condition, body));
+            delimiter = next_delimiter;
+        }
+
+        if matches!(delimiter, ConditionalDelimiter::Else) {
+            for _ in 0..4 {
+                self.advance();
+            }
+            self.conditional_separator()?;
+            let (body, next_delimiter) = self.conditional_block()?;
+            else_body = body;
+            delimiter = next_delimiter;
+        }
+
+        if !matches!(delimiter, ConditionalDelimiter::End) {
+            return Err(self.error("expected 'end' to close conditional"));
+        }
+        for _ in 0..3 {
+            self.advance();
+        }
+        Ok(Statement::Conditional {
+            condition,
+            then_body,
+            elifs,
+            else_body,
+        })
+    }
+
     fn statement(&mut self) -> Result<Statement, Error> {
+        if self.at_keyword("if") {
+            for _ in 0..2 {
+                self.advance();
+            }
+            return self.conditional();
+        }
         if self.at_keyword("class") {
             if self.in_function {
                 return Err(self.error("nested class definitions are not supported"));
@@ -886,7 +1122,10 @@ impl<'a> Parser<'a> {
             }
             self.skip_inline_space();
             let name = self.identifier()?.to_owned();
-            if matches!(name.as_str(), "nil" | "self" | "true" | "false" | "var") {
+            if matches!(
+                name.as_str(),
+                "nil" | "self" | "true" | "false" | "var" | "if" | "elif" | "else"
+            ) {
                 return Err(self.error(format!("cannot declare variable '{name}'")));
             }
             if self.variables.contains_key(&name) {
@@ -899,12 +1138,15 @@ impl<'a> Parser<'a> {
             let variable = Variable {
                 id: self.variables.len(),
                 value_type: value.value_type(),
+                mutable: true,
             };
             self.variables.insert(name.clone(), variable);
             self.mutable_variables.insert(name);
             return Ok(Statement::Assign {
                 variable: variable.id,
                 value,
+                declaration: true,
+                mutable: true,
             });
         }
         if matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
@@ -912,13 +1154,16 @@ impl<'a> Parser<'a> {
             let name = self.identifier()?;
             self.skip_space();
             if self.peek() == Some('=') {
-                if matches!(name, "nil" | "self" | "true" | "false") {
+                if matches!(
+                    name,
+                    "nil" | "self" | "true" | "false" | "if" | "elif" | "else"
+                ) {
                     return Err(self.error(format!("cannot assign to '{name}'")));
                 }
                 self.advance();
                 self.skip_space();
                 let value = self.expression()?;
-                let variable = if let Some(variable) = self.variables.get_mut(name) {
+                let (variable, declaration) = if let Some(variable) = self.variables.get_mut(name) {
                     if !self.mutable_variables.contains(name) {
                         return Err(Error {
                             line: position.1,
@@ -929,18 +1174,21 @@ impl<'a> Parser<'a> {
                         });
                     }
                     variable.value_type = value.value_type();
-                    *variable
+                    (*variable, false)
                 } else {
                     let variable = Variable {
                         id: self.variables.len(),
                         value_type: value.value_type(),
+                        mutable: false,
                     };
                     self.variables.insert(name.to_owned(), variable);
-                    variable
+                    (variable, true)
                 };
                 return Ok(Statement::Assign {
                     variable: variable.id,
                     value,
+                    declaration,
+                    mutable: variable.mutable,
                 });
             }
             if name == "println" && self.peek() == Some('(') {
@@ -1041,7 +1289,18 @@ impl<'a> Parser<'a> {
                 let field = self.identifier()?.to_owned();
                 if matches!(
                     field.as_str(),
-                    "class" | "def" | "end" | "return" | "self" | "nil" | "true" | "false" | "var"
+                    "class"
+                        | "def"
+                        | "end"
+                        | "return"
+                        | "self"
+                        | "nil"
+                        | "true"
+                        | "false"
+                        | "var"
+                        | "if"
+                        | "elif"
+                        | "else"
                 ) {
                     return Err(self.error(format!("invalid member name '{field}'")));
                 }
@@ -1119,7 +1378,18 @@ impl<'a> Parser<'a> {
                 let param = self.identifier()?.to_owned();
                 if matches!(
                     param.as_str(),
-                    "def" | "end" | "return" | "class" | "self" | "nil" | "true" | "false" | "var"
+                    "def"
+                        | "end"
+                        | "return"
+                        | "class"
+                        | "self"
+                        | "nil"
+                        | "true"
+                        | "false"
+                        | "var"
+                        | "if"
+                        | "elif"
+                        | "else"
                 ) {
                     return Err(self.error(format!("invalid parameter name '{param}'")));
                 }
@@ -1130,6 +1400,7 @@ impl<'a> Parser<'a> {
                         Variable {
                             id,
                             value_type: ValueType::Dynamic,
+                            mutable,
                         },
                     )
                     .is_some()
@@ -1894,26 +2165,35 @@ mod tests {
             [
                 Statement::Assign {
                     variable: 0,
-                    value: integer(1, IntegerType::I8)
+                    value: integer(1, IntegerType::I8),
+                    declaration: true,
+                    mutable: true,
                 },
                 Statement::Assign {
                     variable: 1,
                     value: Expression::Variable(Variable {
                         id: 0,
                         value_type: ValueType::Integer,
-                    })
+                        mutable: true,
+                    }),
+                    declaration: true,
+                    mutable: false,
                 },
                 Statement::Assign {
                     variable: 0,
-                    value: Expression::String("hello".into())
+                    value: Expression::String("hello".into()),
+                    declaration: false,
+                    mutable: true,
                 },
                 Statement::Print(Expression::Variable(Variable {
                     id: 0,
                     value_type: ValueType::String,
+                    mutable: true,
                 })),
                 Statement::Print(Expression::Variable(Variable {
                     id: 1,
                     value_type: ValueType::Integer,
+                    mutable: false,
                 })),
             ]
         );
@@ -1938,6 +2218,8 @@ mod tests {
                 Statement::Assign {
                     variable: 0,
                     value: integer(42, IntegerType::I8),
+                    declaration: true,
+                    mutable: true,
                 },
                 Statement::Assign {
                     variable: 0,
@@ -1946,14 +2228,18 @@ mod tests {
                             Variable {
                                 id: 0,
                                 value_type: ValueType::Integer,
+                                mutable: true,
                             }
                         )))),
                         vec![Expression::String("!".into()), integer(-1, IntegerType::I8)]
                     ),
+                    declaration: false,
+                    mutable: true,
                 },
                 Statement::Print(Expression::Variable(Variable {
                     id: 0,
                     value_type: ValueType::String,
+                    mutable: true,
                 })),
             ]
         );
