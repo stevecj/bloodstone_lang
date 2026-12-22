@@ -2,6 +2,7 @@
 #[derive(Clone)]
 enum BloodstoneValue {
     Nil,
+    Bool(bool),
     String(String),
     I8(i8),
     I16(i16),
@@ -37,7 +38,7 @@ macro_rules! bloodstone_value_from {
 }
 
 bloodstone_value_from! {
-    String => String, i8 => I8, i16 => I16, i32 => I32, i64 => I64,
+    bool => Bool, String => String, i8 => I8, i16 => I16, i32 => I32, i64 => I64,
     u8 => U8, u16 => U16, u32 => U32, u64 => U64, f32 => F32, f64 => F64,
 }
 
@@ -46,6 +47,7 @@ impl BloodstoneValue {
     fn kind(&self) -> &'static str {
         match self {
             Self::Nil => "nil",
+            Self::Bool(_) => "bool",
             Self::String(_) => "string",
             Self::F32(_) | Self::F64(_) => "float",
             Self::Object(value) => value.borrow().class,
@@ -56,6 +58,7 @@ impl BloodstoneValue {
     fn text(self) -> String {
         match self {
             Self::Nil => String::new(),
+            Self::Bool(value) => value.to_string(),
             Self::String(value) => value,
             Self::I8(value) => value.to_string(),
             Self::I16(value) => value.to_string(),
@@ -81,7 +84,10 @@ impl BloodstoneValue {
     }
 
     fn numeric_to_s(self) -> String {
-        if matches!(self, Self::Nil | Self::String(_) | Self::Object(_)) {
+        if matches!(
+            self,
+            Self::Nil | Self::Bool(_) | Self::String(_) | Self::Object(_)
+        ) {
             eprintln!("bloodstone: undefined method 'to_s' for {}", self.kind());
             std::process::exit(1);
         }

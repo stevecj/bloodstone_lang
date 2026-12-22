@@ -6,8 +6,9 @@ The current and only cross-compiler implementation is **Basic**, which
 prioritizes clarity and ease of modification. An optimizing **Release**
 implementation is planned for later.
 
-The current language supports strings, numbers, generic variables, functions,
-classes, and the built-in `println` function, plus string and numeric methods:
+The current language supports strings, numbers, `bool` values, generic
+variables, functions, classes, and the built-in `println` function, plus
+string and numeric methods:
 
 ```ruby
 println('Hello world!')
@@ -80,6 +81,16 @@ to zero.
 1.25f32     # f32
 1e3         # f64
 1_2.3__4_   # f64
+```
+
+`bool` literals are `true` and `false`. They can be printed, assigned,
+rebound, and used as class member defaults.
+
+```ruby
+var enabled = true
+println(enabled)
+enabled = false
+println(enabled)
 ```
 
 An immediately following period belongs to an unsuffixed integer literal,

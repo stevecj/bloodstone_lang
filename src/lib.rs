@@ -366,6 +366,7 @@ enum ValueType {
     String,
     Integer,
     Float,
+    Bool,
     Dynamic,
     Class,
 }
@@ -376,6 +377,7 @@ impl fmt::Display for ValueType {
             Self::String => write!(f, "string"),
             Self::Integer => write!(f, "integer"),
             Self::Float => write!(f, "float"),
+            Self::Bool => write!(f, "bool"),
             Self::Dynamic => write!(f, "value"),
             Self::Class => write!(f, "class"),
         }
@@ -445,6 +447,7 @@ enum Expression {
     String(String),
     Integer(IntegerLiteral),
     Float(FloatLiteral),
+    Bool(bool),
     Variable(Variable),
     Concat(Box<Expression>, Vec<Expression>),
     ToString(Box<Expression>),
@@ -473,6 +476,7 @@ impl Expression {
             Self::String(_) | Self::Concat(..) | Self::ToString(_) => ValueType::String,
             Self::Integer(_) => ValueType::Integer,
             Self::Float(_) => ValueType::Float,
+            Self::Bool(_) => ValueType::Bool,
             Self::Call(..)
             | Self::BuiltinPrint(..)
             | Self::Nil
@@ -510,6 +514,7 @@ impl Expression {
         match self.value_type() {
             ValueType::Float => format!("format!(\"{{:?}}\", {})", self.rust()),
             ValueType::Dynamic => format!("({}).numeric_to_s()", self.rust()),
+            ValueType::Bool => format!("{}.to_string()", self.rust()),
             _ => format!("({}).to_string()", self.rust()),
         }
     }
@@ -520,8 +525,12 @@ impl Expression {
             Self::String(value) => format!("String::from({value:?})"),
             Self::Integer(value) => format!("{}{}", value.value, value.integer_type.suffix()),
             Self::Float(value) => format!("{}{}", value.value, value.suffix),
+            Self::Bool(value) => value.to_string(),
             Self::Variable(variable)
-                if matches!(variable.value_type, ValueType::String | ValueType::Dynamic) =>
+                if matches!(
+                    variable.value_type,
+                    ValueType::String | ValueType::Bool | ValueType::Dynamic
+                ) =>
             {
                 format!("_bloodstone_{}.clone()", variable.id)
             }
@@ -564,7 +573,9 @@ impl Expression {
                 for argument in arguments {
                     let value = match argument.value_type() {
                         ValueType::String => argument.rust(),
-                        ValueType::Integer | ValueType::Float => argument.to_string_rust(),
+                        ValueType::Integer | ValueType::Float | ValueType::Bool => {
+                            argument.to_string_rust()
+                        }
                         ValueType::Dynamic => format!("({}).text()", argument.rust()),
                         ValueType::Class => unreachable!("class references are not values"),
                     };
@@ -875,7 +886,7 @@ impl<'a> Parser<'a> {
             }
             self.skip_inline_space();
             let name = self.identifier()?.to_owned();
-            if matches!(name.as_str(), "nil" | "self" | "var") {
+            if matches!(name.as_str(), "nil" | "self" | "true" | "false" | "var") {
                 return Err(self.error(format!("cannot declare variable '{name}'")));
             }
             if self.variables.contains_key(&name) {
@@ -901,7 +912,7 @@ impl<'a> Parser<'a> {
             let name = self.identifier()?;
             self.skip_space();
             if self.peek() == Some('=') {
-                if matches!(name, "nil" | "self") {
+                if matches!(name, "nil" | "self" | "true" | "false") {
                     return Err(self.error(format!("cannot assign to '{name}'")));
                 }
                 self.advance();
@@ -1030,7 +1041,7 @@ impl<'a> Parser<'a> {
                 let field = self.identifier()?.to_owned();
                 if matches!(
                     field.as_str(),
-                    "class" | "def" | "end" | "return" | "self" | "nil" | "var"
+                    "class" | "def" | "end" | "return" | "self" | "nil" | "true" | "false" | "var"
                 ) {
                     return Err(self.error(format!("invalid member name '{field}'")));
                 }
@@ -1046,6 +1057,7 @@ impl<'a> Parser<'a> {
                     Expression::String(_)
                         | Expression::Integer(_)
                         | Expression::Float(_)
+                        | Expression::Bool(_)
                         | Expression::Nil
                 ) {
                     return Err(self.error("class member defaults must be literals"));
@@ -1107,7 +1119,7 @@ impl<'a> Parser<'a> {
                 let param = self.identifier()?.to_owned();
                 if matches!(
                     param.as_str(),
-                    "def" | "end" | "return" | "class" | "self" | "nil" | "var"
+                    "def" | "end" | "return" | "class" | "self" | "nil" | "true" | "false" | "var"
                 ) {
                     return Err(self.error(format!("invalid parameter name '{param}'")));
                 }
@@ -1235,10 +1247,15 @@ impl<'a> Parser<'a> {
                 (ValueType::Dynamic, _) => {
                     Expression::Method(Box::new(receiver), method.to_owned(), arguments)
                 }
-                (ValueType::Integer | ValueType::Float, "to_s") if arguments.is_empty() => {
+                (ValueType::Integer | ValueType::Float | ValueType::Bool, "to_s")
+                    if arguments.is_empty() =>
+                {
                     Expression::ToString(Box::new(receiver))
                 }
-                (value_type @ (ValueType::Integer | ValueType::Float), "to_s") => {
+                (
+                    value_type @ (ValueType::Integer | ValueType::Float | ValueType::Bool),
+                    "to_s",
+                ) => {
                     return Err(Error {
                         line,
                         column,
@@ -1293,6 +1310,12 @@ impl<'a> Parser<'a> {
                 let column = self.column;
                 let name = self.identifier()?;
                 self.skip_inline_space();
+                if name == "true" {
+                    return Ok(Expression::Bool(true));
+                }
+                if name == "false" {
+                    return Ok(Expression::Bool(false));
+                }
                 if self.peek() == Some('(') {
                     self.advance();
                     self.skip_space();

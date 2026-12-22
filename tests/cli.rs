@@ -263,6 +263,10 @@ fn rejects_invalid_class_definitions_and_constructors() {
             "class A\n x = 1\n def f()\n @x = 2\n end\nend",
             "cannot assign to immutable member 'x'",
         ),
+        ("true = 1", "cannot assign to 'true'"),
+        ("false = 1", "cannot assign to 'false'"),
+        ("var true = 1", "cannot declare variable 'true'"),
+        ("def f(true)\nend", "invalid parameter name 'true'"),
         (
             "class A\n x = println('bad')\nend",
             "class member defaults must be literals",
@@ -678,6 +682,41 @@ println('types: '.concat(-128i8, ',', 1i16, ',', 1i32, ',', 1i64, ',', 255u8, ',
         run_program(&dir.path("integer_types")),
         b"127\n128\n-129\n255\n256\n18446744073709551615\n-32768\n\
           -2147483648\n-9223372036854775808\ntypes: -128,1,1,1,255,1,1,1\n"
+    );
+}
+
+#[test]
+fn compiles_and_runs_bool_literals() {
+    let dir = TestDir::new();
+    let source = dir.path("booleans.bls");
+    fs::write(
+        &source,
+        r#"println(true)
+println(false)
+println(true.to_s())
+println(false.to_s())
+var enabled = true
+enabled = false
+println(enabled)
+println('values: '.concat(true, ',', false))
+class Switch
+  var enabled = true
+end
+println(Switch.new().enabled)
+"#,
+    )
+    .unwrap();
+    let generated = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+    assert_success(&generated);
+    let generated = String::from_utf8(generated.stdout).unwrap();
+    assert!(generated.contains("println!(\"{}\", true);"));
+    assert!(generated.contains("println!(\"{}\", false);"));
+
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert_eq!(
+        run_program(&dir.path("booleans")),
+        b"true\nfalse\ntrue\nfalse\nfalse\nvalues: true,false\ntrue\n"
     );
 }
 
