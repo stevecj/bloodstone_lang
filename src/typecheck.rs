@@ -1,0 +1,478 @@
+use std::cell::Cell;
+use std::collections::HashMap;
+
+use super::{Class, Error, Expression, Statement};
+
+#[derive(Clone)]
+struct Signature {
+    parameters: Vec<String>,
+    result: String,
+}
+
+#[derive(Clone)]
+struct ClassInfo {
+    fields: HashMap<String, String>,
+    methods: HashMap<String, Signature>,
+}
+
+struct Checker {
+    functions: HashMap<String, Signature>,
+    classes: HashMap<String, ClassInfo>,
+    positions: HashMap<usize, (usize, usize)>,
+    position: Cell<(usize, usize)>,
+}
+
+fn signature(statement: &Statement) -> Signature {
+    if let Statement::Function {
+        parameter_types,
+        return_type,
+        ..
+    } = statement
+    {
+        Signature {
+            parameters: parameter_types
+                .iter()
+                .map(|ty| ty.as_deref().unwrap_or("any").to_owned())
+                .collect(),
+            result: return_type.as_deref().unwrap_or("any").to_owned(),
+        }
+    } else {
+        unreachable!()
+    }
+}
+
+fn literal_type(expression: &Expression) -> &'static str {
+    match expression {
+        Expression::String(_) | Expression::Concat(..) | Expression::ToString(_) => "string",
+        Expression::Integer(value) => value.integer_type.suffix(),
+        Expression::Float(value) => value.suffix,
+        Expression::Bool(_) => "bool",
+        Expression::Null | Expression::BuiltinPrint(_) => "null",
+        _ => "any",
+    }
+}
+
+impl Checker {
+    fn error(&self, message: impl Into<String>) -> Error {
+        let (line, column) = self.position.get();
+        Error {
+            line,
+            column,
+            message: message.into(),
+        }
+    }
+
+    fn locate(&self, statement: &Statement) {
+        let key = statement as *const Statement as usize;
+        if let Some(position) = self.positions.get(&key) {
+            self.position.set(*position);
+        }
+    }
+
+    fn valid_type(&self, name: &str) -> Result<(), Error> {
+        if matches!(
+            name,
+            "any"
+                | "null"
+                | "bool"
+                | "string"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "f32"
+                | "f64"
+        ) || self.classes.contains_key(name)
+        {
+            Ok(())
+        } else {
+            Err(self.error(format!("unknown type '{name}'")))
+        }
+    }
+
+    fn compatible(&self, expected: &str, actual: &str) -> Result<(), Error> {
+        if expected == "any" || actual == "any" || expected == actual {
+            Ok(())
+        } else {
+            Err(self.error(format!("type mismatch: expected {expected}, got {actual}")))
+        }
+    }
+
+    fn arguments(
+        &self,
+        arguments: &[Expression],
+        signature: &Signature,
+        variables: &HashMap<usize, String>,
+        class: Option<&str>,
+    ) -> Result<(), Error> {
+        for (index, argument) in arguments.iter().enumerate() {
+            let actual = self.expression(argument, variables, class)?;
+            if let Some(expected) = signature.parameters.get(index) {
+                self.compatible(expected, &actual)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn expression(
+        &self,
+        expression: &Expression,
+        variables: &HashMap<usize, String>,
+        class: Option<&str>,
+    ) -> Result<String, Error> {
+        let result = match expression {
+            Expression::Variable(variable) => variables
+                .get(&variable.id)
+                .cloned()
+                .unwrap_or_else(|| "any".into()),
+            Expression::SelfRef => class.unwrap_or("any").to_owned(),
+            Expression::ClassRef(name) => name.clone(),
+            Expression::Construct(name, arguments) => {
+                if let Some(info) = self.classes.get(name) {
+                    if let Some(init) = info.methods.get("init") {
+                        self.arguments(arguments, init, variables, class)?;
+                    } else {
+                        for argument in arguments {
+                            self.expression(argument, variables, class)?;
+                        }
+                    }
+                }
+                name.clone()
+            }
+            Expression::Call(name, arguments) => {
+                if let Some(signature) = self.functions.get(name) {
+                    self.arguments(arguments, signature, variables, class)?;
+                    signature.result.clone()
+                } else {
+                    "any".into()
+                }
+            }
+            Expression::ImplicitCall(name, arguments) => {
+                let signature = class
+                    .and_then(|name| self.classes.get(name))
+                    .and_then(|info| info.methods.get(name))
+                    .or_else(|| self.functions.get(name));
+                if let Some(signature) = signature {
+                    self.arguments(arguments, signature, variables, class)?;
+                    signature.result.clone()
+                } else {
+                    "any".into()
+                }
+            }
+            Expression::Member(receiver, name, _) => {
+                let receiver = self.expression(receiver, variables, class)?;
+                self.classes
+                    .get(&receiver)
+                    .and_then(|info| info.fields.get(name))
+                    .cloned()
+                    .unwrap_or_else(|| "any".into())
+            }
+            Expression::Method(receiver, name, arguments) => {
+                let receiver = self.expression(receiver, variables, class)?;
+                if let Some(signature) = self
+                    .classes
+                    .get(&receiver)
+                    .and_then(|info| info.methods.get(name))
+                {
+                    self.arguments(arguments, signature, variables, class)?;
+                    signature.result.clone()
+                } else {
+                    for argument in arguments {
+                        self.expression(argument, variables, class)?;
+                    }
+                    if (name == "to_s"
+                        && (matches!(
+                            receiver.as_str(),
+                            "bool"
+                                | "i8"
+                                | "i16"
+                                | "i32"
+                                | "i64"
+                                | "u8"
+                                | "u16"
+                                | "u32"
+                                | "u64"
+                                | "f32"
+                                | "f64"
+                        ) || self.classes.contains_key(&receiver)))
+                        || (receiver == "string" && name == "concat")
+                    {
+                        "string".into()
+                    } else {
+                        "any".into()
+                    }
+                }
+            }
+            Expression::Concat(receiver, arguments) => {
+                self.expression(receiver, variables, class)?;
+                for argument in arguments {
+                    self.expression(argument, variables, class)?;
+                }
+                "string".into()
+            }
+            Expression::ToString(value) | Expression::BuiltinPrint(value) => {
+                self.expression(value, variables, class)?;
+                literal_type(expression).into()
+            }
+            _ => literal_type(expression).into(),
+        };
+        Ok(result)
+    }
+
+    fn body(
+        &self,
+        body: &mut [Statement],
+        variables: &mut HashMap<usize, String>,
+        class: Option<&str>,
+        return_type: Option<&str>,
+        implicit_return: bool,
+    ) -> Result<(), Error> {
+        if body.is_empty() && implicit_return {
+            if let Some(expected) = return_type {
+                self.compatible(expected, "null")?;
+            }
+        }
+        let len = body.len();
+        for (index, statement) in body.iter_mut().enumerate() {
+            self.locate(statement);
+            let is_last = implicit_return && index + 1 == len;
+            let result = match statement {
+                Statement::Assign {
+                    variable,
+                    value,
+                    declaration,
+                    mutable,
+                    annotation,
+                } => {
+                    let actual = self.expression(value, variables, class)?;
+                    if *declaration {
+                        if let Some(expected) = annotation.as_deref() {
+                            self.valid_type(expected)?;
+                            self.compatible(expected, &actual)?;
+                            variables.insert(*variable, expected.to_owned());
+                        } else {
+                            variables.insert(
+                                *variable,
+                                if *mutable {
+                                    "any".into()
+                                } else {
+                                    actual.clone()
+                                },
+                            );
+                        }
+                    } else {
+                        let expected = variables.get(variable).map(String::as_str).unwrap_or("any");
+                        self.compatible(expected, &actual)?;
+                        if expected != "any" {
+                            *annotation = Some(expected.to_owned());
+                        }
+                    }
+                    match variables.get(variable).map(String::as_str) {
+                        Some(expected) if expected != "any" => expected.to_owned(),
+                        _ => actual,
+                    }
+                }
+                Statement::Print(value) => {
+                    self.expression(value, variables, class)?;
+                    "null".into()
+                }
+                Statement::Expression(value) => self.expression(value, variables, class)?,
+                Statement::Return(value) => {
+                    let actual = if let Some(value) = value {
+                        self.expression(value, variables, class)?
+                    } else {
+                        "null".into()
+                    };
+                    if let Some(expected) = return_type {
+                        self.compatible(expected, &actual)?;
+                    }
+                    continue;
+                }
+                Statement::SetMember {
+                    receiver,
+                    name,
+                    value,
+                } => {
+                    let receiver = self.expression(receiver, variables, class)?;
+                    let actual = self.expression(value, variables, class)?;
+                    let expected = self
+                        .classes
+                        .get(&receiver)
+                        .and_then(|info| info.fields.get(name));
+                    if let Some(expected) = expected {
+                        self.compatible(expected, &actual)?;
+                    }
+                    expected
+                        .filter(|ty| ty.as_str() != "any")
+                        .cloned()
+                        .unwrap_or(actual)
+                }
+                Statement::Conditional {
+                    condition,
+                    then_body,
+                    elifs,
+                    else_body,
+                } => {
+                    let position = self.position.get();
+                    self.expression(condition, variables, class)?;
+                    self.body(then_body, variables, class, return_type, is_last)?;
+                    for (condition, body) in elifs {
+                        self.position.set(position);
+                        self.expression(condition, variables, class)?;
+                        self.body(body, variables, class, return_type, is_last)?;
+                    }
+                    self.position.set(position);
+                    self.body(else_body, variables, class, return_type, is_last)?;
+                    continue;
+                }
+                Statement::Function { .. } | Statement::Class(_) => continue,
+            };
+            if is_last {
+                if let Some(expected) = return_type {
+                    self.compatible(expected, &result)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn class_info(class: &Class) -> ClassInfo {
+    let fields = class
+        .fields
+        .iter()
+        .map(|field| {
+            let ty = field.annotation.clone().unwrap_or_else(|| {
+                if field.mutable {
+                    "any".into()
+                } else {
+                    literal_type(&field.default).into()
+                }
+            });
+            (field.name.clone(), ty)
+        })
+        .collect();
+    let methods = class
+        .methods
+        .iter()
+        .map(|method| match method {
+            Statement::Function { name, .. } => (name.clone(), signature(method)),
+            _ => unreachable!(),
+        })
+        .collect();
+    ClassInfo { fields, methods }
+}
+
+fn check_function(
+    checker: &Checker,
+    statement: &mut Statement,
+    class: Option<&str>,
+) -> Result<(), Error> {
+    checker.locate(statement);
+    if let Statement::Function {
+        parameter_types,
+        return_type,
+        body,
+        ..
+    } = statement
+    {
+        let mut variables = HashMap::new();
+        for (index, ty) in parameter_types.iter().enumerate() {
+            let ty = ty.as_deref().unwrap_or("any");
+            checker.valid_type(ty)?;
+            variables.insert(index, ty.to_owned());
+        }
+        if let Some(ty) = return_type {
+            checker.valid_type(ty)?;
+        }
+        checker.body(body, &mut variables, class, return_type.as_deref(), true)?;
+    }
+    Ok(())
+}
+
+fn collect_positions(
+    statements: &[Statement],
+    positions: &mut impl Iterator<Item = (usize, usize)>,
+    output: &mut HashMap<usize, (usize, usize)>,
+) {
+    // The parser records statements in preorder; their vectors stay fixed
+    // while type checking, so their addresses identify them across passes.
+    for statement in statements {
+        output.insert(
+            statement as *const Statement as usize,
+            positions
+                .next()
+                .expect("each statement has a source position"),
+        );
+        match statement {
+            Statement::Function { body, .. } => collect_positions(body, positions, output),
+            Statement::Class(class) => collect_positions(&class.methods, positions, output),
+            Statement::Conditional {
+                then_body,
+                elifs,
+                else_body,
+                ..
+            } => {
+                collect_positions(then_body, positions, output);
+                for (_, body) in elifs {
+                    collect_positions(body, positions, output);
+                }
+                collect_positions(else_body, positions, output);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn check(
+    statements: &mut [Statement],
+    positions: &[(usize, usize)],
+) -> Result<(), Error> {
+    let functions = statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::Function { name, .. } => Some((name.clone(), signature(statement))),
+            _ => None,
+        })
+        .collect();
+    let classes = statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::Class(class) => Some((class.name.clone(), class_info(class))),
+            _ => None,
+        })
+        .collect();
+    let mut position_map = HashMap::new();
+    let mut positions = positions.iter().copied();
+    collect_positions(statements, &mut positions, &mut position_map);
+    debug_assert!(positions.next().is_none());
+    let checker = Checker {
+        functions,
+        classes,
+        positions: position_map,
+        position: Cell::new((1, 1)),
+    };
+    for statement in statements.iter_mut() {
+        match statement {
+            Statement::Function { .. } => check_function(&checker, statement, None)?,
+            Statement::Class(class) => {
+                for field in &class.fields {
+                    checker.position.set(field.position);
+                    if let Some(expected) = &field.annotation {
+                        checker.valid_type(expected)?;
+                        checker.compatible(expected, literal_type(&field.default))?;
+                    }
+                }
+                for method in &mut class.methods {
+                    check_function(&checker, method, Some(&class.name))?;
+                }
+            }
+            _ => {}
+        }
+    }
+    checker.body(statements, &mut HashMap::new(), None, None, false)
+}

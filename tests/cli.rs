@@ -848,6 +848,170 @@ fn literal_only_conditionals_compile_without_warnings() {
 }
 
 #[test]
+fn typed_variables_functions_and_classes() {
+    let dir = TestDir::new();
+    let source = dir.path("types.bls");
+    fs::write(
+        &source,
+        r#"def identity(value: i16) -> i16
+  value
+end
+def forward(value: any) -> i16
+  identity(value)
+end
+def replace(var value: i16, next)
+  value = next
+  value
+end
+class Box
+  var number: i16 = 1i16
+  def init(value: i16)
+    @number = value
+  end
+  def get() -> i16
+    @number
+  end
+end
+var number: i16 = 4i16
+number = forward(5i16)
+number = replace(number, 6i16)
+box: Box = Box.new(number)
+println(box.get())
+var dynamic: any = 'hello'
+dynamic = box
+println(dynamic.get())
+immutable: any = Box.new(7i16)
+println(immutable.get())
+var changing = 1
+if false
+  changing = 'bad'
+end
+println(changing.to_s())
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(run_program(&dir.path("types")), b"6\n6\n7\n1\n");
+}
+
+#[test]
+fn typed_conflicts_are_reported_before_rustc() {
+    let dir = TestDir::new();
+    let source = dir.path("type_errors.bls");
+    for program in [
+        "x: i16 = 1",
+        "var x: i8 = 1\nx = 'bad'",
+        "x = 1\ndef f(x: i16)\nend\nf(x)",
+        "def f() -> bool\n  'bad'\nend",
+        "def f() -> bool\n  return null\nend",
+        "def f() -> bool\n  if true\n    true\n  else\n    1\n  end\nend",
+        "class A\nend\nx: A = null",
+        "class A\n var x: bool = false\nend\na = A.new()\na.x = 1",
+        "class A\n def init(x: bool)\n end\nend\nA.new(1)",
+        "class A\n def f(x: bool)\n end\nend\na = A.new()\na.f(1)",
+        "def f(x: i8)\n y: i8 = x.to_s()\nend",
+        "def f(x) -> bool\n y: i8 = x\nend",
+        "use_it(1)\ndef use_it(x: i16)\nend",
+        "value = get()\ndef get() -> i8\n 1\nend\ndef use_it(x: i16)\nend\nuse_it(value)",
+        "class A\nend\nclass B\nend\nvalue = A.new()\ndef use_it(x: B)\nend\nuse_it(value)",
+        "def f() -> Missing\n null\nend",
+        "x: Unknown = 1",
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "accepted {program}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("type") || stderr.contains("expected"),
+            "{program}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn typed_literals_forward_references_and_diagnostic_locations() {
+    let dir = TestDir::new();
+    let source = dir.path("type_literals.bls");
+    fs::write(
+        &source,
+        r#"println(identity(1i16))
+def identity(value: i16) -> i16
+  value
+end
+def alternate value: i8 -> i8
+  value
+end
+println(alternate(2))
+a: i8 = 1i8
+b: i16 = 1i16
+c: i32 = 1i32
+d: i64 = 1i64
+e: u8 = 1u8
+f: u16 = 1u16
+g: u32 = 1u32
+h: u64 = 1u64
+i: f32 = 1f32
+j: f64 = 1f64
+k: bool = true
+l: string = ''
+m: null = null
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(run_program(&dir.path("type_literals")), b"1\n2\n");
+
+    fs::write(&source, "\n\n  value: i16 = 1\n").unwrap();
+    let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains(":3:3: type mismatch: expected i16, got i8"));
+}
+
+#[test]
+fn any_to_typed_boundaries_are_checked_at_runtime() {
+    let dir = TestDir::new();
+    let source = dir.path("dynamic_types.bls");
+    for (program, expected) in [
+        (
+            "def f(x: i8)\n x\nend\ndef call(x)\n f(x)\nend\ncall('bad')",
+            "expected i8",
+        ),
+        ("def f(x)\n y: i8 = x\nend\nf('bad')", "expected i8"),
+        ("def f(x) -> i8\n x\nend\nf('bad')", "expected i8"),
+        (
+            "class A\n var x: i8 = 1\nend\ndef f(a, x)\n a.x = x\nend\nf(A.new(), 'bad')",
+            "expected i8",
+        ),
+        (
+            "def f(var x: i8, y)\n x = y\nend\nf(1, 'bad')",
+            "expected i8",
+        ),
+        (
+            "def f(x: i8)\n x\nend\ndef call(x)\n f(x)\nend\ncall(1i16)",
+            "expected i8, got i16",
+        ),
+        (
+            "class A\nend\nclass B\nend\ndef f(x)\n y: A = x\nend\nf(B.new())",
+            "expected A",
+        ),
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg(&source).output().unwrap();
+        assert_success(&output);
+        let output = Command::new(dir.path("dynamic_types")).output().unwrap();
+        assert!(!output.status.success(), "accepted {program}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+}
+
+#[test]
 fn null_is_a_literal_and_nil_is_an_identifier() {
     let dir = TestDir::new();
     let source = dir.path("null.bls");

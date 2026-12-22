@@ -25,6 +25,50 @@ struct BloodstoneObject {
 struct BloodstoneField {
     mutable: bool,
     value: BloodstoneValue,
+    type_name: Option<&'static str>,
+}
+
+#[allow(dead_code)]
+fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneValue {
+    let matches = match (expected, &value) {
+        ("any", _)
+        | ("null", BloodstoneValue::Null)
+        | ("bool", BloodstoneValue::Bool(_))
+        | ("string", BloodstoneValue::String(_))
+        | ("i8", BloodstoneValue::I8(_))
+        | ("i16", BloodstoneValue::I16(_))
+        | ("i32", BloodstoneValue::I32(_))
+        | ("i64", BloodstoneValue::I64(_))
+        | ("u8", BloodstoneValue::U8(_))
+        | ("u16", BloodstoneValue::U16(_))
+        | ("u32", BloodstoneValue::U32(_))
+        | ("u64", BloodstoneValue::U64(_))
+        | ("f32", BloodstoneValue::F32(_))
+        | ("f64", BloodstoneValue::F64(_)) => true,
+        (name, BloodstoneValue::Object(object)) => object.borrow().class == name,
+        _ => false,
+    };
+    if !matches {
+        let actual = match &value {
+            BloodstoneValue::Null => "null",
+            BloodstoneValue::Bool(_) => "bool",
+            BloodstoneValue::String(_) => "string",
+            BloodstoneValue::I8(_) => "i8",
+            BloodstoneValue::I16(_) => "i16",
+            BloodstoneValue::I32(_) => "i32",
+            BloodstoneValue::I64(_) => "i64",
+            BloodstoneValue::U8(_) => "u8",
+            BloodstoneValue::U16(_) => "u16",
+            BloodstoneValue::U32(_) => "u32",
+            BloodstoneValue::U64(_) => "u64",
+            BloodstoneValue::F32(_) => "f32",
+            BloodstoneValue::F64(_) => "f64",
+            BloodstoneValue::Object(object) => object.borrow().class,
+        };
+        eprintln!("bloodstone: expected {expected}, got {actual}");
+        std::process::exit(1);
+    }
+    value
 }
 
 macro_rules! bloodstone_value_from {
@@ -147,6 +191,10 @@ impl BloodstoneValue {
                     eprintln!("bloodstone: cannot assign to immutable member '{name}'");
                     std::process::exit(1);
                 }
+                let value = match field.type_name {
+                    Some(name) => _bloodstone_check_type(value, name),
+                    None => value,
+                };
                 field.value = value.clone();
                 value
             }

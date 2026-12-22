@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+mod typecheck;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Error {
     pub line: usize,
@@ -29,13 +31,16 @@ pub fn compile(source: &str) -> Result<String, Error> {
         match statement {
             Statement::Function {
                 name,
-                parameters,
                 body,
+                parameter_types,
+                return_type,
+                ..
             } => {
                 emit_function(
                     &mut output,
                     &format!("_bloodstone_function_{name}"),
-                    *parameters,
+                    parameter_types,
+                    return_type.as_deref(),
                     body,
                     false,
                 );
@@ -44,14 +49,17 @@ pub fn compile(source: &str) -> Result<String, Error> {
                 for method in &class.methods {
                     if let Statement::Function {
                         name,
-                        parameters,
                         body,
+                        parameter_types,
+                        return_type,
+                        ..
                     } = method
                     {
                         emit_function(
                             &mut output,
                             &method_rust_name(&class.name, name),
-                            *parameters,
+                            parameter_types,
+                            return_type.as_deref(),
                             body,
                             true,
                         );
@@ -108,7 +116,8 @@ fn statement_mutates_parameter(statement: &Statement, index: usize) -> bool {
 fn emit_function(
     output: &mut String,
     name: &str,
-    parameters: usize,
+    parameter_types: &[Option<String>],
+    return_type: Option<&str>,
     body: &[Statement],
     method: bool,
 ) {
@@ -118,13 +127,14 @@ fn emit_function(
     if method {
         output.push_str("_bloodstone_self: BloodstoneValue");
     }
-    for index in 0..parameters {
+    for (index, annotation) in parameter_types.iter().enumerate() {
         if method || index > 0 {
             output.push_str(", ");
         }
-        if body
-            .iter()
-            .any(|statement| statement_mutates_parameter(statement, index))
+        if annotation.as_deref().is_none_or(|ty| ty == "any")
+            && body
+                .iter()
+                .any(|statement| statement_mutates_parameter(statement, index))
         {
             output.push_str(&format!("mut _bloodstone_{index}: BloodstoneValue"));
         } else {
@@ -132,11 +142,34 @@ fn emit_function(
         }
     }
     output.push_str(") -> BloodstoneValue {\n");
+    for (index, annotation) in parameter_types.iter().enumerate() {
+        if let Some(annotation) = annotation.as_deref().filter(|ty| *ty != "any") {
+            let mutable = if body
+                .iter()
+                .any(|statement| statement_mutates_parameter(statement, index))
+            {
+                "mut "
+            } else {
+                ""
+            };
+            output.push_str(&format!(
+                "    let {mutable}_bloodstone_{index} = _bloodstone_check_type(_bloodstone_{index}, {annotation:?});\n"
+            ));
+        }
+    }
+    if return_type.is_some_and(|ty| ty != "any") {
+        output.push_str("    let _bloodstone_result = (|| -> BloodstoneValue {\n");
+    }
     for (index, statement) in body.iter().enumerate() {
         emit_statement(output, statement, index + 1 == body.len());
     }
     if body.is_empty() {
         output.push_str("    BloodstoneValue::Null\n");
+    }
+    if let Some(annotation) = return_type.filter(|ty| *ty != "any") {
+        output.push_str(&format!(
+            "    }})();\n    _bloodstone_check_type(_bloodstone_result, {annotation:?})\n"
+        ));
     }
     output.push_str("}\n");
 }
@@ -150,9 +183,10 @@ fn emit_constructor(output: &mut String, class: &Class) {
     }
     for member in &class.fields {
         output.push_str(&format!(
-            "    fields.insert({:?}, BloodstoneField {{ mutable: {mutable}, value: BloodstoneValue::from({}) }});\n",
+            "    fields.insert({:?}, BloodstoneField {{ mutable: {mutable}, value: BloodstoneValue::from({}), type_name: {:?} }});\n",
             member.name,
             member.default.rust(),
+            member.annotation.as_deref().filter(|ty| *ty != "any"),
             mutable = member.mutable,
         ));
     }
@@ -289,21 +323,26 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
             value,
             declaration,
             mutable,
+            annotation,
         } => {
+            let value = match annotation.as_deref().filter(|ty| *ty != "any") {
+                Some(annotation) => format!(
+                    "_bloodstone_check_type({}, {annotation:?})",
+                    value.bloodstone_rust()
+                ),
+                None => value.bloodstone_rust(),
+            };
             if *declaration {
                 let binding = if *mutable { "let mut " } else { "let " };
                 output.push_str(&format!(
                     "    {binding}_bloodstone_{variable} = {};\n",
-                    value.bloodstone_rust()
+                    value
                 ));
                 if is_last {
                     output.push_str(&format!("    _bloodstone_{variable}.clone()\n"));
                 }
             } else if *mutable {
-                output.push_str(&format!(
-                    "    _bloodstone_{variable} = {};\n",
-                    value.bloodstone_rust()
-                ));
+                output.push_str(&format!("    _bloodstone_{variable} = {};\n", value));
                 if is_last {
                     output.push_str(&format!("    _bloodstone_{variable}.clone()\n"));
                 }
@@ -411,6 +450,7 @@ enum Statement {
         value: Expression,
         declaration: bool,
         mutable: bool,
+        annotation: Option<String>,
     },
     Print(Expression),
     Expression(Expression),
@@ -418,6 +458,8 @@ enum Statement {
     Function {
         name: String,
         parameters: usize,
+        parameter_types: Vec<Option<String>>,
+        return_type: Option<String>,
         body: Vec<Statement>,
     },
     Class(Class),
@@ -446,6 +488,8 @@ struct Member {
     name: String,
     default: Expression,
     mutable: bool,
+    annotation: Option<String>,
+    position: (usize, usize),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -755,6 +799,7 @@ struct Parser<'a> {
     constructors: Vec<(String, usize, usize, usize)>,
     class_names: HashSet<String>,
     implicit_calls: Vec<(String, String, usize, usize, usize)>,
+    statement_positions: Vec<(usize, usize)>,
 }
 
 impl<'a> Parser<'a> {
@@ -775,6 +820,7 @@ impl<'a> Parser<'a> {
             constructors: Vec::new(),
             class_names: HashSet::new(),
             implicit_calls: Vec::new(),
+            statement_positions: Vec::new(),
         }
     }
 
@@ -841,7 +887,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse(mut self) -> Result<Vec<Statement>, Error> {
-        let statements = self.block(false)?;
+        let mut statements = self.block(false)?;
         let classes: HashMap<&str, &Class> = statements
             .iter()
             .filter_map(|statement| match statement {
@@ -955,6 +1001,7 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
         }
+        typecheck::check(&mut statements, &self.statement_positions)?;
         Ok(statements)
     }
 
@@ -1086,6 +1133,7 @@ impl<'a> Parser<'a> {
     }
 
     fn statement(&mut self) -> Result<Statement, Error> {
+        self.statement_positions.push((self.line, self.column));
         if self.at_keyword("if") {
             for _ in 0..2 {
                 self.advance();
@@ -1141,12 +1189,13 @@ impl<'a> Parser<'a> {
                 return Err(self.error(format!("variable '{name}' is already defined")));
             }
             self.skip_inline_space();
+            let annotation = self.type_annotation()?;
             self.expect('=')?;
             self.skip_space();
             let value = self.expression()?;
             let variable = Variable {
                 id: self.variables.len(),
-                value_type: value.value_type(),
+                value_type: ValueType::Dynamic,
                 mutable: true,
             };
             self.variables.insert(name.clone(), variable);
@@ -1156,23 +1205,32 @@ impl<'a> Parser<'a> {
                 value,
                 declaration: true,
                 mutable: true,
+                annotation,
             });
         }
         if matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
             let position = (self.offset, self.line, self.column);
             let name = self.identifier()?;
             self.skip_space();
-            if self.peek() == Some('=') {
+            if matches!(self.peek(), Some('=' | ':')) {
                 if matches!(
                     name,
                     "null" | "self" | "true" | "false" | "if" | "elif" | "else"
                 ) {
                     return Err(self.error(format!("cannot assign to '{name}'")));
                 }
-                self.advance();
+                let annotation = self.type_annotation()?;
+                self.expect('=')?;
                 self.skip_space();
                 let value = self.expression()?;
                 let (variable, declaration) = if let Some(variable) = self.variables.get_mut(name) {
+                    if annotation.is_some() {
+                        return Err(Error {
+                            line: position.1,
+                            column: position.2,
+                            message: "type annotations are only allowed on declarations".into(),
+                        });
+                    }
                     if !self.mutable_variables.contains(name) {
                         return Err(Error {
                             line: position.1,
@@ -1182,12 +1240,16 @@ impl<'a> Parser<'a> {
                             ),
                         });
                     }
-                    variable.value_type = value.value_type();
+                    variable.value_type = ValueType::Dynamic;
                     (*variable, false)
                 } else {
                     let variable = Variable {
                         id: self.variables.len(),
-                        value_type: value.value_type(),
+                        value_type: if annotation.as_deref() == Some("any") {
+                            ValueType::Dynamic
+                        } else {
+                            value.value_type()
+                        },
                         mutable: false,
                     };
                     self.variables.insert(name.to_owned(), variable);
@@ -1198,6 +1260,7 @@ impl<'a> Parser<'a> {
                     value,
                     declaration,
                     mutable: variable.mutable,
+                    annotation,
                 });
             }
             if name == "println" && self.peek() == Some('(') {
@@ -1275,6 +1338,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if self.at_keyword("def") {
+                self.statement_positions.push((self.line, self.column));
                 for _ in 0..3 {
                     self.advance();
                 }
@@ -1295,6 +1359,7 @@ impl<'a> Parser<'a> {
                 } else {
                     false
                 };
+                let position = (self.line, self.column);
                 let field = self.identifier()?.to_owned();
                 if matches!(
                     field.as_str(),
@@ -1317,6 +1382,7 @@ impl<'a> Parser<'a> {
                     return Err(self.error(format!("member '{field}' is already defined")));
                 }
                 self.skip_inline_space();
+                let annotation = self.type_annotation()?;
                 self.expect('=')?;
                 self.skip_space();
                 let value = self.primary()?;
@@ -1334,6 +1400,8 @@ impl<'a> Parser<'a> {
                     name: field,
                     default: value,
                     mutable,
+                    annotation,
+                    position,
                 });
             }
             self.skip_inline_space();
@@ -1369,11 +1437,12 @@ impl<'a> Parser<'a> {
             self.skip_space();
         }
         let mut parameters = HashMap::new();
+        let mut parameter_types = Vec::new();
         let mut mutable_parameters = HashSet::new();
         let has_parameters = if parenthesized {
             self.peek() != Some(')')
         } else {
-            !matches!(self.peek(), None | Some('\n' | ';'))
+            !matches!(self.peek(), None | Some('\n' | ';' | '-'))
         };
         if has_parameters {
             loop {
@@ -1404,6 +1473,8 @@ impl<'a> Parser<'a> {
                 ) {
                     return Err(self.error(format!("invalid parameter name '{param}'")));
                 }
+                self.skip_inline_space();
+                parameter_types.push(self.type_annotation()?);
                 let id = parameters.len();
                 if parameters
                     .insert(
@@ -1441,6 +1512,16 @@ impl<'a> Parser<'a> {
             self.expect(')')?;
             self.skip_inline_space();
         }
+        let return_type = if self.peek() == Some('-') {
+            self.advance();
+            self.expect('>')?;
+            self.skip_inline_space();
+            let name = self.identifier()?.to_owned();
+            self.skip_inline_space();
+            Some(name)
+        } else {
+            None
+        };
         if !matches!(self.peek(), Some('\n' | ';')) {
             return Err(self.error("expected a newline or ';' after function header"));
         }
@@ -1459,8 +1540,22 @@ impl<'a> Parser<'a> {
         Ok(Statement::Function {
             name,
             parameters: count,
+            parameter_types,
+            return_type,
             body,
         })
+    }
+
+    fn type_annotation(&mut self) -> Result<Option<String>, Error> {
+        self.skip_inline_space();
+        if self.peek() != Some(':') {
+            return Ok(None);
+        }
+        self.advance();
+        self.skip_inline_space();
+        let name = self.identifier()?.to_owned();
+        self.skip_inline_space();
+        Ok(Some(name))
     }
 
     fn identifier(&mut self) -> Result<&'a str, Error> {
@@ -2179,31 +2274,34 @@ mod tests {
                     value: integer(1, IntegerType::I8),
                     declaration: true,
                     mutable: true,
+                    annotation: None,
                 },
                 Statement::Assign {
                     variable: 1,
                     value: Expression::Variable(Variable {
                         id: 0,
-                        value_type: ValueType::Integer,
+                        value_type: ValueType::Dynamic,
                         mutable: true,
                     }),
                     declaration: true,
                     mutable: false,
+                    annotation: None,
                 },
                 Statement::Assign {
                     variable: 0,
                     value: Expression::String("hello".into()),
                     declaration: false,
                     mutable: true,
+                    annotation: None,
                 },
                 Statement::Print(Expression::Variable(Variable {
                     id: 0,
-                    value_type: ValueType::String,
+                    value_type: ValueType::Dynamic,
                     mutable: true,
                 })),
                 Statement::Print(Expression::Variable(Variable {
                     id: 1,
-                    value_type: ValueType::Integer,
+                    value_type: ValueType::Dynamic,
                     mutable: false,
                 })),
             ]
@@ -2231,25 +2329,30 @@ mod tests {
                     value: integer(42, IntegerType::I8),
                     declaration: true,
                     mutable: true,
+                    annotation: None,
                 },
                 Statement::Assign {
                     variable: 0,
-                    value: Expression::Concat(
-                        Box::new(Expression::ToString(Box::new(Expression::Variable(
-                            Variable {
+                    value: Expression::Method(
+                        Box::new(Expression::Method(
+                            Box::new(Expression::Variable(Variable {
                                 id: 0,
-                                value_type: ValueType::Integer,
+                                value_type: ValueType::Dynamic,
                                 mutable: true,
-                            }
-                        )))),
+                            })),
+                            "to_s".into(),
+                            vec![],
+                        )),
+                        "concat".into(),
                         vec![Expression::String("!".into()), integer(-1, IntegerType::I8)]
                     ),
                     declaration: false,
                     mutable: true,
+                    annotation: None,
                 },
                 Statement::Print(Expression::Variable(Variable {
                     id: 0,
-                    value_type: ValueType::String,
+                    value_type: ValueType::Dynamic,
                     mutable: true,
                 })),
             ]

@@ -115,11 +115,9 @@ the decimal point: write `1.0f32` or `1e3`, not `1.f32` or `1.e3`.
 
 Assign variables with `name = value` to create an immutable binding.
 Prefix declarations with `var` to allow rebinding without making the value
-itself mutable. Variables are generic
-and may be rebound to values of different types. Names start with an ASCII
-letter or underscore and continue with ASCII letters, digits, or
-underscores.
-Variables must be assigned before use.
+itself mutable. Names start with an ASCII letter or underscore and continue
+with ASCII letters, digits, or underscores. Variables must be assigned
+before use.
 
 ```ruby
 value = 1_000
@@ -129,8 +127,31 @@ message = 'goodbye'
 println(message)
 ```
 
-Define functions with `def` and `end`. Parameters are positional, named,
-and generic. They are immutable by default. Prefix a parameter with `var`
+Types are optional: write `name: type = value` for a variable or member,
+`argument: type` for a parameter, and `-> type` after a function's
+parameters for its return value. Supported types are `any`, `null`, `bool`,
+`string`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`,
+`f64`, and programmer-defined class names. Numeric types have distinct
+widths and do not implicitly convert; use a literal suffix when needed.
+Only `any` or `null` accepts `null`.
+
+Reassignable variables, parameters, and return values default to `any`,
+which accepts any value. An immutable variable without an annotation
+instead takes the type of its initializer, or `any` if that type is not
+known. Known type conflicts are compile errors. When a value of type `any`
+is assigned or passed to a typed target, or returned from a typed function,
+its type is checked at runtime.
+
+```ruby
+var count: i16 = 1i16
+def identity(value: i16) -> i16
+  value
+end
+count = identity(2i16)
+```
+
+Define functions with `def` and `end`. Parameters are positional and named.
+They are immutable by default. Prefix a parameter with `var`
 to allow rebinding it within the function body, as in
 `def replace(var value)`. This only rebinds the local parameter, not the
 caller's variable. Calls must provide exactly the declared number of
@@ -154,9 +175,9 @@ parameters and nested function definitions are not yet supported.
 
 Classes use `class` and `end`. Assignments in the class body declare
 immutable per-instance members and defaults. Prefix declarations with `var`
-to allow reassignment. Defaults must be string, numeric, or `null` literals.
-These declarations are processed at compile time. The only other permitted
-class-body statements are method definitions.
+to allow reassignment. Defaults must be string, numeric, boolean, or `null`
+literals. These declarations are processed at compile time. The only other
+permitted class-body statements are method definitions.
 
 ```ruby
 class Person
