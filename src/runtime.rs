@@ -42,7 +42,8 @@ bloodstone_value_from! {
     u8 => U8, u16 => U16, u32 => U32, u64 => U64, f32 => F32, f64 => F64,
 }
 
-fn _bloodstone_truthy(value: BloodstoneValue) -> bool {
+#[allow(dead_code)]
+fn _bloodstone_truthy(value: &BloodstoneValue) -> bool {
     !matches!(value, BloodstoneValue::Null | BloodstoneValue::Bool(false))
 }
 

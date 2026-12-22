@@ -746,6 +746,108 @@ println(choose('anything'))
 }
 
 #[test]
+fn conditional_truthiness_preserves_effects_without_cloning_bindings() {
+    let dir = TestDir::new();
+    let source = dir.path("truthiness.bls");
+    fs::write(
+        &source,
+        r#"def mark(value)
+  println('evaluated')
+  value
+end
+class Item
+  var field = null
+  def check()
+    if self
+      'self'
+    end
+  end
+end
+var value = ''
+if false
+  value = false
+end
+if value
+  println('empty string')
+end
+value = false
+if value
+  println('wrong')
+elif mark(null)
+  println('wrong')
+elif mark(0)
+  println('zero')
+elif mark(true)
+  println('wrong')
+end
+if mark(true)
+  println('true')
+end
+if 'prefix'.concat(mark(false))
+  println('concat')
+end
+if println('printed')
+  println('wrong')
+end
+item = Item.new()
+if item.field
+  println('wrong')
+else
+  println(item.check())
+end
+if 0.0
+  println('float')
+end
+if 'unique-condition-only'
+  println('literal')
+end
+"#,
+    )
+    .unwrap();
+    let generated = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+    assert_success(&generated);
+    let generated = String::from_utf8(generated.stdout).unwrap();
+    assert!(generated.contains("_bloodstone_truthy(&_bloodstone_0)"));
+    assert!(generated.contains("_bloodstone_truthy(&_bloodstone_self)"));
+    assert!(!generated.contains("_bloodstone_truthy(&_bloodstone_0.clone())"));
+    assert!(generated.contains("if false"));
+    assert!(generated.contains("if true"));
+    assert!(!generated.contains("String::from(\"unique-condition-only\")"));
+    assert!(!generated.contains("_bloodstone_truthy(&BloodstoneValue::from(0.0f64))"));
+
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        run_program(&dir.path("truthiness")),
+        b"empty string\nevaluated\nevaluated\nzero\nevaluated\ntrue\nevaluated\nconcat\nprinted\nself\nfloat\nliteral\n"
+    );
+}
+
+#[test]
+fn literal_only_conditionals_compile_without_warnings() {
+    let dir = TestDir::new();
+    let source = dir.path("literal_conditions.bls");
+    fs::write(
+        &source,
+        "if null\n  println('wrong')\nelif ''\n  println('yes')\nend\n",
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(run_program(&dir.path("literal_conditions")), b"yes\n");
+}
+
+#[test]
 fn null_is_a_literal_and_nil_is_an_identifier() {
     let dir = TestDir::new();
     let source = dir.path("null.bls");

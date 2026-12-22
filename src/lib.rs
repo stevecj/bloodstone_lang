@@ -364,14 +364,10 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
                 branch.push('}');
                 branch
             };
-            let mut expression =
-                format!("{{ if _bloodstone_truthy({}) ", condition.bloodstone_rust());
+            let mut expression = format!("{{ if {} ", condition.truthy_rust());
             expression.push_str(&emit_branch(then_body));
             for (condition, body) in elifs {
-                expression.push_str(&format!(
-                    " else if _bloodstone_truthy({}) ",
-                    condition.bloodstone_rust()
-                ));
+                expression.push_str(&format!(" else if {} ", condition.truthy_rust()));
                 expression.push_str(&emit_branch(body));
             }
             expression.push_str(" else ");
@@ -587,6 +583,19 @@ enum Expression {
 }
 
 impl Expression {
+    fn truthy_rust(&self) -> String {
+        match self {
+            Self::Bool(value) => value.to_string(),
+            Self::Null => "false".into(),
+            Self::String(_) | Self::Integer(_) | Self::Float(_) => "true".into(),
+            Self::Variable(variable) => {
+                format!("_bloodstone_truthy(&_bloodstone_{})", variable.id)
+            }
+            Self::SelfRef => "_bloodstone_truthy(&_bloodstone_self)".into(),
+            _ => format!("_bloodstone_truthy(&{})", self.bloodstone_rust()),
+        }
+    }
+
     fn bloodstone_rust(&self) -> String {
         match self {
             Self::Variable(..)
