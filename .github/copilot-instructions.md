@@ -12,13 +12,15 @@ and built-in `println` calls with strings, numbers, or objects.
 Integer suffixes choose explicit types or automatic signed/unsigned sizing;
 unsuffixed floats default to `f64`. An immediate period after an unsuffixed
 integer starts a float, so use `(1).to_s()` instead of `1.to_s()`. Variables
-are validated in source order and emitted as shadowed Rust bindings. Generic
-function arguments, return values, and class instances use the generated
-`BloodstoneValue` runtime in `src/runtime.rs`, embedded when needed.
+are validated in source order and emitted as shadowed Rust bindings. Bindings
+are immutable by default; `var` marks rebindable variables, parameters, and
+members. Generic function arguments, return values, and class instances use
+the generated runtime in `src/runtime.rs`, embedded when needed.
 Instances use shared references; their fixed fields are declared by
-literal-valued class-body assignments. Inside methods `@field` writes a
-member; reads may omit `@` when no local shadows it. Functions and methods
-have local scope and implicit returns. Float printing uses Rust debug format.
+literal-valued class-body assignments, with `var` marking mutable fields.
+Inside methods `@field` writes a mutable member; reads may omit `@` when no
+local shadows it. Functions and methods have local scope and implicit
+returns. Float printing uses Rust debug format.
 See README.md for supported syntax and limitations, and PLANNING.md for
 future design direction.
 Parser tests exercise literals and errors; `tests/cli.rs` compiles and

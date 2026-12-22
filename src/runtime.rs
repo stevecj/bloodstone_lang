@@ -18,7 +18,12 @@ enum BloodstoneValue {
 
 struct BloodstoneObject {
     class: &'static str,
-    fields: std::collections::HashMap<&'static str, BloodstoneValue>,
+    fields: std::collections::HashMap<&'static str, BloodstoneField>,
+}
+
+struct BloodstoneField {
+    mutable: bool,
+    value: BloodstoneValue,
 }
 
 macro_rules! bloodstone_value_from {
@@ -102,10 +107,14 @@ impl BloodstoneValue {
         match self {
             Self::Object(object) => {
                 let object = object.borrow();
-                object.fields.get(name).cloned().unwrap_or_else(|| {
-                    eprintln!("bloodstone: undefined member '{name}' for {}", object.class);
-                    std::process::exit(1);
-                })
+                object
+                    .fields
+                    .get(name)
+                    .map(|field| field.value.clone())
+                    .unwrap_or_else(|| {
+                        eprintln!("bloodstone: undefined member '{name}' for {}", object.class);
+                        std::process::exit(1);
+                    })
             }
             other => {
                 eprintln!("bloodstone: undefined member '{name}' for {}", other.kind());
@@ -123,7 +132,11 @@ impl BloodstoneValue {
                     eprintln!("bloodstone: undefined member '{name}' for {class}");
                     std::process::exit(1);
                 });
-                *field = value.clone();
+                if !field.mutable {
+                    eprintln!("bloodstone: cannot assign to immutable member '{name}'");
+                    std::process::exit(1);
+                }
+                field.value = value.clone();
                 value
             }
             other => {

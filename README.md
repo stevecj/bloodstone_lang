@@ -88,24 +88,28 @@ period after a suffix can start a method call, as in `1.0.to_s()` and
 `1i8.to_s()`. Rust-style float suffixes and exponents require digits after
 the decimal point: write `1.0f32` or `1e3`, not `1.f32` or `1.e3`.
 
-Assign variables with `name = value`; the value can be a string, a number,
-another variable, or a method call. Names start with an ASCII letter or
-underscore and continue with ASCII letters, digits, or underscores.
-Variables must be assigned before use. They are generic and can be
-reassigned to values of different types:
+Assign variables with `name = value` to create an immutable binding.
+Prefix declarations with `var` to allow rebinding without making the value
+itself mutable. Variables are generic
+and may be rebound to values of different types. Names start with an ASCII
+letter or underscore and continue with ASCII letters, digits, or
+underscores.
+Variables must be assigned before use.
 
 ```ruby
 value = 1_000
 println(value)
-value = 'hello'
-println(value)
+var message = 'hello'
+message = 'goodbye'
+println(message)
 ```
 
 Define functions with `def` and `end`. Parameters are positional, named,
-and generic; calls must provide exactly the declared number of arguments.
-The last expression or assignment supplies the return value, or `return`
-can be used explicitly. A bare `return`, an empty body, or a final `println`
-returns `nil`, which prints as an empty line.
+and generic. They are immutable unless declared with `var`, as in
+`def replace(var value)`. Calls must provide exactly the declared number of
+arguments. The last expression or assignment supplies the return value, or
+`return` can be used explicitly. A bare `return`, an empty body, or a final
+`println` returns `nil`, which prints as an empty line.
 
 ```ruby
 def greeting(name, count)
@@ -122,13 +126,14 @@ parameters may also be written without them. Default, keyword, and variadic
 parameters and nested function definitions are not yet supported.
 
 Classes use `class` and `end`. Assignments in the class body declare
-per-instance members and their defaults; defaults must be string, numeric, or
-`nil` literals. These declarations are processed at compile time. The only
-other permitted class-body statements are method definitions.
+immutable per-instance members and defaults. Prefix declarations with `var`
+to allow reassignment. Defaults must be string, numeric, or `nil` literals.
+These declarations are processed at compile time. The only other permitted
+class-body statements are method definitions.
 
 ```ruby
 class Person
-  name = 'anonymous'
+  var name = 'anonymous'
 
   def init(name)
     @name = name
@@ -146,16 +151,18 @@ println(person.greeting())
 ```
 
 `ClassName.new(...)` creates an instance and calls `init(...)` if it is
-defined. Without `init`, `new()` takes no arguments. Instances are references,
-so assigning one to another variable shares the same instance. Reference cycles
-are not currently reclaimed.
+defined. Without `init`, `new()` takes no arguments. Instances are
+references, so assigning one to another variable shares the same instance.
+Reference cycles are not currently reclaimed.
 
-Members are accessed directly as `instance.name` or `instance.name = value`;
-they must have been declared in the class body. Inside an instance method,
-write members with `@name = value`; reads can use `@name` or bare `name`.
-Local variables and parameters take precedence for bare reads. `self` refers
-to the current instance; calls like `method()` resolve to an instance method
-before a top-level function. Class definitions and their members are fixed;
+Members are accessed directly as `instance.name` or
+`instance.name = value`; they must have been declared in the class body
+and must be declared with `var` to allow writes. Inside an instance method,
+write mutable members with `@name = value`; reads can use `@name` or bare
+member names when no local variable shadows them. Local variables and
+parameters take precedence for bare reads. `self` refers to the current
+instance; calls like `method()` resolve to an instance method before a
+top-level function. Class definitions and their members are fixed;
 inheritance and nested class definitions are not supported.
 
 The default string type is immutable. Strings use Ruby-style single or double

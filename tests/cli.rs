@@ -54,8 +54,8 @@ fn defines_classes_with_declared_members_and_methods() {
     fs::write(
         &source,
         r#"class Person
-  name = 'anonymous'
-  age = 0
+          var name = 'anonymous'
+          var age = 0
   note = nil
   def init(name)
     @name = name
@@ -144,7 +144,7 @@ fn class_references_and_member_assignment_evaluate_once() {
     fs::write(
         &source,
         r#"class Holder
-  item = nil
+          var item = nil
   def init(item)
     @item = item
   end
@@ -200,13 +200,13 @@ fn initialize_is_an_ordinary_method_not_a_constructor() {
     fs::write(
         &source,
         r#"class Legacy
-  value = 'default'
+          var value = 'default'
   def initialize(value)
     @value = value
   end
 end
 class Current
-  value = 'default'
+  var value = 'default'
   def init(value)
     @value = value
   end
@@ -260,6 +260,10 @@ fn rejects_invalid_class_definitions_and_constructors() {
             "use '@x' to assign",
         ),
         (
+            "class A\n x = 1\n def f()\n @x = 2\n end\nend",
+            "cannot assign to immutable member 'x'",
+        ),
+        (
             "class A\n x = println('bad')\nend",
             "class member defaults must be literals",
         ),
@@ -309,6 +313,10 @@ fn rejects_undeclared_members_and_invalid_methods_at_runtime() {
         (
             "class A\n x = 1\nend\na = A.new()\nprintln(a.missing)",
             "undefined member 'missing' for A",
+        ),
+        (
+            "class A\n x = 1\nend\na = A.new()\na.x = 2",
+            "cannot assign to immutable member 'x'",
         ),
         (
             "class A\n x = 1\nend\na = A.new()\na.missing = 2",
@@ -370,7 +378,7 @@ def side(value)
   println(value)
   value
 end
-def change(value)
+def change(var value)
   value = 'inside'
 end
 outer = 'outside'
@@ -542,14 +550,14 @@ println(-0)
 println(000_012)
 println(9_223_372_036_854_775_807)
 println(-9_223_372_036_854_775_808)
-value = 1_234
+var value = 1_234
 saved = value
 value = "hello 😀"
 println(value)
 println(saved)
-saved = value
+var saved_again = value
 value = -2
-println(saved)
+println(saved_again)
 println(value)
 match = 42
 _name9 = match
@@ -575,12 +583,53 @@ println(println)
 }
 
 #[test]
+fn immutable_bindings_require_var_for_reassignment() {
+    let dir = TestDir::new();
+    let source = dir.path("binding_mutability.bls");
+    fs::write(
+        &source,
+        r#"var value = 1
+value = 'changed'
+println(value)
+def replace(var argument)
+  argument = 2.5
+end
+println(replace('original'))
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("binding_mutability")),
+        b"changed\n2.5\n"
+    );
+
+    for (program, expected) in [
+        ("value = 1\nvalue = 2", "immutable variable 'value'"),
+        (
+            "def replace(value)\n value = 2\nend",
+            "immutable variable 'value'",
+        ),
+        ("var value = 1\nvar value = 2", "already defined"),
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{program}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{program}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn selects_integer_types_and_executes_all_widths() {
     let dir = TestDir::new();
     let source = dir.path("integer_types.bls");
     fs::write(
         &source,
-        r#"value = 127
+        r#"var value = 127
 println(value.to_s())
 value = 128
 println(value)
@@ -657,7 +706,7 @@ println(1i8.to_s())
 println(1.0.to_s())
 println(1f32.to_s())
 println(1..to_s())
-value = 1.0
+var value = 1.0
 saved = value
 value = -3.25f32
 println(value.to_s())
@@ -668,7 +717,7 @@ value = 7
 println(value.to_s())
 value = 2.5
 println(value.to_s())
-unused = 3.4028235e38f32
+var unused = 3.4028235e38f32
 unused = 1.7976931348623157e308
 "#,
     )
@@ -727,9 +776,9 @@ fn compiles_and_runs_string_and_integer_methods() {
     let source = dir.path("methods.bls");
     fs::write(
         &source,
-        r#"original = 'hello'
+        r#"        var original = 'hello'
 alias = original
-result = original.concat(', ', '世界', ' ', 42, -5, '!')
+var result = original.concat(', ', '世界', ' ', 42, -5, '!')
 println(result)
 println(original)
 println(alias)

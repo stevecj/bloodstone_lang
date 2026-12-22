@@ -112,10 +112,12 @@ fn emit_constructor(output: &mut String, class: &Class) {
     } else {
         output.push_str("    let mut fields = std::collections::HashMap::new();\n");
     }
-    for (name, value) in &class.fields {
+    for member in &class.fields {
         output.push_str(&format!(
-            "    fields.insert({name:?}, BloodstoneValue::from({}));\n",
-            value.rust()
+            "    fields.insert({:?}, BloodstoneField {{ mutable: {mutable}, value: BloodstoneValue::from({}) }});\n",
+            member.name,
+            member.default.rust(),
+            mutable = member.mutable,
         ));
     }
     output.push_str(&format!("    let instance = BloodstoneValue::Object(std::rc::Rc::new(std::cell::RefCell::new(BloodstoneObject {{ class: {:?}, fields }})));\n", class.name));
@@ -336,8 +338,15 @@ enum Statement {
 #[derive(Debug, PartialEq, Eq)]
 struct Class {
     name: String,
-    fields: Vec<(String, Expression)>,
+    fields: Vec<Member>,
     methods: Vec<Statement>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Member {
+    name: String,
+    default: Expression,
+    mutable: bool,
 }
 
 impl Statement {
@@ -574,11 +583,13 @@ struct Parser<'a> {
     line: usize,
     column: usize,
     variables: HashMap<String, Variable>,
+    mutable_variables: HashSet<String>,
     functions: HashMap<String, usize>,
     calls: Vec<(String, usize, usize, usize)>,
     in_function: bool,
     current_class: Option<String>,
     member_uses: Vec<(String, String, usize, usize)>,
+    member_writes: Vec<(String, String, usize, usize)>,
     constructors: Vec<(String, usize, usize, usize)>,
     class_names: HashSet<String>,
     implicit_calls: Vec<(String, String, usize, usize, usize)>,
@@ -592,11 +603,13 @@ impl<'a> Parser<'a> {
             line: 1,
             column: 1,
             variables: HashMap::new(),
+            mutable_variables: HashSet::new(),
             functions: HashMap::new(),
             calls: Vec::new(),
             in_function: false,
             current_class: None,
             member_uses: Vec::new(),
+            member_writes: Vec::new(),
             constructors: Vec::new(),
             class_names: HashSet::new(),
             implicit_calls: Vec::new(),
@@ -678,11 +691,27 @@ impl<'a> Parser<'a> {
             let definition = classes
                 .get(class.as_str())
                 .expect("method belongs to a class");
-            if !definition.fields.iter().any(|(field, _)| field == name) {
+            if !definition.fields.iter().any(|field| field.name == *name) {
                 return Err(Error {
                     line: *line,
                     column: *column,
                     message: format!("undefined member '{name}' for {class}"),
+                });
+            }
+        }
+        for (class, name, line, column) in &self.member_writes {
+            let definition = classes
+                .get(class.as_str())
+                .expect("method belongs to a class");
+            if !definition
+                .fields
+                .iter()
+                .any(|field| field.name == *name && field.mutable)
+            {
+                return Err(Error {
+                    line: *line,
+                    column: *column,
+                    message: format!("cannot assign to immutable member '{name}' of {class}"),
                 });
             }
         }
@@ -840,6 +869,33 @@ impl<'a> Parser<'a> {
             };
             return Ok(Statement::Return(value));
         }
+        if self.at_keyword("var") {
+            for _ in 0..3 {
+                self.advance();
+            }
+            self.skip_inline_space();
+            let name = self.identifier()?.to_owned();
+            if matches!(name.as_str(), "nil" | "self" | "var") {
+                return Err(self.error(format!("cannot declare variable '{name}'")));
+            }
+            if self.variables.contains_key(&name) {
+                return Err(self.error(format!("variable '{name}' is already defined")));
+            }
+            self.skip_inline_space();
+            self.expect('=')?;
+            self.skip_space();
+            let value = self.expression()?;
+            let variable = Variable {
+                id: self.variables.len(),
+                value_type: value.value_type(),
+            };
+            self.variables.insert(name.clone(), variable);
+            self.mutable_variables.insert(name);
+            return Ok(Statement::Assign {
+                variable: variable.id,
+                value,
+            });
+        }
         if matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
             let position = (self.offset, self.line, self.column);
             let name = self.identifier()?;
@@ -851,12 +907,26 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.skip_space();
                 let value = self.expression()?;
-                let next_variable = self.variables.len();
-                let variable = self.variables.entry(name.to_owned()).or_insert(Variable {
-                    id: next_variable,
-                    value_type: value.value_type(),
-                });
-                variable.value_type = value.value_type();
+                let variable = if let Some(variable) = self.variables.get_mut(name) {
+                    if !self.mutable_variables.contains(name) {
+                        return Err(Error {
+                            line: position.1,
+                            column: position.2,
+                            message: format!(
+                                "cannot reassign immutable variable '{name}'; declare it with 'var'"
+                            ),
+                        });
+                    }
+                    variable.value_type = value.value_type();
+                    *variable
+                } else {
+                    let variable = Variable {
+                        id: self.variables.len(),
+                        value_type: value.value_type(),
+                    };
+                    self.variables.insert(name.to_owned(), variable);
+                    variable
+                };
                 return Ok(Statement::Assign {
                     variable: variable.id,
                     value,
@@ -872,6 +942,7 @@ impl<'a> Parser<'a> {
             }
             (self.offset, self.line, self.column) = position;
         }
+        let position = (self.line, self.column);
         let expression = self.expression()?;
         if self.peek() == Some('=') {
             if let Expression::Member(receiver, name, via_at) = expression {
@@ -883,6 +954,16 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.skip_space();
                 let value = self.expression()?;
+                if self.in_function && matches!(*receiver, Expression::SelfRef) {
+                    if let Some(class) = &self.current_class {
+                        self.member_writes.push((
+                            class.clone(),
+                            name.clone(),
+                            position.0,
+                            position.1,
+                        ));
+                    }
+                }
                 return Ok(Statement::SetMember {
                     receiver: *receiver,
                     name,
@@ -908,7 +989,7 @@ impl<'a> Parser<'a> {
             return Err(self.error("expected a newline or ';' after class header"));
         }
         self.current_class = Some(name.clone());
-        let mut fields = Vec::new();
+        let mut fields: Vec<Member> = Vec::new();
         let mut methods = Vec::new();
         loop {
             self.skip_space();
@@ -937,14 +1018,23 @@ impl<'a> Parser<'a> {
                 }
                 methods.push(method);
             } else {
+                let mutable = if self.at_keyword("var") {
+                    for _ in 0..3 {
+                        self.advance();
+                    }
+                    self.skip_inline_space();
+                    true
+                } else {
+                    false
+                };
                 let field = self.identifier()?.to_owned();
                 if matches!(
                     field.as_str(),
-                    "class" | "def" | "end" | "return" | "self" | "nil"
+                    "class" | "def" | "end" | "return" | "self" | "nil" | "var"
                 ) {
                     return Err(self.error(format!("invalid member name '{field}'")));
                 }
-                if fields.iter().any(|(existing, _)| existing == &field) {
+                if fields.iter().any(|existing| existing.name == field) {
                     return Err(self.error(format!("member '{field}' is already defined")));
                 }
                 self.skip_inline_space();
@@ -960,7 +1050,11 @@ impl<'a> Parser<'a> {
                 ) {
                     return Err(self.error("class member defaults must be literals"));
                 }
-                fields.push((field, value));
+                fields.push(Member {
+                    name: field,
+                    default: value,
+                    mutable,
+                });
             }
             self.skip_inline_space();
             if !matches!(self.peek(), Some('\n' | ';')) {
@@ -978,7 +1072,7 @@ impl<'a> Parser<'a> {
     fn function(&mut self) -> Result<Statement, Error> {
         self.skip_inline_space();
         let name = self.identifier()?.to_owned();
-        if matches!(name.as_str(), "def" | "end" | "return" | "class")
+        if matches!(name.as_str(), "def" | "end" | "return" | "class" | "var")
             || (name == "println" && self.current_class.is_none())
         {
             return Err(self.error(format!("cannot define function '{name}'")));
@@ -993,6 +1087,7 @@ impl<'a> Parser<'a> {
             self.skip_space();
         }
         let mut parameters = HashMap::new();
+        let mut mutable_parameters = HashSet::new();
         let has_parameters = if parenthesized {
             self.peek() != Some(')')
         } else {
@@ -1000,10 +1095,19 @@ impl<'a> Parser<'a> {
         };
         if has_parameters {
             loop {
+                let mutable = if self.at_keyword("var") {
+                    for _ in 0..3 {
+                        self.advance();
+                    }
+                    self.skip_inline_space();
+                    true
+                } else {
+                    false
+                };
                 let param = self.identifier()?.to_owned();
                 if matches!(
                     param.as_str(),
-                    "def" | "end" | "return" | "class" | "self" | "nil"
+                    "def" | "end" | "return" | "class" | "self" | "nil" | "var"
                 ) {
                     return Err(self.error(format!("invalid parameter name '{param}'")));
                 }
@@ -1019,6 +1123,9 @@ impl<'a> Parser<'a> {
                     .is_some()
                 {
                     return Err(self.error(format!("duplicate parameter '{param}'")));
+                }
+                if mutable {
+                    mutable_parameters.insert(param);
                 }
                 if parenthesized {
                     self.skip_space();
@@ -1048,10 +1155,13 @@ impl<'a> Parser<'a> {
             self.functions.insert(name.clone(), count);
         }
         let outer_variables = std::mem::replace(&mut self.variables, parameters);
+        let outer_mutable_variables =
+            std::mem::replace(&mut self.mutable_variables, mutable_parameters);
         self.in_function = true;
         let body = self.block(true)?;
         self.in_function = false;
         self.variables = outer_variables;
+        self.mutable_variables = outer_mutable_variables;
         Ok(Statement::Function {
             name,
             parameters: count,
@@ -1755,7 +1865,7 @@ mod tests {
     #[test]
     fn variables_are_defined_in_statement_order() {
         assert_eq!(
-            Parser::new("x = 1; y = x; x = 'hello'; println(x); println(y)")
+            Parser::new("var x = 1; y = x; x = 'hello'; println(x); println(y)")
                 .parse()
                 .unwrap(),
             [
@@ -1787,6 +1897,8 @@ mod tests {
         for source in ["println(x)", "x = x", "x = y; y = 1", "println(x); x = 1"] {
             rejects(source, "undefined variable");
         }
+        rejects("x = 1; x = 2", "immutable variable");
+        rejects("var x = 1; var x = 2", "already defined");
         let error = compile("\nx = missing").unwrap_err();
         assert_eq!((error.line, error.column), (2, 5));
         assert_eq!(error.message, "undefined variable 'missing'");
@@ -1794,7 +1906,7 @@ mod tests {
 
     #[test]
     fn method_calls_are_typed_and_can_be_chained() {
-        let statements = Parser::new("x = 42; x = x.to_s().concat('!', -1); println(x)")
+        let statements = Parser::new("var x = 42; x = x.to_s().concat('!', -1); println(x)")
             .parse()
             .unwrap();
         assert_eq!(
