@@ -136,7 +136,7 @@ fn emit_function(
         emit_statement(output, statement, index + 1 == body.len());
     }
     if body.is_empty() {
-        output.push_str("    BloodstoneValue::Nil\n");
+        output.push_str("    BloodstoneValue::Null\n");
     }
     output.push_str("}\n");
 }
@@ -314,7 +314,7 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
         Statement::Print(value) => {
             emit_print(output, value);
             if is_last {
-                output.push_str("    BloodstoneValue::Nil\n");
+                output.push_str("    BloodstoneValue::Null\n");
             }
         }
         Statement::Expression(value) => {
@@ -326,7 +326,7 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
         }
         Statement::Return(value) => match value {
             Some(value) => output.push_str(&format!("    return {};\n", value.bloodstone_rust())),
-            None => output.push_str("    return BloodstoneValue::Nil;\n"),
+            None => output.push_str("    return BloodstoneValue::Null;\n"),
         },
         Statement::SetMember {
             receiver,
@@ -353,7 +353,7 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
             let emit_branch = |body: &[Statement]| {
                 let mut branch = String::from("{\n");
                 if body.is_empty() {
-                    branch.push_str("    BloodstoneValue::Nil\n");
+                    branch.push_str("    BloodstoneValue::Null\n");
                 } else {
                     let mut emitted = String::new();
                     for (index, statement) in body.iter().enumerate() {
@@ -388,7 +388,7 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
         }
     }
     if is_last && matches!(statement, Statement::Return(_)) {
-        output.push_str("    BloodstoneValue::Nil\n");
+        output.push_str("    BloodstoneValue::Null\n");
     }
 }
 
@@ -577,7 +577,7 @@ enum Expression {
     ToString(Box<Expression>),
     Call(String, Vec<Expression>),
     BuiltinPrint(Box<Expression>),
-    Nil,
+    Null,
     SelfRef,
     ClassRef(String),
     Construct(String, Vec<Expression>),
@@ -592,7 +592,7 @@ impl Expression {
             Self::Variable(..)
             | Self::Call(..)
             | Self::BuiltinPrint(..)
-            | Self::Nil
+            | Self::Null
             | Self::SelfRef
             | Self::Construct(..)
             | Self::Member(..)
@@ -618,7 +618,7 @@ impl Expression {
             Self::Bool(_) => ValueType::Bool,
             Self::Call(..)
             | Self::BuiltinPrint(..)
-            | Self::Nil
+            | Self::Null
             | Self::SelfRef
             | Self::Construct(..)
             | Self::Member(..)
@@ -633,7 +633,7 @@ impl Expression {
         match self {
             Self::Call(..)
             | Self::BuiltinPrint(..)
-            | Self::Nil
+            | Self::Null
             | Self::SelfRef
             | Self::ClassRef(..)
             | Self::Construct(..)
@@ -669,7 +669,7 @@ impl Expression {
             Self::Float(value) => format!("{}{}", value.value, value.suffix),
             Self::Bool(value) => value.to_string(),
             Self::Variable(variable) => format!("_bloodstone_{}.clone()", variable.id),
-            Self::Nil => "BloodstoneValue::Nil".into(),
+            Self::Null => "BloodstoneValue::Null".into(),
             Self::SelfRef => "_bloodstone_self.clone()".into(),
             Self::ClassRef(_) => unreachable!("class references can only be used with .new()"),
             Self::Construct(name, arguments) => {
@@ -696,7 +696,7 @@ impl Expression {
             Self::BuiltinPrint(value) => {
                 let mut output = String::from("{\n");
                 emit_print(&mut output, value);
-                output.push_str("    BloodstoneValue::Nil\n}");
+                output.push_str("    BloodstoneValue::Null\n}");
                 output
             }
             Self::Concat(receiver, arguments) => {
@@ -1124,7 +1124,7 @@ impl<'a> Parser<'a> {
             let name = self.identifier()?.to_owned();
             if matches!(
                 name.as_str(),
-                "nil" | "self" | "true" | "false" | "var" | "if" | "elif" | "else"
+                "null" | "self" | "true" | "false" | "var" | "if" | "elif" | "else"
             ) {
                 return Err(self.error(format!("cannot declare variable '{name}'")));
             }
@@ -1156,7 +1156,7 @@ impl<'a> Parser<'a> {
             if self.peek() == Some('=') {
                 if matches!(
                     name,
-                    "nil" | "self" | "true" | "false" | "if" | "elif" | "else"
+                    "null" | "self" | "true" | "false" | "if" | "elif" | "else"
                 ) {
                     return Err(self.error(format!("cannot assign to '{name}'")));
                 }
@@ -1294,7 +1294,7 @@ impl<'a> Parser<'a> {
                         | "end"
                         | "return"
                         | "self"
-                        | "nil"
+                        | "null"
                         | "true"
                         | "false"
                         | "var"
@@ -1317,7 +1317,7 @@ impl<'a> Parser<'a> {
                         | Expression::Integer(_)
                         | Expression::Float(_)
                         | Expression::Bool(_)
-                        | Expression::Nil
+                        | Expression::Null
                 ) {
                     return Err(self.error("class member defaults must be literals"));
                 }
@@ -1343,8 +1343,10 @@ impl<'a> Parser<'a> {
     fn function(&mut self) -> Result<Statement, Error> {
         self.skip_inline_space();
         let name = self.identifier()?.to_owned();
-        if matches!(name.as_str(), "def" | "end" | "return" | "class" | "var")
-            || (name == "println" && self.current_class.is_none())
+        if matches!(
+            name.as_str(),
+            "def" | "end" | "return" | "class" | "var" | "null"
+        ) || (name == "println" && self.current_class.is_none())
         {
             return Err(self.error(format!("cannot define function '{name}'")));
         }
@@ -1383,7 +1385,7 @@ impl<'a> Parser<'a> {
                         | "return"
                         | "class"
                         | "self"
-                        | "nil"
+                        | "null"
                         | "true"
                         | "false"
                         | "var"
@@ -1587,6 +1589,9 @@ impl<'a> Parser<'a> {
                 if name == "false" {
                     return Ok(Expression::Bool(false));
                 }
+                if name == "null" {
+                    return Ok(Expression::Null);
+                }
                 if self.peek() == Some('(') {
                     self.advance();
                     self.skip_space();
@@ -1627,9 +1632,6 @@ impl<'a> Parser<'a> {
                     self.calls
                         .push((name.to_owned(), arguments.len(), line, column));
                     return Ok(Expression::Call(name.to_owned(), arguments));
-                }
-                if name == "nil" {
-                    return Ok(Expression::Nil);
                 }
                 if name == "self" && self.in_function && self.current_class.is_some() {
                     return Ok(Expression::SelfRef);

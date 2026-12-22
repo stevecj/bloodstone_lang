@@ -56,7 +56,7 @@ fn defines_classes_with_declared_members_and_methods() {
         r#"class Person
           var name = 'anonymous'
           var age = 0
-  note = nil
+  note = null
   def init(name)
     @name = name
   end
@@ -144,12 +144,12 @@ fn class_references_and_member_assignment_evaluate_once() {
     fs::write(
         &source,
         r#"class Holder
-          var item = nil
+          var item = null
   def init(item)
     @item = item
   end
   def clear()
-    @item = nil
+    @item = null
   end
 end
 def receiver(value)
@@ -265,8 +265,12 @@ fn rejects_invalid_class_definitions_and_constructors() {
         ),
         ("true = 1", "cannot assign to 'true'"),
         ("false = 1", "cannot assign to 'false'"),
+        ("null = 1", "cannot assign to 'null'"),
         ("var true = 1", "cannot declare variable 'true'"),
+        ("var null = 1", "cannot declare variable 'null'"),
         ("def f(true)\nend", "invalid parameter name 'true'"),
+        ("def f(null)\nend", "invalid parameter name 'null'"),
+        ("def null()\nend", "cannot define function 'null'"),
         ("if true\n  1", "expected 'end' to close conditional"),
         ("if\n  1\nend", "expected a string, number"),
         (
@@ -453,6 +457,10 @@ fn reports_invalid_function_definitions_and_calls() {
         ("def f(a)\n a\nend\nf()", "expects 1 argument(s), got 0"),
         ("def f(a)\n a\nend\nf(1, 2)", "expects 1 argument(s), got 2"),
         ("def f(a, a)\nend", "duplicate parameter 'a'"),
+        (
+            "def f(value)\n value = 'changed'\nend",
+            "cannot reassign immutable variable 'value'",
+        ),
         ("def f()\nend\ndef f()\nend", "already defined"),
         ("def f()\n 1", "expected 'end'"),
         ("return 1", "only allowed inside a function"),
@@ -695,7 +703,7 @@ fn compiles_and_runs_conditional_blocks() {
         &source,
         r#"if false
   println('no')
-elif nil
+elif null
   println('also no')
 elif 0
   println('zero')
@@ -735,6 +743,20 @@ println(choose('anything'))
         run_program(&dir.path("conditionals")),
         b"zero\nyes\nafter\nfallback\nchosen\n"
     );
+}
+
+#[test]
+fn null_is_a_literal_and_nil_is_an_identifier() {
+    let dir = TestDir::new();
+    let source = dir.path("null.bls");
+    fs::write(
+        &source,
+        "nil = 'ordinary identifier'\nprintln(nil)\nprintln(null)\n",
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert_eq!(run_program(&dir.path("null")), b"ordinary identifier\n\n");
 }
 
 #[test]

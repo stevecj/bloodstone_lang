@@ -98,14 +98,14 @@ Conditional blocks use Ruby-style `if`, `elif`, `else`, and `end`:
 ```ruby
 if false
   println('never')
-elif nil
+elif null
   println('also never')
 else
   println('always')
 end
 ```
 
-Only `false` and `nil` are falsy. Every other value is truthy.
+Only `false` and `null` are falsy. Every other value is truthy.
 
 An immediately following period belongs to an unsuffixed integer literal,
 so `1.to_s()` is invalid: use `(1).to_s()` instead. A second period or a
@@ -130,11 +130,13 @@ println(message)
 ```
 
 Define functions with `def` and `end`. Parameters are positional, named,
-and generic. They are immutable unless declared with `var`, as in
-`def replace(var value)`. Calls must provide exactly the declared number of
+and generic. They are immutable by default. Prefix a parameter with `var`
+to allow rebinding it within the function body, as in
+`def replace(var value)`. This only rebinds the local parameter, not the
+caller's variable. Calls must provide exactly the declared number of
 arguments. The last expression or assignment supplies the return value, or
 `return` can be used explicitly. A bare `return`, an empty body, or a final
-`println` returns `nil`, which prints as an empty line.
+`println` returns `null`, which prints as an empty line.
 
 ```ruby
 def greeting(name, count)
@@ -152,7 +154,7 @@ parameters and nested function definitions are not yet supported.
 
 Classes use `class` and `end`. Assignments in the class body declare
 immutable per-instance members and defaults. Prefix declarations with `var`
-to allow reassignment. Defaults must be string, numeric, or `nil` literals.
+to allow reassignment. Defaults must be string, numeric, or `null` literals.
 These declarations are processed at compile time. The only other permitted
 class-body statements are method definitions.
 
@@ -209,7 +211,7 @@ quotes:
   literal interpolation marker, for example `"\#{name}"`.
 
 `println` takes one value and prints it followed by a newline. It returns
-`nil`.
+`null`.
 
 Strings have a `concat` method that returns a new string without modifying the
 receiver. It accepts any number of string or numeric arguments; numbers are
