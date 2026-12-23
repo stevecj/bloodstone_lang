@@ -287,6 +287,71 @@ println(child.description())
 }
 
 #[test]
+fn defines_class_methods_and_per_class_and_hierarchy_members() {
+    let dir = TestDir::new();
+    let source = dir.path("class_members.bls");
+    fs::write(
+        &source,
+        r#"class Base
+  var value = 'instance'
+  metaclass
+    self.value = 'base class'
+    var self.count = 0
+    var class.class.shared = 0
+    def label()
+      self.value
+    end
+    def increment()
+      self.count = self.count + 1
+    end
+    def increment_shared()
+      self.shared = self.shared + 1
+    end
+    def make()
+      self.new()
+    end
+  end
+  def class.id()
+    'base:'.concat(self.label())
+  end
+  def class.class.hierarchy_id()
+    'hierarchy:'.concat(self.id())
+  end
+end
+class Child < Base
+  metaclass
+    value = 'child class'
+  end
+  def class.id()
+    'child:'.concat(super.id())
+  end
+end
+println(Base.id())
+println(Child.id())
+println(Base.label())
+println(Child.label())
+Base.increment()
+Base.increment()
+Child.increment()
+println(Base.count)
+println(Child.count)
+Base.increment_shared()
+Child.increment_shared()
+println(Base.shared)
+println(Child.shared)
+println(Child.hierarchy_id())
+println(Child.make())
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("class_members")),
+        b"base:base class\nchild:base:child class\nbase class\nchild class\n2\n1\n2\n2\nhierarchy:child:base:child class\n#<Child>\n"
+    );
+}
+
+#[test]
 fn initialize_is_an_ordinary_method_not_a_constructor() {
     let dir = TestDir::new();
     let source = dir.path("initializers.bls");
@@ -369,6 +434,14 @@ fn rejects_invalid_class_definitions_and_constructors() {
         (
             "class A\n x = println('bad')\nend",
             "class member defaults must be literals",
+        ),
+        (
+            "class A\n metaclass\n  println('bad')\n end\nend",
+            "expected '='",
+        ),
+        (
+            "class A\n metaclass\n  x = 1\n end\nend\nA.x = 2",
+            "cannot assign to immutable class member 'x' of A",
         ),
         ("class A\n println('bad')\nend", "expected '='"),
         ("class A < B\nend", "undefined parent class 'B'"),

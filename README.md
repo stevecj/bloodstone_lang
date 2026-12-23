@@ -221,7 +221,8 @@ Classes use `class` and `end`. Assignments in the class body declare
 immutable per-instance members and defaults. Prefix declarations with `var`
 to allow reassignment. Defaults must be string, numeric, boolean, or `null`
 literals. These declarations are processed at compile time. The only other
-permitted class-body statements are method definitions.
+permitted class-body statements are method definitions and `metaclass`
+blocks.
 
 ```ruby
 class Person
@@ -260,8 +261,31 @@ write mutable members with `@name = value`; reads can use `@name` or bare
 member names when no local variable shadows them. Local variables and
 parameters take precedence for bare reads. `self` refers to the current
 instance; calls like `method()` resolve to an instance method before a
-top-level function. Class definitions and their members are fixed;
-nested class definitions are not supported.
+top-level function. `super.method()` starts method lookup at the parent of
+the class where the executing method was defined, while keeping the same
+receiver.
+
+Class-side methods and members are declared in a `metaclass` block or with
+`def class.name(...)` in the class body. In a `metaclass` block, bare
+method definitions are class-side methods, and `self.name = value` declares
+a class-side member. A hierarchy method is defined with
+`def class.class.name(...)` and inherited by subclasses. Class-side methods
+are inherited as well, and `self` inside them refers to the class receiving
+the call.
+
+Class-side members default to immutable and use the same literal defaults
+and `var` mutability rule as instance members. Each class has its own
+class-side member storage, initialized from inherited defaults; writes to
+one class do not change a subclass's value. Prefix a member declaration
+with `class.class.` to make it hierarchy-shared instead. Such a member has
+one storage slot shared by that class and its descendants. Class-side
+members can be read and written as `ClassName.name`; inside class-side
+methods, `self.name` accesses the receiving class's member. Class-side
+`super.method()` follows the same definition-site lookup rule as instance
+`super`.
+
+Class definitions and their members are fixed; nested class definitions
+are not supported.
 
 The default string type is immutable. Strings use Ruby-style single or double
 quotes:

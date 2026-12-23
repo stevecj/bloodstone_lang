@@ -14,6 +14,7 @@ enum BloodstoneValue {
     U64(u64),
     F32(f32),
     F64(f64),
+    ClassRef(&'static str),
     Object(std::rc::Rc<std::cell::RefCell<BloodstoneObject>>),
 }
 
@@ -48,6 +49,7 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
         (name, BloodstoneValue::Object(object)) => {
             _bloodstone_is_a(object.borrow().class, name)
         }
+        ("class", BloodstoneValue::ClassRef(_)) => true,
         _ => false,
     };
     if matches {
@@ -314,6 +316,7 @@ impl BloodstoneValue {
             Self::U64(_) => "u64",
             Self::F32(_) => "f32",
             Self::F64(_) => "f64",
+            Self::ClassRef(_) => "class",
             Self::Object(object) => object.borrow().class,
         }
     }
@@ -324,6 +327,7 @@ impl BloodstoneValue {
             Self::Bool(_) => "bool",
             Self::String(_) => "string",
             Self::F32(_) | Self::F64(_) => "float",
+            Self::ClassRef(_) => "class",
             Self::Object(value) => value.borrow().class,
             _ => "integer",
         }
@@ -344,6 +348,7 @@ impl BloodstoneValue {
             Self::U64(value) => value.to_string(),
             Self::F32(value) => format!("{value:?}"),
             Self::F64(value) => format!("{value:?}"),
+            Self::ClassRef(class) => format!("#<Class:{class}>"),
             Self::Object(value) => match _bloodstone_invoke(Self::Object(value), "to_s", vec![]) {
                 Self::String(value) => value,
                 other => {
@@ -360,7 +365,7 @@ impl BloodstoneValue {
     fn numeric_to_s(self) -> String {
         if matches!(
             self,
-            Self::Null | Self::Bool(_) | Self::String(_) | Self::Object(_)
+            Self::Null | Self::Bool(_) | Self::String(_) | Self::ClassRef(_) | Self::Object(_)
         ) {
             eprintln!("bloodstone: undefined method 'to_s' for {}", self.kind());
             std::process::exit(1);
@@ -385,6 +390,7 @@ impl BloodstoneValue {
 
     fn get_field(self, name: &str) -> Self {
         match self {
+            Self::ClassRef(class) => _bloodstone_get_class_field(class, name),
             Self::Object(object) => {
                 let object = object.borrow();
                 object
@@ -405,6 +411,7 @@ impl BloodstoneValue {
 
     fn set_field(self, name: &str, value: Self) -> Self {
         match self {
+            Self::ClassRef(class) => _bloodstone_set_class_field(class, name, value),
             Self::Object(object) => {
                 let mut object = object.borrow_mut();
                 let class = object.class;

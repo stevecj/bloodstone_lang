@@ -14,6 +14,10 @@ struct ClassInfo {
     parent: Option<String>,
     fields: HashMap<String, String>,
     methods: HashMap<String, Signature>,
+    class_fields: HashMap<String, String>,
+    hierarchy_fields: HashMap<String, String>,
+    class_methods: HashMap<String, Signature>,
+    hierarchy_methods: HashMap<String, Signature>,
 }
 
 struct Checker {
@@ -87,6 +91,7 @@ impl Checker {
                 | "u64"
                 | "f32"
                 | "f64"
+                | "class"
         ) || self.classes.contains_key(name)
         {
             Ok(())
@@ -209,7 +214,8 @@ impl Checker {
                 .cloned()
                 .unwrap_or_else(|| "any".into()),
             Expression::SelfRef => class.unwrap_or("any").to_owned(),
-            Expression::ClassRef(name) => name.clone(),
+            Expression::ClassSelfRef => "class".into(),
+            Expression::ClassRef(_) => "class".into(),
             Expression::Construct(name, arguments) => {
                 if let Some(info) = self.classes.get(name) {
                     if let Some(init) = info.methods.get("init") {
@@ -242,41 +248,98 @@ impl Checker {
                     "any".into()
                 }
             }
-            Expression::SuperMethod(class, name, arguments) => {
+            Expression::ImplicitClassCall(name, arguments) => {
+                let signature = class
+                    .and_then(|name| self.classes.get(name))
+                    .and_then(|info| {
+                        info.class_methods
+                            .get(name)
+                            .or_else(|| info.hierarchy_methods.get(name))
+                    })
+                    .or_else(|| self.functions.get(name));
+                if let Some(signature) = signature {
+                    self.arguments(arguments, signature, variables, class)?;
+                    signature.result.clone()
+                } else {
+                    "any".into()
+                }
+            }
+            Expression::SuperMethod(class, kind, name, arguments) => {
                 let signature = self
                     .classes
                     .get(class)
                     .and_then(|info| info.parent.as_ref())
                     .and_then(|parent| self.classes.get(parent))
-                    .and_then(|info| info.methods.get(name))
+                    .and_then(|info| match kind {
+                        super::MethodKind::Instance => info.methods.get(name),
+                        super::MethodKind::Class => info
+                            .class_methods
+                            .get(name)
+                            .or_else(|| info.hierarchy_methods.get(name)),
+                        super::MethodKind::Hierarchy => info.hierarchy_methods.get(name),
+                        super::MethodKind::Function => None,
+                    })
                     .ok_or_else(|| self.error(format!("undefined superclass method '{name}'")))?;
                 self.arguments(arguments, signature, variables, Some(class))?;
                 signature.result.clone()
             }
             Expression::Member(receiver, name, _) => {
-                let receiver = self.expression(receiver, variables, class)?;
-                self.classes
-                    .get(&receiver)
-                    .and_then(|info| info.fields.get(name))
+                let class_side = match receiver.as_ref() {
+                    Expression::ClassRef(class) => Some(class.as_str()),
+                    Expression::ClassSelfRef => class,
+                    _ => None,
+                };
+                if let Some(class_side) = class_side {
+                    let info = self.classes.get(class_side);
+                    info.and_then(|info| {
+                        info.class_fields
+                            .get(name)
+                            .or_else(|| info.hierarchy_fields.get(name))
+                    })
                     .cloned()
                     .unwrap_or_else(|| "any".into())
+                } else {
+                    let receiver = self.expression(receiver, variables, class)?;
+                    self.classes
+                        .get(&receiver)
+                        .and_then(|info| info.fields.get(name))
+                        .cloned()
+                        .unwrap_or_else(|| "any".into())
+                }
             }
             Expression::Method(receiver, name, arguments) => {
-                let receiver = self.expression(receiver, variables, class)?;
-                if let Some(signature) = self
-                    .classes
-                    .get(&receiver)
-                    .and_then(|info| info.methods.get(name))
-                {
+                let class_side = match receiver.as_ref() {
+                    Expression::ClassRef(class) => Some(class.as_str()),
+                    Expression::ClassSelfRef => class,
+                    _ => None,
+                };
+                let signature = if let Some(class_side) = class_side {
+                    self.classes.get(class_side).and_then(|info| {
+                        info.class_methods
+                            .get(name)
+                            .or_else(|| info.hierarchy_methods.get(name))
+                    })
+                } else {
+                    let receiver_type = self.expression(receiver, variables, class)?;
+                    self.classes
+                        .get(&receiver_type)
+                        .and_then(|info| info.methods.get(name))
+                };
+                if let Some(signature) = signature {
                     self.arguments(arguments, signature, variables, class)?;
                     signature.result.clone()
                 } else {
+                    let receiver_type = if class_side.is_some() {
+                        "class".to_owned()
+                    } else {
+                        self.expression(receiver, variables, class)?
+                    };
                     for argument in arguments {
                         self.expression(argument, variables, class)?;
                     }
                     if (name == "to_s"
                         && (matches!(
-                            receiver.as_str(),
+                            receiver_type.as_str(),
                             "bool"
                                 | "i8"
                                 | "i16"
@@ -288,8 +351,9 @@ impl Checker {
                                 | "u64"
                                 | "f32"
                                 | "f64"
-                        ) || self.classes.contains_key(&receiver)))
-                        || (receiver == "string" && name == "concat")
+                        ) || self.classes.contains_key(&receiver_type)
+                            || receiver_type == "class"))
+                        || (receiver_type == "string" && name == "concat")
                     {
                         "string".into()
                     } else {
@@ -387,12 +451,24 @@ impl Checker {
                     name,
                     value,
                 } => {
-                    let receiver = self.expression(receiver, variables, class)?;
+                    let class_side = match receiver {
+                        Expression::ClassRef(class_name) => Some(class_name.clone()),
+                        Expression::ClassSelfRef => class.map(str::to_owned),
+                        _ => None,
+                    };
+                    let receiver_type = self.expression(receiver, variables, class)?;
                     let actual = self.expression(value, variables, class)?;
-                    let expected = self
-                        .classes
-                        .get(&receiver)
-                        .and_then(|info| info.fields.get(name));
+                    let expected = if let Some(class_name) = class_side.as_deref() {
+                        self.classes.get(class_name).and_then(|info| {
+                            info.class_fields
+                                .get(name)
+                                .or_else(|| info.hierarchy_fields.get(name))
+                        })
+                    } else {
+                        self.classes
+                            .get(&receiver_type)
+                            .and_then(|info| info.fields.get(name))
+                    };
                     if let Some(expected) = expected {
                         self.compatible(expected, &actual)?;
                     }
@@ -448,6 +524,10 @@ fn class_info(
             parent: None,
             fields: HashMap::new(),
             methods: HashMap::new(),
+            class_fields: HashMap::new(),
+            hierarchy_fields: HashMap::new(),
+            class_methods: HashMap::new(),
+            hierarchy_methods: HashMap::new(),
         });
     info.parent = class.parent.clone();
     for field in &class.fields {
@@ -460,9 +540,44 @@ fn class_info(
         });
         info.fields.insert(field.name.clone(), ty);
     }
+    for field in &class.class_fields {
+        let ty = field.annotation.clone().unwrap_or_else(|| {
+            if field.mutable {
+                "any".into()
+            } else {
+                literal_type(&field.default).into()
+            }
+        });
+        info.class_fields.insert(field.name.clone(), ty);
+    }
+    for field in &class.hierarchy_fields {
+        let ty = field.annotation.clone().unwrap_or_else(|| {
+            if field.mutable {
+                "any".into()
+            } else {
+                literal_type(&field.default).into()
+            }
+        });
+        info.hierarchy_fields.insert(field.name.clone(), ty);
+    }
     for method in &class.methods {
-        if let Statement::Function { name, .. } = method {
-            info.methods.insert(name.clone(), signature(method));
+        if let Statement::Function {
+            name, method_kind, ..
+        } = method
+        {
+            match method_kind {
+                super::MethodKind::Instance => {
+                    info.methods.insert(name.clone(), signature(method));
+                }
+                super::MethodKind::Class => {
+                    info.class_methods.insert(name.clone(), signature(method));
+                }
+                super::MethodKind::Hierarchy => {
+                    info.hierarchy_methods
+                        .insert(name.clone(), signature(method));
+                }
+                super::MethodKind::Function => {}
+            }
         }
     }
     cache.insert(class.name.clone(), info.clone());
@@ -573,6 +688,13 @@ pub(super) fn check(
             Statement::Function { .. } => check_function(&checker, statement, None)?,
             Statement::Class(class) => {
                 for field in &class.fields {
+                    checker.position.set(field.position);
+                    if let Some(expected) = &field.annotation {
+                        checker.valid_type(expected)?;
+                        checker.compatible(expected, literal_type(&field.default))?;
+                    }
+                }
+                for field in class.class_fields.iter().chain(&class.hierarchy_fields) {
                     checker.position.set(field.position);
                     if let Some(expected) = &field.annotation {
                         checker.valid_type(expected)?;
