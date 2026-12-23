@@ -1285,6 +1285,127 @@ fn arithmetic_checks_dynamic_types_overflow_and_zero_divisors() {
 }
 
 #[test]
+fn explicit_numeric_casts_convert_and_compose() {
+    let dir = TestDir::new();
+    let source = dir.path("numeric_casts.bls");
+    fs::write(
+        &source,
+        r#"i8 = 8
+println((i8) + 1)
+println(127i16 as i8)
+println(-128.9 as i8)
+println(255.9 as u8)
+println(-0.9 as u8)
+println(1.5 as f32)
+println(16777217i32 as f32)
+println(9007199254740993u64 as f64)
+println(-9223372036854775808.0 as i64)
+println(9223372036854774784.0 as i64)
+println(18446744073709549568.0 as u64)
+println(3.4028234663852886e38 as f32)
+println(1.5 + 2.6 as i8)
+println((1.5 + 2.6) as i8)
+println(2 ** 3 as i8)
+println(2 ** (3 as i8))
+println((3.75 as i8 as f64).to_s())
+def convert(value) -> i8
+  value as i8
+end
+println(convert(12.9))
+def effect()
+  println('once')
+  12.9
+end
+println(effect() as i16)
+def consume(a, b, c, d, e, f, g, h, i, j)
+  null
+end
+a: i8 = 1u64 as i8
+b: i16 = 1u64 as i16
+c: i32 = 1u64 as i32
+d: i64 = 1u64 as i64
+e: u8 = 1i64 as u8
+f: u16 = 1i64 as u16
+g: u32 = 1i64 as u32
+h: u64 = 1i64 as u64
+i: f32 = 1i64 as f32
+j: f64 = 1i64 as f64
+consume(a, b, c, d, e, f, g, h, i, j)
+println(1e308 * 1e308 as f64)
+println(((1e308 * 1e308) as f32).to_s())
+var infinity = 1e308 * 1e308
+println((infinity - infinity) as f32)
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        run_program(&dir.path("numeric_casts")),
+        b"9\n127\n-128\n255\n0\n1.5\n16777216.0\n9007199254740992.0\n-9223372036854775808\n9223372036854774784\n18446744073709549568\n3.4028235e38\n3.5\n4\n8\n8.0\n3.0\n12\nonce\n12\ninf\ninf\nNaN\n"
+    );
+}
+
+#[test]
+fn explicit_numeric_casts_reject_invalid_types() {
+    let dir = TestDir::new();
+    let source = dir.path("numeric_cast_type_errors.bls");
+    for program in [
+        "println('hello' as i8)",
+        "println(true as i8)",
+        "println(null as i8)",
+        "println(1 as string)",
+        "println(1 as any)",
+        "println(1 as Missing)",
+        "class A\nend\nprintln(A.new() as i8)",
+        "println(1 as)",
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "accepted {program}");
+    }
+}
+
+#[test]
+fn explicit_numeric_casts_check_runtime_ranges() {
+    let dir = TestDir::new();
+    let source = dir.path("numeric_cast_range_errors.bls");
+    for (expression, error) in [
+        ("128i16 as i8", "out of range"),
+        ("-1i8 as u8", "out of range"),
+        ("18446744073709551615u64 as i64", "out of range"),
+        ("256.0 as u8", "out of range"),
+        ("-129.0 as i8", "out of range"),
+        ("9223372036854775808.0 as i64", "out of range"),
+        ("18446744073709551616.0 as u64", "out of range"),
+        ("1e300 as i64", "out of range"),
+        ("3.402823466385289e38 as f32", "out of range"),
+        ("-3.402823466385289e38 as f32", "out of range"),
+        ("(1e308 * 1e308) as i64", "out of range"),
+        ("((1e308 * 1e308) - (1e308 * 1e308)) as i64", "out of range"),
+        ("convert('bad')", "expected numeric"),
+    ] {
+        let program = format!("def convert(value)\n value as i8\nend\n{expression}");
+        fs::write(&source, program).unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("numeric_cast_range_errors"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "accepted {expression}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(error),
+            "{expression}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn null_is_a_literal_and_nil_is_an_identifier() {
     let dir = TestDir::new();
     let source = dir.path("null.bls");

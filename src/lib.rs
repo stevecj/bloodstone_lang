@@ -636,6 +636,7 @@ enum Expression {
     ImplicitCall(String, Vec<Expression>),
     Unary(bool, Box<Expression>),
     Binary(numeric::Op, Box<Expression>, Box<Expression>),
+    Cast(Box<Expression>, String),
 }
 
 impl Expression {
@@ -664,7 +665,8 @@ impl Expression {
             | Self::Method(..)
             | Self::ImplicitCall(..)
             | Self::Unary(..)
-            | Self::Binary(..) => self.rust(),
+            | Self::Binary(..)
+            | Self::Cast(..) => self.rust(),
             _ => format!("BloodstoneValue::from({})", self.rust()),
         }
     }
@@ -692,7 +694,8 @@ impl Expression {
             | Self::Method(..)
             | Self::ImplicitCall(..)
             | Self::Unary(..)
-            | Self::Binary(..) => ValueType::Dynamic,
+            | Self::Binary(..)
+            | Self::Cast(..) => ValueType::Dynamic,
             Self::ClassRef(..) => ValueType::Class,
             Self::Variable(variable) => variable.value_type,
         }
@@ -710,7 +713,8 @@ impl Expression {
             | Self::Method(..)
             | Self::ImplicitCall(..)
             | Self::Unary(..)
-            | Self::Binary(..) => true,
+            | Self::Binary(..)
+            | Self::Cast(..) => true,
             Self::ToString(value) => value.needs_runtime(),
             Self::Concat(receiver, arguments) => {
                 receiver.needs_runtime() || arguments.iter().any(Self::needs_runtime)
@@ -747,6 +751,9 @@ impl Expression {
                 left.bloodstone_rust(),
                 right.bloodstone_rust()
             ),
+            Self::Cast(value, target) => {
+                format!("_bloodstone_cast({}, {target:?})", value.bloodstone_rust())
+            }
             Self::Variable(variable) => format!("_bloodstone_{}.clone()", variable.id),
             Self::Null => "BloodstoneValue::Null".into(),
             Self::SelfRef => "_bloodstone_self.clone()".into(),
@@ -1619,7 +1626,7 @@ impl<'a> Parser<'a> {
     }
 
     fn multiplicative(&mut self) -> Result<Expression, Error> {
-        let mut left = self.unary()?;
+        let mut left = self.cast()?;
         loop {
             self.skip_expression_space();
             let (op, length) = if self.source[self.offset..].starts_with("//") {
@@ -1636,8 +1643,23 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
             self.skip_space();
-            let right = self.unary()?;
+            let right = self.cast()?;
             left = Expression::Binary(op, Box::new(left), Box::new(right));
+        }
+    }
+
+    fn cast(&mut self) -> Result<Expression, Error> {
+        let mut value = self.unary()?;
+        loop {
+            self.skip_expression_space();
+            if !self.at_keyword("as") {
+                return Ok(value);
+            }
+            self.advance();
+            self.advance();
+            self.skip_expression_space();
+            let target = self.identifier()?.to_owned();
+            value = Expression::Cast(Box::new(value), target);
         }
     }
 

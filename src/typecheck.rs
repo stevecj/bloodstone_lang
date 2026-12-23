@@ -129,6 +129,20 @@ impl Checker {
         class: Option<&str>,
     ) -> Result<String, Error> {
         let result = match expression {
+            Expression::Cast(value, target) => {
+                if !super::numeric::is_numeric(target) {
+                    return Err(
+                        self.error(format!("cast target '{target}' must be a numeric type"))
+                    );
+                }
+                let source = self.expression(value, variables, class)?;
+                if source != "any" && !super::numeric::is_numeric(&source) {
+                    return Err(self.error(format!(
+                        "cannot cast {source} to {target}: expected numeric value"
+                    )));
+                }
+                target.clone()
+            }
             Expression::Unary(_, value) => {
                 let ty = self.expression(value, variables, class)?;
                 if ty != "any" && !super::numeric::is_numeric(&ty) {

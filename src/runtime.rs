@@ -51,30 +51,9 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
     if matches {
         return value;
     }
-    let integer = match &value {
-        BloodstoneValue::I8(v) => Some(i128::from(*v)),
-        BloodstoneValue::I16(v) => Some(i128::from(*v)),
-        BloodstoneValue::I32(v) => Some(i128::from(*v)),
-        BloodstoneValue::I64(v) => Some(i128::from(*v)),
-        BloodstoneValue::U8(v) => Some(i128::from(*v)),
-        BloodstoneValue::U16(v) => Some(i128::from(*v)),
-        BloodstoneValue::U32(v) => Some(i128::from(*v)),
-        BloodstoneValue::U64(v) => Some(i128::from(*v)),
-        _ => None,
-    };
+    let integer = _bloodstone_integer(&value);
     if let Some(integer) = integer {
-        let converted = match expected {
-            "i8" => i8::try_from(integer).ok().map(BloodstoneValue::I8),
-            "i16" => i16::try_from(integer).ok().map(BloodstoneValue::I16),
-            "i32" => i32::try_from(integer).ok().map(BloodstoneValue::I32),
-            "i64" => i64::try_from(integer).ok().map(BloodstoneValue::I64),
-            "u8" => u8::try_from(integer).ok().map(BloodstoneValue::U8),
-            "u16" => u16::try_from(integer).ok().map(BloodstoneValue::U16),
-            "u32" => u32::try_from(integer).ok().map(BloodstoneValue::U32),
-            "u64" => u64::try_from(integer).ok().map(BloodstoneValue::U64),
-            _ => None,
-        };
-        if let Some(converted) = converted {
+        if let Some(converted) = _bloodstone_try_integer(integer, expected) {
             return converted;
         }
     }
@@ -138,9 +117,8 @@ fn _bloodstone_integer(value: &BloodstoneValue) -> Option<i128> {
 }
 
 #[allow(dead_code)]
-fn _bloodstone_integer_result(value: Option<i128>, ty: &str) -> BloodstoneValue {
-    let value = value.unwrap_or_else(|| _bloodstone_math_error("integer overflow"));
-    let result = match ty {
+fn _bloodstone_try_integer(value: i128, ty: &str) -> Option<BloodstoneValue> {
+    match ty {
         "i8" => i8::try_from(value).ok().map(BloodstoneValue::I8),
         "i16" => i16::try_from(value).ok().map(BloodstoneValue::I16),
         "i32" => i32::try_from(value).ok().map(BloodstoneValue::I32),
@@ -150,8 +128,14 @@ fn _bloodstone_integer_result(value: Option<i128>, ty: &str) -> BloodstoneValue 
         "u32" => u32::try_from(value).ok().map(BloodstoneValue::U32),
         "u64" => u64::try_from(value).ok().map(BloodstoneValue::U64),
         _ => None,
-    };
-    result.unwrap_or_else(|| _bloodstone_math_error("integer overflow"))
+    }
+}
+
+#[allow(dead_code)]
+fn _bloodstone_integer_result(value: Option<i128>, ty: &str) -> BloodstoneValue {
+    value
+        .and_then(|value| _bloodstone_try_integer(value, ty))
+        .unwrap_or_else(|| _bloodstone_math_error("integer overflow"))
 }
 
 #[allow(dead_code)]
@@ -169,6 +153,51 @@ fn _bloodstone_float32(value: &BloodstoneValue) -> f32 {
         BloodstoneValue::F32(v) => *v,
         _ => _bloodstone_integer(value).expect("numeric operand") as f32,
     }
+}
+
+#[allow(dead_code)]
+fn _bloodstone_cast(value: BloodstoneValue, target: &str) -> BloodstoneValue {
+    let source = value.type_name();
+    if !numeric::is_numeric(source) {
+        _bloodstone_math_error(&format!(
+            "cannot cast {source} to {target}: expected numeric value"
+        ));
+    }
+    if target == "f64" {
+        return BloodstoneValue::F64(_bloodstone_float64(&value));
+    }
+    if target == "f32" {
+        if let BloodstoneValue::F64(number) = &value {
+            if number.is_finite() && number.abs() > f64::from(f32::MAX) {
+                _bloodstone_math_error(&format!(
+                    "cannot cast {source} to {target}: value out of range"
+                ));
+            }
+            return BloodstoneValue::F32(*number as f32);
+        }
+        return BloodstoneValue::F32(_bloodstone_float32(&value));
+    }
+    let integer = match &value {
+        BloodstoneValue::F32(number) => f64::from(*number),
+        BloodstoneValue::F64(number) => *number,
+        _ => {
+            return _bloodstone_try_integer(_bloodstone_integer(&value).expect("integer"), target)
+                .unwrap_or_else(|| {
+                    _bloodstone_math_error(&format!(
+                        "cannot cast {source} to {target}: value out of range"
+                    ))
+                });
+        }
+    };
+    if integer.is_finite() {
+        // Every supported integer target fits strictly inside i128.
+        if let Some(result) = _bloodstone_try_integer(integer.trunc() as i128, target) {
+            return result;
+        }
+    }
+    _bloodstone_math_error(&format!(
+        "cannot cast {source} to {target}: value out of range"
+    ))
 }
 
 #[allow(dead_code)]

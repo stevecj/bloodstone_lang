@@ -170,6 +170,22 @@ are allowed when the value fits the target range. Other numeric conversions
 are allowed only when the source and target types guarantee no precision
 loss for any source value, even if the actual value could be represented.
 
+Use `expression as type` to explicitly convert a numeric value to another
+numeric type. The cast checks its value at runtime and reports an error if
+it is out of range, but permits precision loss. Floating-point values
+converted to integers are truncated toward zero before the range check;
+non-finite values cannot be converted to integers. Float-to-float casts
+preserve infinities and NaNs, and reject finite values outside the target
+range. Casts bind more tightly than multiplication and addition, but less
+tightly than unary operators and exponentiation. Parenthesize a cast before
+calling a method on its result or using it as the left operand of `**`.
+
+```ruby
+println(3.9 as i8)          # 3
+println((16777217i32 as f32).to_s())  # 16777216.0
+println((1 + 2) as f64)     # 3.0
+```
+
 ```ruby
 var count: i16 = 1i16
 def identity(value: i16) -> i16
