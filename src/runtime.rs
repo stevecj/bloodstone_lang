@@ -78,19 +78,7 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
             return converted;
         }
     }
-    let source = match &value {
-        BloodstoneValue::I8(_) => "i8",
-        BloodstoneValue::I16(_) => "i16",
-        BloodstoneValue::I32(_) => "i32",
-        BloodstoneValue::I64(_) => "i64",
-        BloodstoneValue::U8(_) => "u8",
-        BloodstoneValue::U16(_) => "u16",
-        BloodstoneValue::U32(_) => "u32",
-        BloodstoneValue::U64(_) => "u64",
-        BloodstoneValue::F32(_) => "f32",
-        BloodstoneValue::F64(_) => "f64",
-        _ => "",
-    };
+    let source = value.type_name();
     if numeric::represents_all(expected, source) {
         if let Some(integer) = integer {
             match expected {
@@ -103,22 +91,7 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
             return BloodstoneValue::F64(f64::from(*number));
         }
     }
-    let actual = match &value {
-        BloodstoneValue::Null => "null",
-        BloodstoneValue::Bool(_) => "bool",
-        BloodstoneValue::String(_) => "string",
-        BloodstoneValue::I8(_) => "i8",
-        BloodstoneValue::I16(_) => "i16",
-        BloodstoneValue::I32(_) => "i32",
-        BloodstoneValue::I64(_) => "i64",
-        BloodstoneValue::U8(_) => "u8",
-        BloodstoneValue::U16(_) => "u16",
-        BloodstoneValue::U32(_) => "u32",
-        BloodstoneValue::U64(_) => "u64",
-        BloodstoneValue::F32(_) => "f32",
-        BloodstoneValue::F64(_) => "f64",
-        BloodstoneValue::Object(object) => object.borrow().class,
-    };
+    let actual = value.type_name();
     eprintln!("bloodstone: expected {expected}, got {actual}");
     std::process::exit(1);
 }
@@ -144,7 +117,176 @@ fn _bloodstone_truthy(value: &BloodstoneValue) -> bool {
 }
 
 #[allow(dead_code)]
+fn _bloodstone_math_error(message: &str) -> ! {
+    eprintln!("bloodstone: {message}");
+    std::process::exit(1)
+}
+
+#[allow(dead_code)]
+fn _bloodstone_integer(value: &BloodstoneValue) -> Option<i128> {
+    match value {
+        BloodstoneValue::I8(v) => Some(i128::from(*v)),
+        BloodstoneValue::I16(v) => Some(i128::from(*v)),
+        BloodstoneValue::I32(v) => Some(i128::from(*v)),
+        BloodstoneValue::I64(v) => Some(i128::from(*v)),
+        BloodstoneValue::U8(v) => Some(i128::from(*v)),
+        BloodstoneValue::U16(v) => Some(i128::from(*v)),
+        BloodstoneValue::U32(v) => Some(i128::from(*v)),
+        BloodstoneValue::U64(v) => Some(i128::from(*v)),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+fn _bloodstone_integer_result(value: Option<i128>, ty: &str) -> BloodstoneValue {
+    let value = value.unwrap_or_else(|| _bloodstone_math_error("integer overflow"));
+    let result = match ty {
+        "i8" => i8::try_from(value).ok().map(BloodstoneValue::I8),
+        "i16" => i16::try_from(value).ok().map(BloodstoneValue::I16),
+        "i32" => i32::try_from(value).ok().map(BloodstoneValue::I32),
+        "i64" => i64::try_from(value).ok().map(BloodstoneValue::I64),
+        "u8" => u8::try_from(value).ok().map(BloodstoneValue::U8),
+        "u16" => u16::try_from(value).ok().map(BloodstoneValue::U16),
+        "u32" => u32::try_from(value).ok().map(BloodstoneValue::U32),
+        "u64" => u64::try_from(value).ok().map(BloodstoneValue::U64),
+        _ => None,
+    };
+    result.unwrap_or_else(|| _bloodstone_math_error("integer overflow"))
+}
+
+#[allow(dead_code)]
+fn _bloodstone_float64(value: &BloodstoneValue) -> f64 {
+    match value {
+        BloodstoneValue::F32(v) => f64::from(*v),
+        BloodstoneValue::F64(v) => *v,
+        _ => _bloodstone_integer(value).expect("numeric operand") as f64,
+    }
+}
+
+#[allow(dead_code)]
+fn _bloodstone_float32(value: &BloodstoneValue) -> f32 {
+    match value {
+        BloodstoneValue::F32(v) => *v,
+        _ => _bloodstone_integer(value).expect("numeric operand") as f32,
+    }
+}
+
+#[allow(dead_code)]
+fn _bloodstone_unary(value: BloodstoneValue, negative: bool) -> BloodstoneValue {
+    if !numeric::is_numeric(value.type_name()) {
+        _bloodstone_math_error("unary operand must be numeric");
+    }
+    if !negative {
+        return value;
+    }
+    match value {
+        BloodstoneValue::F32(v) => BloodstoneValue::F32(-v),
+        BloodstoneValue::F64(v) => BloodstoneValue::F64(-v),
+        _ => _bloodstone_integer_result(
+            _bloodstone_integer(&value).and_then(i128::checked_neg),
+            value.type_name(),
+        ),
+    }
+}
+
+#[allow(dead_code)]
+fn _bloodstone_binary(
+    left: BloodstoneValue,
+    right: BloodstoneValue,
+    op: numeric::Op,
+) -> BloodstoneValue {
+    use numeric::Op;
+    let ty =
+        numeric::result_type(op, left.type_name(), right.type_name()).unwrap_or_else(|message| {
+            _bloodstone_math_error(&format!("operator '{}': {message}", op.symbol()))
+        });
+    if op == Op::Power {
+        let a = _bloodstone_float64(&left);
+        let b = _bloodstone_float64(&right);
+        if a == 0.0 && b < 0.0 {
+            _bloodstone_math_error("division by zero");
+        }
+        let result = a.powf(b);
+        if result.is_nan() || (result.is_infinite() && a.is_finite() && b.is_finite()) {
+            _bloodstone_math_error("invalid or overflowing exponentiation");
+        }
+        return BloodstoneValue::F64(result);
+    }
+    if ty == "f32" {
+        let a = _bloodstone_float32(&left);
+        let b = _bloodstone_float32(&right);
+        if op == Op::Divide && b == 0.0 {
+            _bloodstone_math_error("division by zero");
+        }
+        return BloodstoneValue::F32(match op {
+            Op::Add => a + b,
+            Op::Subtract => a - b,
+            Op::Multiply => a * b,
+            Op::Divide => a / b,
+            _ => unreachable!(),
+        });
+    }
+    if ty == "f64" {
+        let a = _bloodstone_float64(&left);
+        let b = _bloodstone_float64(&right);
+        if op == Op::Divide && b == 0.0 {
+            _bloodstone_math_error("division by zero");
+        }
+        return BloodstoneValue::F64(match op {
+            Op::Add => a + b,
+            Op::Subtract => a - b,
+            Op::Multiply => a * b,
+            Op::Divide => a / b,
+            _ => unreachable!(),
+        });
+    }
+    let a = _bloodstone_integer(&left).expect("integer operand");
+    let b = _bloodstone_integer(&right).expect("integer operand");
+    let result = match op {
+        Op::Add => a.checked_add(b),
+        Op::Subtract => a.checked_sub(b),
+        Op::Multiply => a.checked_mul(b),
+        Op::FloorDivide | Op::Modulo => {
+            if b == 0 {
+                _bloodstone_math_error("division by zero");
+            }
+            let quotient = a / b;
+            let remainder = a % b;
+            let adjust = remainder != 0 && (a < 0) != (b < 0);
+            Some(if op == Op::FloorDivide {
+                quotient - i128::from(adjust)
+            } else if adjust {
+                remainder + b
+            } else {
+                remainder
+            })
+        }
+        _ => unreachable!(),
+    };
+    _bloodstone_integer_result(result, ty)
+}
+
+#[allow(dead_code)]
 impl BloodstoneValue {
+    fn type_name(&self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Bool(_) => "bool",
+            Self::String(_) => "string",
+            Self::I8(_) => "i8",
+            Self::I16(_) => "i16",
+            Self::I32(_) => "i32",
+            Self::I64(_) => "i64",
+            Self::U8(_) => "u8",
+            Self::U16(_) => "u16",
+            Self::U32(_) => "u32",
+            Self::U64(_) => "u64",
+            Self::F32(_) => "f32",
+            Self::F64(_) => "f64",
+            Self::Object(object) => object.borrow().class,
+        }
+    }
+
     fn kind(&self) -> &'static str {
         match self {
             Self::Null => "null",

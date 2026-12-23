@@ -5,6 +5,32 @@ enum Numeric {
     Float(u32),
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Op {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    FloorDivide,
+    Modulo,
+    Power,
+}
+
+impl Op {
+    pub(crate) fn symbol(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Subtract => "-",
+            Self::Multiply => "*",
+            Self::Divide => "/",
+            Self::FloorDivide => "//",
+            Self::Modulo => "%",
+            Self::Power => "**",
+        }
+    }
+}
+
 fn numeric_type(name: &str) -> Option<Numeric> {
     match name {
         "i8" => Some(Numeric::Signed(8)),
@@ -18,6 +44,52 @@ fn numeric_type(name: &str) -> Option<Numeric> {
         "f32" => Some(Numeric::Float(24)),
         "f64" => Some(Numeric::Float(53)),
         _ => None,
+    }
+}
+
+pub(crate) fn is_numeric(name: &str) -> bool {
+    numeric_type(name).is_some()
+}
+
+pub(crate) fn result_type(op: Op, left: &str, right: &str) -> Result<&'static str, &'static str> {
+    let (a, b) = (
+        numeric_type(left).ok_or("operands must be numeric")?,
+        numeric_type(right).ok_or("operands must be numeric")?,
+    );
+    if matches!(op, Op::FloorDivide | Op::Modulo)
+        && (matches!(a, Numeric::Float(_)) || matches!(b, Numeric::Float(_)))
+    {
+        return Err("operands must be integers");
+    }
+    let common = match (a, b) {
+        (Numeric::Float(53), _) | (_, Numeric::Float(53)) => "f64",
+        (Numeric::Float(_), _) | (_, Numeric::Float(_)) => "f32",
+        (Numeric::Signed(a), Numeric::Unsigned(b)) | (Numeric::Unsigned(b), Numeric::Signed(a))
+            if a <= b =>
+        {
+            return Err("signed operand must be wider than unsigned operand");
+        }
+        (Numeric::Signed(a), Numeric::Signed(b))
+        | (Numeric::Signed(a), Numeric::Unsigned(b))
+        | (Numeric::Unsigned(b), Numeric::Signed(a)) => match a.max(b) {
+            8 => "i8",
+            16 => "i16",
+            32 => "i32",
+            _ => "i64",
+        },
+        (Numeric::Unsigned(a), Numeric::Unsigned(b)) => match a.max(b) {
+            8 => "u8",
+            16 => "u16",
+            32 => "u32",
+            _ => "u64",
+        },
+    };
+    if op == Op::Power
+        || (op == Op::Divide && !matches!(a, Numeric::Float(_)) && !matches!(b, Numeric::Float(_)))
+    {
+        Ok("f64")
+    } else {
+        Ok(common)
     }
 }
 

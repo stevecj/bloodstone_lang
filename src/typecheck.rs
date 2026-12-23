@@ -129,6 +129,51 @@ impl Checker {
         class: Option<&str>,
     ) -> Result<String, Error> {
         let result = match expression {
+            Expression::Unary(_, value) => {
+                let ty = self.expression(value, variables, class)?;
+                if ty != "any" && !super::numeric::is_numeric(&ty) {
+                    return Err(self.error(format!("unary operand must be numeric, got {ty}")));
+                }
+                ty
+            }
+            Expression::Binary(op, left, right) => {
+                let left = self.expression(left, variables, class)?;
+                let right = self.expression(right, variables, class)?;
+                if left == "any" || right == "any" {
+                    for ty in [&left, &right] {
+                        if ty != "any" && !super::numeric::is_numeric(ty) {
+                            return Err(self.error(format!(
+                                "operator '{}' requires numeric operands, got {ty}",
+                                op.symbol()
+                            )));
+                        }
+                        if matches!(
+                            op,
+                            super::numeric::Op::FloorDivide | super::numeric::Op::Modulo
+                        ) && matches!(ty.as_str(), "f32" | "f64")
+                        {
+                            return Err(self.error(format!(
+                                "operator '{}' requires integer operands",
+                                op.symbol()
+                            )));
+                        }
+                    }
+                    if *op == super::numeric::Op::Power {
+                        "f64".into()
+                    } else {
+                        "any".into()
+                    }
+                } else {
+                    super::numeric::result_type(*op, &left, &right)
+                        .map_err(|message| {
+                            self.error(format!(
+                                "operator '{}' with {left} and {right}: {message}",
+                                op.symbol()
+                            ))
+                        })?
+                        .into()
+                }
+            }
             Expression::Variable(variable) => variables
                 .get(&variable.id)
                 .cloned()

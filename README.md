@@ -83,6 +83,29 @@ to zero.
 1_2.3__4_   # f64
 ```
 
+Numeric expressions support `+`, `-`, `*`, `/`, `//`, `%`, `**`, unary `+`
+and `-`, and parentheses. They use Python's arithmetic precedence, including
+right-associative exponentiation. Division of two integers returns `f64`;
+exponentiation always returns `f64`. Integer division and remainder accept
+only integers and round the quotient toward negative infinity.
+
+Otherwise, an operation with a float returns that float's type, or the wider
+float type when both operands are floats. Integers of the same signedness
+produce the wider type. Signed and unsigned integers can be mixed only when
+the signed type is wider; the result then uses that signed type. Integer
+overflow and division by zero are runtime errors. Unary operators retain
+their operand's type, so negating a nonzero unsigned value overflows.
+Exponentiation requiring a complex result or overflowing `f64` is an error.
+Known invalid operand types are rejected at compile time; values of type
+`any` are checked at runtime.
+
+```ruby
+println((2 + 3) * 4)  # 20
+println(-7 // 3)      # -3
+println(-7 % 3)       # 2
+println(2 ** -2)      # 0.25
+```
+
 `bool` literals are `true` and `false`. They can be printed, assigned,
 rebound, and used as class member defaults.
 

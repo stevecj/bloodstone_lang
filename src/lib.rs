@@ -634,6 +634,8 @@ enum Expression {
     Member(Box<Expression>, String, bool),
     Method(Box<Expression>, String, Vec<Expression>),
     ImplicitCall(String, Vec<Expression>),
+    Unary(bool, Box<Expression>),
+    Binary(numeric::Op, Box<Expression>, Box<Expression>),
 }
 
 impl Expression {
@@ -660,7 +662,9 @@ impl Expression {
             | Self::Construct(..)
             | Self::Member(..)
             | Self::Method(..)
-            | Self::ImplicitCall(..) => self.rust(),
+            | Self::ImplicitCall(..)
+            | Self::Unary(..)
+            | Self::Binary(..) => self.rust(),
             _ => format!("BloodstoneValue::from({})", self.rust()),
         }
     }
@@ -686,7 +690,9 @@ impl Expression {
             | Self::Construct(..)
             | Self::Member(..)
             | Self::Method(..)
-            | Self::ImplicitCall(..) => ValueType::Dynamic,
+            | Self::ImplicitCall(..)
+            | Self::Unary(..)
+            | Self::Binary(..) => ValueType::Dynamic,
             Self::ClassRef(..) => ValueType::Class,
             Self::Variable(variable) => variable.value_type,
         }
@@ -702,7 +708,9 @@ impl Expression {
             | Self::Construct(..)
             | Self::Member(..)
             | Self::Method(..)
-            | Self::ImplicitCall(..) => true,
+            | Self::ImplicitCall(..)
+            | Self::Unary(..)
+            | Self::Binary(..) => true,
             Self::ToString(value) => value.needs_runtime(),
             Self::Concat(receiver, arguments) => {
                 receiver.needs_runtime() || arguments.iter().any(Self::needs_runtime)
@@ -731,6 +739,14 @@ impl Expression {
             Self::Integer(value) => format!("{}{}", value.value, value.integer_type.suffix()),
             Self::Float(value) => format!("{}{}", value.value, value.suffix),
             Self::Bool(value) => value.to_string(),
+            Self::Unary(negative, value) => {
+                format!("_bloodstone_unary({}, {negative})", value.bloodstone_rust())
+            }
+            Self::Binary(op, left, right) => format!(
+                "_bloodstone_binary({}, {}, numeric::Op::{op:?})",
+                left.bloodstone_rust(),
+                right.bloodstone_rust()
+            ),
             Self::Variable(variable) => format!("_bloodstone_{}.clone()", variable.id),
             Self::Null => "BloodstoneValue::Null".into(),
             Self::SelfRef => "_bloodstone_self.clone()".into(),
@@ -810,6 +826,7 @@ struct Parser<'a> {
     class_names: HashSet<String>,
     implicit_calls: Vec<(String, String, usize, usize, usize)>,
     statement_positions: Vec<(usize, usize)>,
+    grouping_depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -831,6 +848,7 @@ impl<'a> Parser<'a> {
             class_names: HashSet::new(),
             implicit_calls: Vec::new(),
             statement_positions: Vec::new(),
+            grouping_depth: 0,
         }
     }
 
@@ -884,6 +902,14 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             }
+        }
+    }
+
+    fn skip_expression_space(&mut self) {
+        if self.grouping_depth > 0 {
+            self.skip_space();
+        } else {
+            self.skip_inline_space();
         }
     }
 
@@ -1273,14 +1299,6 @@ impl<'a> Parser<'a> {
                     annotation,
                 });
             }
-            if name == "println" && self.peek() == Some('(') {
-                self.advance();
-                self.skip_space();
-                let value = self.expression()?;
-                self.skip_space();
-                self.expect(')')?;
-                return Ok(Statement::Print(value));
-            }
             (self.offset, self.line, self.column) = position;
         }
         let position = (self.line, self.column);
@@ -1313,7 +1331,11 @@ impl<'a> Parser<'a> {
             }
             return Err(self.error("invalid assignment target"));
         }
-        Ok(Statement::Expression(expression))
+        if let Expression::BuiltinPrint(value) = expression {
+            Ok(Statement::Print(*value))
+        } else {
+            Ok(Statement::Expression(expression))
+        }
     }
 
     fn class(&mut self) -> Result<Statement, Error> {
@@ -1581,9 +1603,92 @@ impl<'a> Parser<'a> {
     }
 
     fn expression(&mut self) -> Result<Expression, Error> {
+        let mut left = self.multiplicative()?;
+        loop {
+            self.skip_expression_space();
+            let op = match self.peek() {
+                Some('+') => numeric::Op::Add,
+                Some('-') => numeric::Op::Subtract,
+                _ => return Ok(left),
+            };
+            self.advance();
+            self.skip_space();
+            let right = self.multiplicative()?;
+            left = Expression::Binary(op, Box::new(left), Box::new(right));
+        }
+    }
+
+    fn multiplicative(&mut self) -> Result<Expression, Error> {
+        let mut left = self.unary()?;
+        loop {
+            self.skip_expression_space();
+            let (op, length) = if self.source[self.offset..].starts_with("//") {
+                (numeric::Op::FloorDivide, 2)
+            } else {
+                match self.peek() {
+                    Some('*') => (numeric::Op::Multiply, 1),
+                    Some('/') => (numeric::Op::Divide, 1),
+                    Some('%') => (numeric::Op::Modulo, 1),
+                    _ => return Ok(left),
+                }
+            };
+            for _ in 0..length {
+                self.advance();
+            }
+            self.skip_space();
+            let right = self.unary()?;
+            left = Expression::Binary(op, Box::new(left), Box::new(right));
+        }
+    }
+
+    fn unary(&mut self) -> Result<Expression, Error> {
+        self.skip_inline_space();
+        if self.peek() == Some('-')
+            && matches!(
+                self.source[self.offset + 1..].chars().next(),
+                Some('0'..='9')
+            )
+        {
+            let position = (self.offset, self.line, self.column);
+            let parsed = self.number();
+            self.skip_expression_space();
+            let power_follows = self.source[self.offset..].starts_with("**");
+            (self.offset, self.line, self.column) = position;
+            parsed?;
+            if !power_follows {
+                return self.power();
+            }
+        }
+        if matches!(self.peek(), Some('+' | '-')) {
+            let negative = self.advance() == Some('-');
+            self.skip_space();
+            return Ok(Expression::Unary(negative, Box::new(self.unary()?)));
+        }
+        self.power()
+    }
+
+    fn power(&mut self) -> Result<Expression, Error> {
+        let left = self.postfix()?;
+        self.skip_expression_space();
+        if self.source[self.offset..].starts_with("**") {
+            self.advance();
+            self.advance();
+            self.skip_space();
+            let right = self.unary()?;
+            Ok(Expression::Binary(
+                numeric::Op::Power,
+                Box::new(left),
+                Box::new(right),
+            ))
+        } else {
+            Ok(left)
+        }
+    }
+
+    fn postfix(&mut self) -> Result<Expression, Error> {
         let mut receiver = self.primary()?;
         loop {
-            self.skip_inline_space();
+            self.skip_expression_space();
             if self.peek() != Some('.') {
                 if matches!(receiver, Expression::ClassRef(_)) {
                     return Err(self.error("class names can only be used with .new()"));
@@ -1603,6 +1708,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             self.expect('(')?;
+            self.grouping_depth += 1;
             self.skip_space();
             let mut arguments = Vec::new();
             while self.peek() != Some(')') {
@@ -1615,6 +1721,7 @@ impl<'a> Parser<'a> {
                 self.skip_space();
             }
             self.expect(')')?;
+            self.grouping_depth -= 1;
 
             if let Expression::ClassRef(name) = receiver {
                 if method != "new" {
@@ -1666,10 +1773,12 @@ impl<'a> Parser<'a> {
             Some('-' | '0'..='9') => self.number(),
             Some('(') => {
                 self.advance();
+                self.grouping_depth += 1;
                 self.skip_space();
                 let value = self.expression()?;
                 self.skip_space();
                 self.expect(')')?;
+                self.grouping_depth -= 1;
                 Ok(value)
             }
             Some('@') => {
@@ -1708,6 +1817,7 @@ impl<'a> Parser<'a> {
                 }
                 if self.peek() == Some('(') {
                     self.advance();
+                    self.grouping_depth += 1;
                     self.skip_space();
                     let mut arguments = Vec::new();
                     while self.peek() != Some(')') {
@@ -1720,6 +1830,7 @@ impl<'a> Parser<'a> {
                         self.skip_space();
                     }
                     self.expect(')')?;
+                    self.grouping_depth -= 1;
                     if name == "println" {
                         if arguments.len() != 1 {
                             return Err(Error {
@@ -2231,8 +2342,6 @@ mod tests {
             "println(1__2)",
             "println(-_1)",
             "println(-)",
-            "println(--1)",
-            "println(+1)",
             "println(1_foo)",
             "println(0x10)",
         ] {
@@ -2456,7 +2565,7 @@ mod tests {
         ] {
             rejects(source, message);
         }
-        for source in ["println(.5)", "println(+1.0)", "println(1.2.3)"] {
+        for source in ["println(.5)", "println(1.2.3)"] {
             assert!(Parser::new(source).parse().is_err(), "{source}");
         }
     }

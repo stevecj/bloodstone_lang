@@ -1127,6 +1127,164 @@ fn numeric_coercions_from_any_reject_range_and_precision_loss() {
 }
 
 #[test]
+fn arithmetic_precedence_grouping_and_result_types() {
+    let dir = TestDir::new();
+    let source = dir.path("arithmetic.bls");
+    fs::write(
+        &source,
+        r#"println(2 + 3 * 4)
+println((2 + 3) * 4)
+println((
+  1
+  + 2
+) * 3)
+println(20 - 6 - 3)
+println(2 ** 3 ** 2)
+println(-2 ** 2)
+println((-2) ** 2)
+println(2 ** -2)
+println(--3)
+println(+3)
+println(7 / 2)
+println(3f32 / 2i8)
+println(3i8 / 2f64)
+println(3f32 * 2f32)
+println(3f64 - 2f32)
+println(-7 // 3)
+println(7 // -3)
+println(-7 // -3)
+println(-7 % 3)
+println(7 % -3)
+println(-7 % -3)
+println((1 + 2).to_s())
+def get_left()
+  println('left')
+  2
+end
+def get_right()
+  println('right')
+  3
+end
+println(get_left() + get_right())
+def signed() -> i16
+  1i8 + 2i16
+end
+def unsigned() -> u32
+  1u8 + 2u32
+end
+def mixed() -> i16
+  2u8 + 1i16
+end
+def f32_result() -> f32
+  1i64 + 2f32
+end
+def f64_result() -> f64
+  1f32 + 2f64
+end
+def power_result() -> f64
+  2i8 ** 3i8
+end
+def quotient_result() -> f64
+  3i8 / 2i8
+end
+println(signed())
+println(unsigned())
+println(mixed())
+println(f32_result())
+println(f64_result())
+println(power_result())
+println(quotient_result())
+def add(a, b)
+  a + b
+end
+println(add(1u8, 2i16))
+println(add(2f32, 3i64))
+println(127i8 + 1i16)
+println(4294967295u32 + 1u64)
+println(-128i8 % -1i8)
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        run_program(&dir.path("arithmetic")),
+        b"14\n20\n9\n11\n512.0\n-4.0\n4.0\n0.25\n3\n3\n3.5\n1.5\n1.5\n6.0\n1.0\n-3\n-3\n2\n2\n-2\n-1\n3\nleft\nright\n5\n3\n3\n3\n3.0\n3.0\n8.0\n1.5\n3\n5.0\n128\n4294967296\n0\n"
+    );
+}
+
+#[test]
+fn arithmetic_rejects_invalid_known_types() {
+    let dir = TestDir::new();
+    let source = dir.path("arithmetic_static_errors.bls");
+    for program in [
+        "println('a' + 'b')",
+        "println(true * 2)",
+        "println(-false)",
+        "println(1.0 // 2)",
+        "println(1 % 2.0)",
+        "println(1i8 + 1u8)",
+        "println(1u16 - 1i8)",
+        "println(1i64 * 1u64)",
+        "println(1i8 / 1u8)",
+        "println(1i8 ** 1u8)",
+        "def f(x)\n x + 'bad'\nend",
+        "def f(x)\n x % 1f32\nend",
+        "value: i8 = 1i8 + 1i16",
+        "value: f32 = 1i8 ** 2i8",
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "accepted {program}");
+    }
+}
+
+#[test]
+fn arithmetic_checks_dynamic_types_overflow_and_zero_divisors() {
+    let dir = TestDir::new();
+    let source = dir.path("arithmetic_runtime_errors.bls");
+    for (expression, error) in [
+        ("f('bad', 1)", "numeric"),
+        ("f(1u8, 1i8)", "signed operand"),
+        ("floor(1f32, 1)", "integers"),
+        ("f(127i8, 1i8)", "overflow"),
+        ("f(255u8, 1u8)", "overflow"),
+        (
+            "product(18446744073709551615u64, 18446744073709551615u64)",
+            "overflow",
+        ),
+        ("floor(-9223372036854775808i64, -1i64)", "overflow"),
+        ("neg(-128i8)", "overflow"),
+        ("quotient(1, 0)", "division by zero"),
+        ("quotient(1f32, 0f32)", "division by zero"),
+        ("floor(1, 0)", "division by zero"),
+        ("modulo(1, 0)", "division by zero"),
+        ("power(0, -1)", "division by zero"),
+        ("power(-1, 0.5)", "exponentiation"),
+    ] {
+        let program = format!(
+            "def f(a,b)\n a+b\nend\ndef neg(a)\n -a\nend\ndef product(a,b)\n a*b\nend\ndef quotient(a,b)\n a/b\nend\ndef floor(a,b)\n a//b\nend\ndef modulo(a,b)\n a%b\nend\ndef power(a,b)\n a**b\nend\n{expression}"
+        );
+        fs::write(&source, program).unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("arithmetic_runtime_errors"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "accepted {expression}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(error),
+            "{expression}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn null_is_a_literal_and_nil_is_an_identifier() {
     let dir = TestDir::new();
     let source = dir.path("null.bls");
