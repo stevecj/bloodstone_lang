@@ -368,6 +368,59 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
 "##);
     output.push_str(r#"
 #[allow(dead_code, unused_variables)]
+fn _bloodstone_super_invoke(receiver: BloodstoneValue, defined_class: &str, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    match (defined_class, name) {
+"#);
+    for class in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class),
+        _ => None,
+    }) {
+        if let Some(parent) = &class.parent {
+            let mut method_names = Vec::new();
+            for owner in class_chain(classes, parent) {
+                for method in &owner.methods {
+                    if let Statement::Function { name, .. } = method {
+                        if !method_names.contains(&name.as_str()) {
+                            method_names.push(name.as_str());
+                        }
+                    }
+                }
+            }
+            for name in method_names {
+                if let Some((owner, method)) = find_class_method(classes, parent, name) {
+                    let Statement::Function { parameters, .. } = method else {
+                        unreachable!();
+                    };
+                    output.push_str(&format!(
+                        "        ({:?}, {name:?}) => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n",
+                        class.name
+                    ));
+                    if *parameters > 0 {
+                        output.push_str("            let mut arguments = arguments.into_iter();\n");
+                    }
+                    output.push_str(&format!(
+                        "            {}(receiver",
+                        method_rust_name(&owner.name, name)
+                    ));
+                    for _ in 0..*parameters {
+                        output.push_str(", arguments.next().expect(\"arity checked\")");
+                    }
+                    output.push_str(")\n        }\n");
+                }
+            }
+        }
+    }
+    output.push_str(
+        r#"        _ => {
+            eprintln!("bloodstone: undefined superclass method '{name}' for {defined_class}");
+            std::process::exit(1);
+        }
+    }
+}
+"#,
+    );
+    output.push_str(r#"
+#[allow(dead_code, unused_variables)]
 fn _bloodstone_implicit_call(receiver: BloodstoneValue, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
     let class = match &receiver {
         BloodstoneValue::Object(object) => object.borrow().class,
@@ -729,6 +782,8 @@ enum Expression {
     BuiltinPrint(Box<Expression>),
     Null,
     SelfRef,
+    SuperRef(String),
+    SuperMethod(String, String, Vec<Expression>),
     ClassRef(String),
     Construct(String, Vec<Expression>),
     Member(Box<Expression>, String, bool),
@@ -760,6 +815,7 @@ impl Expression {
             | Self::BuiltinPrint(..)
             | Self::Null
             | Self::SelfRef
+            | Self::SuperMethod(..)
             | Self::Construct(..)
             | Self::Member(..)
             | Self::Method(..)
@@ -789,6 +845,8 @@ impl Expression {
             | Self::BuiltinPrint(..)
             | Self::Null
             | Self::SelfRef
+            | Self::SuperRef(..)
+            | Self::SuperMethod(..)
             | Self::Construct(..)
             | Self::Member(..)
             | Self::Method(..)
@@ -807,6 +865,8 @@ impl Expression {
             | Self::BuiltinPrint(..)
             | Self::Null
             | Self::SelfRef
+            | Self::SuperRef(..)
+            | Self::SuperMethod(..)
             | Self::ClassRef(..)
             | Self::Construct(..)
             | Self::Member(..)
@@ -857,6 +917,13 @@ impl Expression {
             Self::Variable(variable) => format!("_bloodstone_{}.clone()", variable.id),
             Self::Null => "BloodstoneValue::Null".into(),
             Self::SelfRef => "_bloodstone_self.clone()".into(),
+            Self::SuperRef(_) => unreachable!("super must be used for a method call"),
+            Self::SuperMethod(class, name, arguments) => {
+                let arguments = Self::arguments_rust(arguments);
+                format!(
+                    "_bloodstone_super_invoke(_bloodstone_self.clone(), {class:?}, {name:?}, vec![{arguments}])"
+                )
+            }
             Self::ClassRef(_) => unreachable!("class references can only be used with .new()"),
             Self::Construct(name, arguments) => {
                 let arguments = Self::arguments_rust(arguments);
@@ -1356,7 +1423,7 @@ impl<'a> Parser<'a> {
             let name = self.identifier()?.to_owned();
             if matches!(
                 name.as_str(),
-                "null" | "self" | "true" | "false" | "var" | "if" | "elif" | "else"
+                "null" | "self" | "super" | "true" | "false" | "var" | "if" | "elif" | "else"
             ) {
                 return Err(self.error(format!("cannot declare variable '{name}'")));
             }
@@ -1390,7 +1457,7 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), Some('=' | ':')) {
                 if matches!(
                     name,
-                    "null" | "self" | "true" | "false" | "if" | "elif" | "else"
+                    "null" | "self" | "super" | "true" | "false" | "if" | "elif" | "else"
                 ) {
                     return Err(self.error(format!("cannot assign to '{name}'")));
                 }
@@ -1548,6 +1615,7 @@ impl<'a> Parser<'a> {
                         | "end"
                         | "return"
                         | "self"
+                        | "super"
                         | "null"
                         | "true"
                         | "false"
@@ -1604,7 +1672,7 @@ impl<'a> Parser<'a> {
         let name = self.identifier()?.to_owned();
         if matches!(
             name.as_str(),
-            "def" | "end" | "return" | "class" | "var" | "null"
+            "def" | "end" | "return" | "class" | "var" | "null" | "self" | "super"
         ) || (name == "println" && self.current_class.is_none())
         {
             return Err(self.error(format!("cannot define function '{name}'")));
@@ -1645,6 +1713,7 @@ impl<'a> Parser<'a> {
                         | "return"
                         | "class"
                         | "self"
+                        | "super"
                         | "null"
                         | "true"
                         | "false"
@@ -1858,6 +1927,9 @@ impl<'a> Parser<'a> {
                 if matches!(receiver, Expression::ClassRef(_)) {
                     return Err(self.error("class names can only be used with .new()"));
                 }
+                if matches!(receiver, Expression::SuperRef(_)) {
+                    return Err(self.error("super must be followed by a parent method call"));
+                }
                 return Ok(receiver);
             }
             self.advance();
@@ -1868,6 +1940,9 @@ impl<'a> Parser<'a> {
             if self.peek() != Some('(') {
                 if receiver.value_type() != ValueType::Dynamic {
                     return Err(self.error("member access requires an instance"));
+                }
+                if matches!(receiver, Expression::SuperRef(_)) {
+                    return Err(self.error("super must be followed by a parent method call"));
                 }
                 receiver = Expression::Member(Box::new(receiver), method.to_owned(), false);
                 continue;
@@ -1899,6 +1974,10 @@ impl<'a> Parser<'a> {
                 self.constructors
                     .push((name.clone(), arguments.len(), line, column));
                 receiver = Expression::Construct(name, arguments);
+                continue;
+            }
+            if let Expression::SuperRef(class) = receiver {
+                receiver = Expression::SuperMethod(class, method.to_owned(), arguments);
                 continue;
             }
             receiver = match (receiver.value_type(), method) {
@@ -1980,6 +2059,26 @@ impl<'a> Parser<'a> {
                 if name == "null" {
                     return Ok(Expression::Null);
                 }
+                if name == "self" {
+                    if self.in_function && self.current_class.is_some() {
+                        return Ok(Expression::SelfRef);
+                    }
+                    return Err(Error {
+                        line,
+                        column,
+                        message: "'self' is only available inside methods".into(),
+                    });
+                }
+                if name == "super" {
+                    if let Some(class) = self.current_class.clone().filter(|_| self.in_function) {
+                        return Ok(Expression::SuperRef(class));
+                    }
+                    return Err(Error {
+                        line,
+                        column,
+                        message: "'super' is only available inside methods".into(),
+                    });
+                }
                 if self.peek() == Some('(') {
                     self.advance();
                     self.grouping_depth += 1;
@@ -2022,9 +2121,6 @@ impl<'a> Parser<'a> {
                     self.calls
                         .push((name.to_owned(), arguments.len(), line, column));
                     return Ok(Expression::Call(name.to_owned(), arguments));
-                }
-                if name == "self" && self.in_function && self.current_class.is_some() {
-                    return Ok(Expression::SelfRef);
                 }
                 if let Some(variable) = self.variables.get(name) {
                     return Ok(Expression::Variable(*variable));
@@ -2674,6 +2770,24 @@ mod tests {
         }
         let error = compile("\nprintln((1).nope())").unwrap_err();
         assert_eq!((error.line, error.column), (2, 13));
+    }
+
+    #[test]
+    fn self_and_super_are_method_only_keywords() {
+        for (source, message) in [
+            ("println(self)", "'self' is only available inside methods"),
+            ("println(super)", "'super' is only available inside methods"),
+            (
+                "class A\n def f()\n super.f()\n end\nend",
+                "undefined superclass method 'f'",
+            ),
+            (
+                "class A\n def f()\n super\n end\nend",
+                "super must be followed by a parent method call",
+            ),
+        ] {
+            rejects(source, message);
+        }
     }
 
     #[test]

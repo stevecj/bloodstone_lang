@@ -237,6 +237,56 @@ println(parent.identity().name)
 }
 
 #[test]
+fn super_dispatch_starts_at_the_defining_methods_parent() {
+    let dir = TestDir::new();
+    let source = dir.path("super.bls");
+    fs::write(
+        &source,
+        r#"class Root
+  def message()
+    'root'
+  end
+  def description()
+    'root '.concat(self.message())
+  end
+end
+class Parent < Root
+  def message()
+    'parent'
+  end
+  def via_super()
+    super.message()
+  end
+  def description()
+    'parent '.concat(super.description())
+  end
+end
+class Child < Parent
+  def message()
+    'child'
+  end
+  def via_super()
+    super.message()
+  end
+  def via_inherited_super()
+    super.via_super()
+  end
+end
+child = Child.new()
+println(child.via_super())
+println(child.via_inherited_super())
+println(child.description())
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("super")),
+        b"parent\nroot\nparent root child\n"
+    );
+}
+
+#[test]
 fn initialize_is_an_ordinary_method_not_a_constructor() {
     let dir = TestDir::new();
     let source = dir.path("initializers.bls");

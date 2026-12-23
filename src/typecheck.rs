@@ -242,6 +242,17 @@ impl Checker {
                     "any".into()
                 }
             }
+            Expression::SuperMethod(class, name, arguments) => {
+                let signature = self
+                    .classes
+                    .get(class)
+                    .and_then(|info| info.parent.as_ref())
+                    .and_then(|parent| self.classes.get(parent))
+                    .and_then(|info| info.methods.get(name))
+                    .ok_or_else(|| self.error(format!("undefined superclass method '{name}'")))?;
+                self.arguments(arguments, signature, variables, Some(class))?;
+                signature.result.clone()
+            }
             Expression::Member(receiver, name, _) => {
                 let receiver = self.expression(receiver, variables, class)?;
                 self.classes
