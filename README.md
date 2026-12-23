@@ -247,6 +247,12 @@ defined. Without `init`, `new()` takes no arguments. Instances are
 references, so assigning one to another variable shares the same instance.
 Reference cycles are not currently reclaimed.
 
+Classes can inherit from one programmer-defined class with
+`class Employee < Person`. Subclasses inherit fields, methods, and `init`;
+their methods override inherited methods, and method calls dispatch to the
+most-derived implementation. A subclass instance can be used where its
+parent type is expected. Built-in types cannot be inherited.
+
 Members are accessed directly as `instance.name` or
 `instance.name = value`; they must have been declared in the class body
 and must be declared with `var` to allow writes. Inside an instance method,
@@ -255,7 +261,7 @@ member names when no local variable shadows them. Local variables and
 parameters take precedence for bare reads. `self` refers to the current
 instance; calls like `method()` resolve to an instance method before a
 top-level function. Class definitions and their members are fixed;
-inheritance and nested class definitions are not supported.
+nested class definitions are not supported.
 
 The default string type is immutable. Strings use Ruby-style single or double
 quotes:

@@ -45,7 +45,9 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
         | ("u64", BloodstoneValue::U64(_))
         | ("f32", BloodstoneValue::F32(_))
         | ("f64", BloodstoneValue::F64(_)) => true,
-        (name, BloodstoneValue::Object(object)) => object.borrow().class == name,
+        (name, BloodstoneValue::Object(object)) => {
+            _bloodstone_is_a(object.borrow().class, name)
+        }
         _ => false,
     };
     if matches {

@@ -194,6 +194,49 @@ fn class_and_method_names_do_not_collide_in_generated_rust() {
 }
 
 #[test]
+fn inherits_members_methods_constructors_and_dynamic_dispatch() {
+    let dir = TestDir::new();
+    let source = dir.path("inheritance.bls");
+    fs::write(
+        &source,
+        r#"class Child < Parent
+  var label = 'child'
+  def speak()
+    'child'
+  end
+end
+class Parent
+  var name = 'anonymous'
+  def init(name)
+    @name = name
+  end
+  def speak()
+    'parent'
+  end
+  def greeting()
+    'hello '.concat(name, ' ', speak())
+  end
+  def identity()
+    self
+  end
+end
+child = Child.new('Ada')
+parent: Parent = child
+println(parent.name)
+println(child.label)
+println(parent.greeting())
+println(parent.identity().name)
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("inheritance")),
+        b"Ada\nchild\nhello Ada child\nAda\n"
+    );
+}
+
+#[test]
 fn initialize_is_an_ordinary_method_not_a_constructor() {
     let dir = TestDir::new();
     let source = dir.path("initializers.bls");
@@ -278,8 +321,18 @@ fn rejects_invalid_class_definitions_and_constructors() {
             "class member defaults must be literals",
         ),
         ("class A\n println('bad')\nend", "expected '='"),
+        ("class A < B\nend", "undefined parent class 'B'"),
         (
-            "class A < B\nend",
+            "class A < i32\nend",
+            "cannot inherit from built-in type 'i32'",
+        ),
+        ("class A < Missing\nend", "undefined parent class 'Missing'"),
+        (
+            "class A < B\nend\nclass B < A\nend",
+            "inheritance cycle involving class",
+        ),
+        (
+            "class A < B < C\nend",
             "expected a newline or ';' after class header",
         ),
         (

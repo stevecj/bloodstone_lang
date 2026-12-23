@@ -22,6 +22,7 @@ impl std::error::Error for Error {}
 /// Compile a Bloodstone source file into a self-contained Rust program.
 pub fn compile(source: &str) -> Result<String, Error> {
     let statements = Parser::new(source).parse()?;
+    let classes = class_map(&statements);
     let mut output = String::new();
     if statements.iter().any(Statement::needs_runtime) {
         output.push_str("mod numeric {\n");
@@ -29,7 +30,7 @@ pub fn compile(source: &str) -> Result<String, Error> {
         output.push_str("\n}\n");
         output.push_str(include_str!("runtime.rs"));
         output.push('\n');
-        emit_dispatch(&mut output, &statements);
+        emit_dispatch(&mut output, &statements, &classes);
     }
     for statement in &statements {
         match statement {
@@ -69,7 +70,7 @@ pub fn compile(source: &str) -> Result<String, Error> {
                         );
                     }
                 }
-                emit_constructor(&mut output, class);
+                emit_constructor(&mut output, class, &classes);
             }
             _ => {}
         }
@@ -178,14 +179,87 @@ fn emit_function(
     output.push_str("}\n");
 }
 
-fn emit_constructor(output: &mut String, class: &Class) {
+fn class_map(statements: &[Statement]) -> HashMap<String, &Class> {
+    statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::Class(class) => Some((class.name.clone(), class)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "any"
+            | "null"
+            | "bool"
+            | "string"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "f32"
+            | "f64"
+    )
+}
+
+fn class_chain<'a>(classes: &'a HashMap<String, &'a Class>, name: &str) -> Vec<&'a Class> {
+    let mut chain = Vec::new();
+    let mut current = Some(name);
+    while let Some(name) = current {
+        let Some(class) = classes.get(name) else {
+            break;
+        };
+        chain.push(*class);
+        current = class.parent.as_deref();
+    }
+    chain
+}
+
+fn find_class_method<'a>(
+    classes: &'a HashMap<String, &'a Class>,
+    class: &str,
+    name: &str,
+) -> Option<(&'a Class, &'a Statement)> {
+    class_chain(classes, class).into_iter().find_map(|owner| {
+        owner
+            .methods
+            .iter()
+            .find(|method| matches!(method, Statement::Function { name: method_name, .. } if method_name == name))
+            .map(|method| (owner, method))
+    })
+}
+
+fn find_class_field<'a>(
+    classes: &'a HashMap<String, &'a Class>,
+    class: &str,
+    name: &str,
+) -> Option<(&'a Class, &'a Member)> {
+    class_chain(classes, class).into_iter().find_map(|owner| {
+        owner
+            .fields
+            .iter()
+            .find(|field| field.name == name)
+            .map(|field| (owner, field))
+    })
+}
+
+fn emit_constructor(output: &mut String, class: &Class, classes: &HashMap<String, &Class>) {
     output.push_str(&format!("#[allow(dead_code, non_snake_case)]\nfn _bloodstone_construct_{}(arguments: Vec<BloodstoneValue>) -> BloodstoneValue {{\n", class.name));
-    if class.fields.is_empty() {
+    let chain = class_chain(classes, &class.name);
+    let fields = chain.iter().rev().flat_map(|owner| &owner.fields);
+    if chain.iter().all(|owner| owner.fields.is_empty()) {
         output.push_str("    let fields = std::collections::HashMap::new();\n");
     } else {
         output.push_str("    let mut fields = std::collections::HashMap::new();\n");
     }
-    for member in &class.fields {
+    for member in fields {
         let value = format!("BloodstoneValue::from({})", member.default.rust());
         let value = match member.annotation.as_deref().filter(|ty| *ty != "any") {
             Some(annotation) => {
@@ -201,11 +275,7 @@ fn emit_constructor(output: &mut String, class: &Class) {
         ));
     }
     output.push_str(&format!("    let instance = BloodstoneValue::Object(std::rc::Rc::new(std::cell::RefCell::new(BloodstoneObject {{ class: {:?}, fields }})));\n", class.name));
-    if class
-        .methods
-        .iter()
-        .any(|method| matches!(method, Statement::Function { name, .. } if name == "init"))
-    {
+    if find_class_method(classes, &class.name, "init").is_some() {
         output.push_str("    let _ = _bloodstone_invoke(instance.clone(), \"init\", arguments);\n");
     } else {
         output.push_str("    _bloodstone_arity(\"new\", 0, arguments.len());\n");
@@ -213,7 +283,17 @@ fn emit_constructor(output: &mut String, class: &Class) {
     output.push_str("    instance\n}\n");
 }
 
-fn emit_dispatch(output: &mut String, statements: &[Statement]) {
+fn emit_dispatch(output: &mut String, statements: &[Statement], classes: &HashMap<String, &Class>) {
+    output.push_str("fn _bloodstone_is_a(actual: &str, expected: &str) -> bool {\n    match (actual, expected) {\n");
+    for (name, _) in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some((class.name.as_str(), class)),
+        _ => None,
+    }) {
+        for parent in class_chain(classes, name) {
+            output.push_str(&format!("        ({name:?}, {:?}) => true,\n", parent.name));
+        }
+    }
+    output.push_str("        _ => false,\n    }\n}\n");
     output.push_str(r#"
 fn _bloodstone_arity(name: &str, expected: usize, actual: usize) {
     if expected != actual {
@@ -226,31 +306,40 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
         let class = object.borrow().class;
         match (class, name) {
 "#);
-    for statement in statements {
-        if let Statement::Class(class) = statement {
-            for method in &class.methods {
-                if let Statement::Function {
-                    name, parameters, ..
-                } = method
-                {
-                    output.push_str(&format!("            ({:?}, {name:?}) => {{\n", class.name));
-                    output.push_str(&format!(
-                        "                _bloodstone_arity(name, {parameters}, arguments.len());\n"
-                    ));
-                    if *parameters > 0 {
-                        output.push_str(
-                            "                let mut arguments = arguments.into_iter();\n",
-                        );
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        let mut method_names = Vec::new();
+        for owner in class_chain(classes, class_name) {
+            for method in &owner.methods {
+                if let Statement::Function { name, .. } = method {
+                    if !method_names.contains(&name.as_str()) {
+                        method_names.push(name.as_str());
                     }
-                    output.push_str(&format!(
-                        "                return {}(receiver",
-                        method_rust_name(&class.name, name)
-                    ));
-                    for _ in 0..*parameters {
-                        output.push_str(", arguments.next().expect(\"arity checked\")");
-                    }
-                    output.push_str(");\n            }\n");
                 }
+            }
+        }
+        for name in method_names {
+            if let Some((owner, method)) = find_class_method(classes, class_name, name) {
+                let Statement::Function { parameters, .. } = method else {
+                    unreachable!();
+                };
+                output.push_str(&format!("            ({class_name:?}, {name:?}) => {{\n"));
+                output.push_str(&format!(
+                    "                _bloodstone_arity(name, {parameters}, arguments.len());\n"
+                ));
+                if *parameters > 0 {
+                    output.push_str("                let mut arguments = arguments.into_iter();\n");
+                }
+                output.push_str(&format!(
+                    "                return {}(receiver",
+                    method_rust_name(&owner.name, name)
+                ));
+                for _ in 0..*parameters {
+                    output.push_str(", arguments.next().expect(\"arity checked\")");
+                }
+                output.push_str(");\n            }\n");
             }
         }
     }
@@ -286,13 +375,22 @@ fn _bloodstone_implicit_call(receiver: BloodstoneValue, name: &str, arguments: V
     };
     match (class, name) {
 "#);
-    for statement in statements {
-        if let Statement::Class(class) = statement {
-            for method in &class.methods {
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        let mut method_names = Vec::new();
+        for owner in class_chain(classes, class_name) {
+            for method in &owner.methods {
                 if let Statement::Function { name, .. } = method {
-                    output.push_str(&format!("        ({:?}, {name:?}) => return _bloodstone_invoke(receiver, name, arguments),\n", class.name));
+                    if !method_names.contains(&name.as_str()) {
+                        method_names.push(name.as_str());
+                    }
                 }
             }
+        }
+        for name in method_names {
+            output.push_str(&format!("        ({class_name:?}, {name:?}) => return _bloodstone_invoke(receiver, name, arguments),\n"));
         }
     }
     output.push_str("        _ => {}\n    }\n    match name {\n");
@@ -489,6 +587,8 @@ enum Statement {
 #[derive(Debug, PartialEq, Eq)]
 struct Class {
     name: String,
+    parent: Option<String>,
+    position: (usize, usize),
     fields: Vec<Member>,
     methods: Vec<Statement>,
 }
@@ -931,18 +1031,62 @@ impl<'a> Parser<'a> {
 
     fn parse(mut self) -> Result<Vec<Statement>, Error> {
         let mut statements = self.block(false)?;
-        let classes: HashMap<&str, &Class> = statements
+        let classes: HashMap<String, &Class> = statements
             .iter()
             .filter_map(|statement| match statement {
-                Statement::Class(class) => Some((class.name.as_str(), class)),
+                Statement::Class(class) => Some((class.name.clone(), class)),
                 _ => None,
             })
             .collect();
+        let class_definitions: Vec<&Class> = statements
+            .iter()
+            .filter_map(|statement| match statement {
+                Statement::Class(class) => Some(class),
+                _ => None,
+            })
+            .collect();
+        for class in &class_definitions {
+            if let Some(parent) = &class.parent {
+                if is_builtin_type(parent) {
+                    return Err(Error {
+                        line: class.position.0,
+                        column: class.position.1,
+                        message: format!(
+                            "class '{}' cannot inherit from built-in type '{parent}'",
+                            class.name
+                        ),
+                    });
+                }
+                if !classes.contains_key(parent) {
+                    return Err(Error {
+                        line: class.position.0,
+                        column: class.position.1,
+                        message: format!("undefined parent class '{parent}' for '{}'", class.name),
+                    });
+                }
+            }
+        }
+        for class in &class_definitions {
+            let mut seen = HashSet::new();
+            let mut current = Some(class.name.as_str());
+            while let Some(name) = current {
+                if !seen.insert(name) {
+                    return Err(Error {
+                        line: class.position.0,
+                        column: class.position.1,
+                        message: format!("inheritance cycle involving class '{name}'"),
+                    });
+                }
+                current = classes
+                    .get(name)
+                    .and_then(|definition| definition.parent.as_deref());
+            }
+        }
         for (class, name, line, column) in &self.member_uses {
             let definition = classes
                 .get(class.as_str())
                 .expect("method belongs to a class");
-            if !definition.fields.iter().any(|field| field.name == *name) {
+            if find_class_field(&classes, &definition.name, name).is_none() {
                 return Err(Error {
                     line: *line,
                     column: *column,
@@ -954,10 +1098,8 @@ impl<'a> Parser<'a> {
             let definition = classes
                 .get(class.as_str())
                 .expect("method belongs to a class");
-            if !definition
-                .fields
-                .iter()
-                .any(|field| field.name == *name && field.mutable)
+            if !find_class_field(&classes, &definition.name, name)
+                .is_some_and(|(_, field)| field.mutable)
             {
                 return Err(Error {
                     line: *line,
@@ -972,13 +1114,9 @@ impl<'a> Parser<'a> {
                 column: *column,
                 message: format!("undefined class '{name}'"),
             })?;
-            let expected = class
-                .methods
-                .iter()
-                .find_map(|method| match method {
-                    Statement::Function {
-                        name, parameters, ..
-                    } if name == "init" => Some(*parameters),
+            let expected = find_class_method(&classes, &class.name, "init")
+                .and_then(|(_, method)| match method {
+                    Statement::Function { parameters, .. } => Some(*parameters),
                     _ => None,
                 })
                 .unwrap_or(0);
@@ -996,15 +1134,9 @@ impl<'a> Parser<'a> {
             let definition = classes
                 .get(class.as_str())
                 .expect("method belongs to a class");
-            let expected = definition
-                .methods
-                .iter()
-                .find_map(|method| match method {
-                    Statement::Function {
-                        name: method,
-                        parameters,
-                        ..
-                    } if method == name => Some(*parameters),
+            let expected = find_class_method(&classes, &definition.name, name)
+                .and_then(|(_, method)| match method {
+                    Statement::Function { parameters, .. } => Some(*parameters),
                     _ => None,
                 })
                 .or_else(|| self.functions.get(name).copied())
@@ -1347,6 +1479,7 @@ impl<'a> Parser<'a> {
 
     fn class(&mut self) -> Result<Statement, Error> {
         self.skip_inline_space();
+        let position = (self.line, self.column);
         let name = self.identifier()?.to_owned();
         if !matches!(name.chars().next(), Some('A'..='Z')) {
             return Err(self.error("class names must start with an uppercase ASCII letter"));
@@ -1354,6 +1487,14 @@ impl<'a> Parser<'a> {
         if !self.class_names.insert(name.clone()) {
             return Err(self.error(format!("class '{name}' is already defined")));
         }
+        self.skip_inline_space();
+        let parent = if self.peek() == Some('<') {
+            self.advance();
+            self.skip_inline_space();
+            Some(self.identifier()?.to_owned())
+        } else {
+            None
+        };
         self.skip_inline_space();
         if !matches!(self.peek(), Some('\n' | ';')) {
             return Err(self.error("expected a newline or ';' after class header"));
@@ -1451,6 +1592,8 @@ impl<'a> Parser<'a> {
         self.current_class = None;
         Ok(Statement::Class(Class {
             name,
+            parent,
+            position,
             fields,
             methods,
         }))

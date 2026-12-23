@@ -11,6 +11,7 @@ struct Signature {
 
 #[derive(Clone)]
 struct ClassInfo {
+    parent: Option<String>,
     fields: HashMap<String, String>,
     methods: HashMap<String, Signature>,
 }
@@ -98,12 +99,27 @@ impl Checker {
         if expected == "any"
             || actual == "any"
             || expected == actual
+            || self.is_subclass(actual, expected)
             || super::numeric::represents_all(expected, actual)
         {
             Ok(())
         } else {
             Err(self.error(format!("type mismatch: expected {expected}, got {actual}")))
         }
+    }
+
+    fn is_subclass(&self, actual: &str, expected: &str) -> bool {
+        let mut current = Some(actual);
+        while let Some(name) = current {
+            if name == expected {
+                return true;
+            }
+            current = self
+                .classes
+                .get(name)
+                .and_then(|info| info.parent.as_deref());
+        }
+        false
     }
 
     fn arguments(
@@ -404,30 +420,42 @@ impl Checker {
     }
 }
 
-fn class_info(class: &Class) -> ClassInfo {
-    let fields = class
-        .fields
-        .iter()
-        .map(|field| {
-            let ty = field.annotation.clone().unwrap_or_else(|| {
-                if field.mutable {
-                    "any".into()
-                } else {
-                    literal_type(&field.default).into()
-                }
-            });
-            (field.name.clone(), ty)
-        })
-        .collect();
-    let methods = class
-        .methods
-        .iter()
-        .map(|method| match method {
-            Statement::Function { name, .. } => (name.clone(), signature(method)),
-            _ => unreachable!(),
-        })
-        .collect();
-    ClassInfo { fields, methods }
+fn class_info(
+    class: &Class,
+    definitions: &HashMap<String, &Class>,
+    cache: &mut HashMap<String, ClassInfo>,
+) -> ClassInfo {
+    if let Some(info) = cache.get(&class.name) {
+        return info.clone();
+    }
+    let mut info = class
+        .parent
+        .as_ref()
+        .and_then(|parent| definitions.get(parent))
+        .map(|parent| class_info(parent, definitions, cache))
+        .unwrap_or_else(|| ClassInfo {
+            parent: None,
+            fields: HashMap::new(),
+            methods: HashMap::new(),
+        });
+    info.parent = class.parent.clone();
+    for field in &class.fields {
+        let ty = field.annotation.clone().unwrap_or_else(|| {
+            if field.mutable {
+                "any".into()
+            } else {
+                literal_type(&field.default).into()
+            }
+        });
+        info.fields.insert(field.name.clone(), ty);
+    }
+    for method in &class.methods {
+        if let Statement::Function { name, .. } = method {
+            info.methods.insert(name.clone(), signature(method));
+        }
+    }
+    cache.insert(class.name.clone(), info.clone());
+    info
 }
 
 fn check_function(
@@ -502,11 +530,21 @@ pub(super) fn check(
             _ => None,
         })
         .collect();
-    let classes = statements
+    let class_definitions: HashMap<String, &Class> = statements
         .iter()
         .filter_map(|statement| match statement {
-            Statement::Class(class) => Some((class.name.clone(), class_info(class))),
+            Statement::Class(class) => Some((class.name.clone(), class)),
             _ => None,
+        })
+        .collect();
+    let mut class_cache = HashMap::new();
+    let classes = class_definitions
+        .iter()
+        .map(|(name, class)| {
+            (
+                name.clone(),
+                class_info(class, &class_definitions, &mut class_cache),
+            )
         })
         .collect();
     let mut position_map = HashMap::new();
