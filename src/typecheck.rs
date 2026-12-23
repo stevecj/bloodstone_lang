@@ -1,7 +1,7 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::{Class, Error, Expression, Statement};
+use super::{Class, Error, Expression, Mixin, Statement};
 
 #[derive(Clone)]
 struct Signature {
@@ -265,23 +265,33 @@ impl Checker {
                 }
             }
             Expression::SuperMethod(class, kind, name, arguments) => {
-                let signature = self
-                    .classes
-                    .get(class)
-                    .and_then(|info| info.parent.as_ref())
-                    .and_then(|parent| self.classes.get(parent))
-                    .and_then(|info| match kind {
-                        super::MethodKind::Instance => info.methods.get(name),
-                        super::MethodKind::Class => info
-                            .class_methods
-                            .get(name)
-                            .or_else(|| info.hierarchy_methods.get(name)),
-                        super::MethodKind::Hierarchy => info.hierarchy_methods.get(name),
-                        super::MethodKind::Function => None,
-                    })
-                    .ok_or_else(|| self.error(format!("undefined superclass method '{name}'")))?;
-                self.arguments(arguments, signature, variables, Some(class))?;
-                signature.result.clone()
+                if *kind == super::MethodKind::Mixin {
+                    for argument in arguments {
+                        self.expression(argument, variables, None)?;
+                    }
+                    "any".into()
+                } else {
+                    let signature = self
+                        .classes
+                        .get(class)
+                        .and_then(|info| info.parent.as_ref())
+                        .and_then(|parent| self.classes.get(parent))
+                        .and_then(|info| match kind {
+                            super::MethodKind::Instance => info.methods.get(name),
+                            super::MethodKind::Class => info
+                                .class_methods
+                                .get(name)
+                                .or_else(|| info.hierarchy_methods.get(name)),
+                            super::MethodKind::Hierarchy => info.hierarchy_methods.get(name),
+                            super::MethodKind::Function => None,
+                            super::MethodKind::Mixin => None,
+                        })
+                        .ok_or_else(|| {
+                            self.error(format!("undefined superclass method '{name}'"))
+                        })?;
+                    self.arguments(arguments, signature, variables, Some(class))?;
+                    signature.result.clone()
+                }
             }
             Expression::Member(receiver, name, _) => {
                 let class_side = match receiver.as_ref() {
@@ -495,7 +505,7 @@ impl Checker {
                     self.body(else_body, variables, class, return_type, is_last)?;
                     continue;
                 }
-                Statement::Function { .. } | Statement::Class(_) => continue,
+                Statement::Function { .. } | Statement::Class(_) | Statement::Mixin(_) => continue,
             };
             if is_last {
                 if let Some(expected) = return_type {
@@ -510,6 +520,7 @@ impl Checker {
 fn class_info(
     class: &Class,
     definitions: &HashMap<String, &Class>,
+    mixins: &HashMap<String, &Mixin>,
     cache: &mut HashMap<String, ClassInfo>,
 ) -> ClassInfo {
     if let Some(info) = cache.get(&class.name) {
@@ -519,7 +530,7 @@ fn class_info(
         .parent
         .as_ref()
         .and_then(|parent| definitions.get(parent))
-        .map(|parent| class_info(parent, definitions, cache))
+        .map(|parent| class_info(parent, definitions, mixins, cache))
         .unwrap_or_else(|| ClassInfo {
             parent: None,
             fields: HashMap::new(),
@@ -560,6 +571,28 @@ fn class_info(
         });
         info.hierarchy_fields.insert(field.name.clone(), ty);
     }
+    let mut seen = HashSet::new();
+    for mixin in super::included_mixins(mixins, &class.includes, &mut seen)
+        .into_iter()
+        .rev()
+    {
+        for method in &mixin.methods {
+            if let Statement::Function { name, .. } = method {
+                info.methods.insert(name.clone(), signature(method));
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    for mixin in super::included_mixins(mixins, &class.class_includes, &mut seen)
+        .into_iter()
+        .rev()
+    {
+        for method in &mixin.methods {
+            if let Statement::Function { name, .. } = method {
+                info.class_methods.insert(name.clone(), signature(method));
+            }
+        }
+    }
     for method in &class.methods {
         if let Statement::Function {
             name, method_kind, ..
@@ -576,7 +609,7 @@ fn class_info(
                     info.hierarchy_methods
                         .insert(name.clone(), signature(method));
                 }
-                super::MethodKind::Function => {}
+                super::MethodKind::Function | super::MethodKind::Mixin => {}
             }
         }
     }
@@ -628,6 +661,7 @@ fn collect_positions(
         match statement {
             Statement::Function { body, .. } => collect_positions(body, positions, output),
             Statement::Class(class) => collect_positions(&class.methods, positions, output),
+            Statement::Mixin(mixin) => collect_positions(&mixin.methods, positions, output),
             Statement::Conditional {
                 then_body,
                 elifs,
@@ -656,6 +690,13 @@ pub(super) fn check(
             _ => None,
         })
         .collect();
+    let mixin_definitions: HashMap<String, &Mixin> = statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::Mixin(mixin) => Some((mixin.name.clone(), mixin)),
+            _ => None,
+        })
+        .collect();
     let class_definitions: HashMap<String, &Class> = statements
         .iter()
         .filter_map(|statement| match statement {
@@ -669,7 +710,12 @@ pub(super) fn check(
         .map(|(name, class)| {
             (
                 name.clone(),
-                class_info(class, &class_definitions, &mut class_cache),
+                class_info(
+                    class,
+                    &class_definitions,
+                    &mixin_definitions,
+                    &mut class_cache,
+                ),
             )
         })
         .collect();
@@ -703,6 +749,18 @@ pub(super) fn check(
                 }
                 for method in &mut class.methods {
                     check_function(&checker, method, Some(&class.name))?;
+                }
+            }
+            Statement::Mixin(mixin) => {
+                for field in &mixin.fields {
+                    checker.position.set(field.position);
+                    if let Some(expected) = &field.annotation {
+                        checker.valid_type(expected)?;
+                        checker.compatible(expected, literal_type(&field.default))?;
+                    }
+                }
+                for method in &mut mixin.methods {
+                    check_function(&checker, method, None)?;
                 }
             }
             _ => {}

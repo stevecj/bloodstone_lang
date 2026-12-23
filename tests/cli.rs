@@ -352,6 +352,127 @@ println(Child.make())
 }
 
 #[test]
+fn includes_instance_and_class_side_mixins_in_ruby_order() {
+    let dir = TestDir::new();
+    let source = dir.path("mixins.bls");
+    fs::write(
+        &source,
+        r#"mixin BaseMessage
+  def message()
+    'base'
+  end
+end
+mixin DecoratedMessage
+  include BaseMessage
+  def message()
+    'decorated '.concat(super.message())
+  end
+end
+mixin OverrideMessage
+  def message()
+    'mixin'
+  end
+end
+mixin InitialValue
+  var value = 'default'
+  def init(value)
+    @value = value
+  end
+end
+mixin Counter
+  var count = 0
+  def increment()
+    @count = @count + 1
+    @count
+  end
+end
+mixin ClassCounter
+  var count = 0
+  def increment()
+    self.count = self.count + 1
+    self.count
+  end
+end
+mixin BaseClassMessage
+  def class_message()
+    'base class'
+  end
+end
+mixin DecoratedClassMessage
+  def class_message()
+    'decorated '.concat(super.class_message())
+  end
+end
+mixin ParentMethod
+  def ancestor()
+    'parent mixin'
+  end
+end
+class Base
+  include DecoratedMessage
+  include Counter
+end
+class Child < Base
+  include OverrideMessage
+end
+class Ordered
+  include OverrideMessage
+  include BaseMessage
+end
+class Own < Base
+  include OverrideMessage
+  def message()
+    'class'
+  end
+end
+class Registry
+  metaclass
+    include ClassCounter
+    include BaseClassMessage
+    include DecoratedClassMessage
+  end
+end
+class RegistryChild < Registry
+end
+class WithMixinInit
+  include InitialValue
+end
+class ParentWithMixin
+  include ParentMethod
+end
+class ChildWithSuper < ParentWithMixin
+  def ancestor()
+    'child '.concat(super.ancestor())
+  end
+end
+base = Base.new()
+println(base.message())
+println(base.increment())
+println(base.increment())
+println(base.count)
+println(Base.new().count)
+println(Child.new().message())
+println(Ordered.new().message())
+println(Own.new().message())
+println(WithMixinInit.new('created').value)
+println(Registry.increment())
+println(RegistryChild.increment())
+println(Registry.count)
+println(RegistryChild.count)
+println(Registry.class_message())
+println(RegistryChild.class_message())
+println(ChildWithSuper.new().ancestor())
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("mixins")),
+        b"decorated base\n1\n2\n2\n0\nmixin\nbase\nclass\ncreated\n1\n1\n1\n1\ndecorated base class\ndecorated base class\nchild parent mixin\n"
+    );
+}
+
+#[test]
 fn initialize_is_an_ordinary_method_not_a_constructor() {
     let dir = TestDir::new();
     let source = dir.path("initializers.bls");
@@ -442,6 +563,30 @@ fn rejects_invalid_class_definitions_and_constructors() {
         (
             "class A\n metaclass\n  x = 1\n end\nend\nA.x = 2",
             "cannot assign to immutable class member 'x' of A",
+        ),
+        (
+            "class A\n include Missing\nend",
+            "undefined mixin 'Missing'",
+        ),
+        (
+            "mixin A\n include B\nend\nmixin B\n include A\nend",
+            "mixin inclusion cycle",
+        ),
+        (
+            "mixin State\n x = 1\nend\nclass A\n x = 2\n include State\nend",
+            "conflicts with a member of class 'A'",
+        ),
+        (
+            "mixin MissingMember\n def read()\n  @missing\n end\nend\nclass A\n include MissingMember\nend",
+            "undefined member 'missing' for mixin",
+        ),
+        (
+            "mixin MissingSuper\n def call()\n  super.missing()\n end\nend\nclass A\n include MissingSuper\nend",
+            "undefined superclass method 'missing' after mixin",
+        ),
+        (
+            "mixin ParentMethod\n def call(value)\n end\nend\nmixin ChildMethod\n def call()\n  super.call()\n end\nend\nclass A\n include ParentMethod\n include ChildMethod\nend",
+            "superclass method 'call' expects 1 argument(s), got 0",
         ),
         ("class A\n println('bad')\nend", "expected '='"),
         ("class A < B\nend", "undefined parent class 'B'"),

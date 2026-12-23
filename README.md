@@ -221,8 +221,8 @@ Classes use `class` and `end`. Assignments in the class body declare
 immutable per-instance members and defaults. Prefix declarations with `var`
 to allow reassignment. Defaults must be string, numeric, boolean, or `null`
 literals. These declarations are processed at compile time. The only other
-permitted class-body statements are method definitions and `metaclass`
-blocks.
+permitted class-body statements are method definitions, `include`
+directives, and `metaclass` blocks.
 
 ```ruby
 class Person
@@ -283,6 +283,21 @@ members can be read and written as `ClassName.name`; inside class-side
 methods, `self.name` accesses the receiving class's member. Class-side
 `super.method()` follows the same definition-site lookup rule as instance
 `super`.
+
+Mixins are declared with `mixin` and `end`; their bodies may contain member
+declarations, methods, and nested mixins. Including a mixin in a class adds
+its methods and fields to the instance side.
+Including one inside a `metaclass` block adds its methods and fields to the
+class side. Mixins can be included in either or both places.
+
+The class's own methods take precedence over included mixins. Among mixins,
+the most recently included mixin takes precedence, followed by earlier
+mixins; superclass methods are searched afterward. Inside a mixin method,
+`super.method()` continues searching after that mixin. Mixin fields use the
+same literal defaults and `var` mutability rules as class fields.
+Instance-side mixin fields are initialized for each new object; class-side
+mixin fields have separate storage for each class. A mixin field name that
+conflicts with a member already defined on the target class is an error.
 
 Class definitions and their members are fixed; nested class definitions
 are not supported.

@@ -23,6 +23,7 @@ impl std::error::Error for Error {}
 pub fn compile(source: &str) -> Result<String, Error> {
     let statements = Parser::new(source).parse()?;
     let classes = class_map(&statements);
+    let mixins = mixin_map(&statements);
     let mut output = String::new();
     if statements.iter().any(Statement::needs_runtime) {
         output.push_str("mod numeric {\n");
@@ -30,7 +31,7 @@ pub fn compile(source: &str) -> Result<String, Error> {
         output.push_str("\n}\n");
         output.push_str(include_str!("runtime.rs"));
         output.push('\n');
-        emit_dispatch(&mut output, &statements, &classes);
+        emit_dispatch(&mut output, &statements, &classes, &mixins);
     }
     for statement in &statements {
         match statement {
@@ -72,7 +73,28 @@ pub fn compile(source: &str) -> Result<String, Error> {
                         );
                     }
                 }
-                emit_constructor(&mut output, class, &classes);
+                emit_constructor(&mut output, class, &classes, &mixins);
+            }
+            Statement::Mixin(mixin) => {
+                for method in &mixin.methods {
+                    if let Statement::Function {
+                        name,
+                        body,
+                        parameter_types,
+                        return_type,
+                        ..
+                    } = method
+                    {
+                        emit_function(
+                            &mut output,
+                            &method_rust_name(&mixin.name, MethodKind::Mixin, name),
+                            parameter_types,
+                            return_type.as_deref(),
+                            body,
+                            MethodKind::Mixin,
+                        );
+                    }
+                }
             }
             _ => {}
         }
@@ -85,7 +107,10 @@ pub fn compile(source: &str) -> Result<String, Error> {
         output.push_str("    _bloodstone_init_class_fields();\n");
     }
     for statement in &statements {
-        if !matches!(statement, Statement::Function { .. } | Statement::Class(_)) {
+        if !matches!(
+            statement,
+            Statement::Function { .. } | Statement::Class(_) | Statement::Mixin(_)
+        ) {
             emit_statement(&mut output, statement, false);
         }
     }
@@ -103,6 +128,7 @@ fn method_rust_name(class: &str, kind: MethodKind, method: &str) -> String {
             MethodKind::Instance => "instance",
             MethodKind::Class => "class",
             MethodKind::Hierarchy => "hierarchy",
+            MethodKind::Mixin => "mixin",
         }
     )
 }
@@ -147,7 +173,7 @@ fn emit_function(
     output.push_str(&format!(
         "#[allow(dead_code, non_snake_case, unreachable_code)]\nfn {name}("
     ));
-    if method_kind == MethodKind::Instance {
+    if matches!(method_kind, MethodKind::Instance | MethodKind::Mixin) {
         output.push_str("_bloodstone_self: BloodstoneValue");
     } else if matches!(method_kind, MethodKind::Class | MethodKind::Hierarchy) {
         output.push_str("_bloodstone_class_self: BloodstoneValue");
@@ -209,6 +235,16 @@ fn class_map(statements: &[Statement]) -> HashMap<String, &Class> {
         .collect()
 }
 
+fn mixin_map(statements: &[Statement]) -> HashMap<String, &Mixin> {
+    statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::Mixin(mixin) => Some((mixin.name.clone(), mixin)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn is_builtin_type(name: &str) -> bool {
     matches!(
         name,
@@ -243,52 +279,153 @@ fn class_chain<'a>(classes: &'a HashMap<String, &'a Class>, name: &str) -> Vec<&
     chain
 }
 
+#[derive(Clone, Copy)]
+struct MethodEntry<'a> {
+    owner: &'a str,
+    method: &'a Statement,
+    kind: MethodKind,
+}
+
+fn append_mixin_chain<'a>(
+    mixins: &'a HashMap<String, &'a Mixin>,
+    name: &str,
+    seen: &mut HashSet<String>,
+    output: &mut Vec<&'a Mixin>,
+) {
+    if !seen.insert(name.to_owned()) {
+        return;
+    }
+    let Some(mixin) = mixins.get(name) else {
+        return;
+    };
+    output.push(mixin);
+    for include in mixin.includes.iter().rev() {
+        append_mixin_chain(mixins, &include.name, seen, output);
+    }
+}
+
+fn included_mixins<'a>(
+    mixins: &'a HashMap<String, &'a Mixin>,
+    includes: &[MixinInclude],
+    seen: &mut HashSet<String>,
+) -> Vec<&'a Mixin> {
+    let mut output = Vec::new();
+    for include in includes.iter().rev() {
+        append_mixin_chain(mixins, &include.name, seen, &mut output);
+    }
+    output
+}
+
+fn instance_method_chain<'a>(
+    classes: &'a HashMap<String, &'a Class>,
+    mixins: &'a HashMap<String, &'a Mixin>,
+    class: &str,
+) -> Vec<MethodEntry<'a>> {
+    let mut output = Vec::new();
+    let mut seen_mixins = HashSet::new();
+    for owner in class_chain(classes, class) {
+        output.extend(owner.methods.iter().filter_map(|method| {
+            matches!(
+                method,
+                Statement::Function {
+                    method_kind: MethodKind::Instance,
+                    ..
+                }
+            )
+            .then_some(MethodEntry {
+                owner: &owner.name,
+                method,
+                kind: MethodKind::Instance,
+            })
+        }));
+        for mixin in included_mixins(mixins, &owner.includes, &mut seen_mixins) {
+            output.extend(mixin.methods.iter().map(|method| MethodEntry {
+                owner: &mixin.name,
+                method,
+                kind: MethodKind::Mixin,
+            }));
+        }
+    }
+    output
+}
+
+fn class_side_method_chain<'a>(
+    classes: &'a HashMap<String, &'a Class>,
+    mixins: &'a HashMap<String, &'a Mixin>,
+    class: &str,
+) -> Vec<MethodEntry<'a>> {
+    let mut output = Vec::new();
+    let mut seen_mixins = HashSet::new();
+    let chain = class_chain(classes, class);
+    for owner in &chain {
+        output.extend(owner.methods.iter().filter_map(|method| {
+            matches!(
+                method,
+                Statement::Function {
+                    method_kind: MethodKind::Class,
+                    ..
+                }
+            )
+            .then_some(MethodEntry {
+                owner: &owner.name,
+                method,
+                kind: MethodKind::Class,
+            })
+        }));
+        for mixin in included_mixins(mixins, &owner.class_includes, &mut seen_mixins) {
+            output.extend(mixin.methods.iter().map(|method| MethodEntry {
+                owner: &mixin.name,
+                method,
+                kind: MethodKind::Mixin,
+            }));
+        }
+    }
+    for owner in chain {
+        output.extend(owner.methods.iter().filter_map(|method| {
+            matches!(
+                method,
+                Statement::Function {
+                    method_kind: MethodKind::Hierarchy,
+                    ..
+                }
+            )
+            .then_some(MethodEntry {
+                owner: &owner.name,
+                method,
+                kind: MethodKind::Hierarchy,
+            })
+        }));
+    }
+    output
+}
+
 fn find_class_method<'a>(
     classes: &'a HashMap<String, &'a Class>,
+    mixins: &'a HashMap<String, &'a Mixin>,
     class: &str,
     name: &str,
-) -> Option<(&'a Class, &'a Statement)> {
-    class_chain(classes, class).into_iter().find_map(|owner| {
-        owner
-            .methods
-            .iter()
-            .find(|method| matches!(method, Statement::Function { name: method_name, method_kind: MethodKind::Instance, .. } if method_name == name))
-            .map(|method| (owner, method))
-    })
+) -> Option<MethodEntry<'a>> {
+    instance_method_chain(classes, mixins, class)
+        .into_iter()
+        .find(|entry| method_name(entry.method) == Some(name))
 }
 
 fn find_class_side_method<'a>(
     classes: &'a HashMap<String, &'a Class>,
+    mixins: &'a HashMap<String, &'a Mixin>,
     class: &str,
     name: &str,
-) -> Option<(&'a Class, &'a Statement)> {
-    for kind in [MethodKind::Class, MethodKind::Hierarchy] {
-        if let Some(method) = class_chain(classes, class).into_iter().find_map(|owner| {
-            owner
-                .methods
-                .iter()
-                .find(|method| matches!(method, Statement::Function { name: method_name, method_kind, .. } if method_name == name && *method_kind == kind))
-                .map(|method| (owner, method))
-        }) {
-            return Some(method);
-        }
-    }
-    None
+) -> Option<MethodEntry<'a>> {
+    class_side_method_chain(classes, mixins, class)
+        .into_iter()
+        .find(|entry| method_name(entry.method) == Some(name))
 }
 
-fn find_class_side_method_kind<'a>(
-    classes: &'a HashMap<String, &'a Class>,
-    class: &str,
-    name: &str,
-    kind: MethodKind,
-) -> Option<(&'a Class, &'a Statement)> {
-    class_chain(classes, class).into_iter().find_map(|owner| {
-        owner
-            .methods
-            .iter()
-            .find(|method| matches!(method, Statement::Function { name: method_name, method_kind, .. } if method_name == name && *method_kind == kind))
-            .map(|method| (owner, method))
-    })
+fn method_name(method: &Statement) -> Option<&str> {
+    match method {
+        Statement::Function { name, .. } => Some(name),
+        _ => None,
+    }
 }
 
 fn find_class_field<'a>(
@@ -333,7 +470,131 @@ fn find_hierarchy_member<'a>(
     })
 }
 
-fn emit_constructor(output: &mut String, class: &Class, classes: &HashMap<String, &Class>) {
+#[derive(Clone, Default)]
+struct ResolvedFields {
+    names: HashSet<String>,
+    included_mixins: HashSet<String>,
+    local_fields: Vec<Member>,
+}
+
+fn resolve_class_fields(
+    class_name: &str,
+    classes: &HashMap<String, &Class>,
+    mixins: &HashMap<String, &Mixin>,
+    class_side: bool,
+    cache: &mut HashMap<(String, bool), ResolvedFields>,
+) -> Result<ResolvedFields, Error> {
+    let key = (class_name.to_owned(), class_side);
+    if let Some(fields) = cache.get(&key) {
+        return Ok(fields.clone());
+    }
+    let class = classes
+        .get(class_name)
+        .expect("class definitions are known");
+    let mut fields = if let Some(parent) = &class.parent {
+        resolve_class_fields(parent, classes, mixins, class_side, cache)?
+    } else {
+        ResolvedFields::default()
+    };
+    let declared_fields = if class_side {
+        &class.class_fields
+    } else {
+        &class.fields
+    };
+    fields
+        .names
+        .extend(declared_fields.iter().map(|field| field.name.clone()));
+    let includes = if class_side {
+        &class.class_includes
+    } else {
+        &class.includes
+    };
+    for mixin in included_mixins(mixins, includes, &mut fields.included_mixins) {
+        for field in &mixin.fields {
+            if !fields.names.insert(field.name.clone()) {
+                return Err(Error {
+                    line: field.position.0,
+                    column: field.position.1,
+                    message: format!(
+                        "mixin member '{}' conflicts with a member of class '{class_name}'",
+                        field.name
+                    ),
+                });
+            }
+            fields.local_fields.push(field.clone());
+        }
+    }
+    cache.insert(key, fields.clone());
+    Ok(fields)
+}
+
+fn validate_mixin_includes(
+    classes: &HashMap<String, &Class>,
+    mixins: &HashMap<String, &Mixin>,
+) -> Result<(), Error> {
+    for class in classes.values() {
+        for include in class.includes.iter().chain(&class.class_includes) {
+            if !mixins.contains_key(&include.name) {
+                return Err(Error {
+                    line: include.position.0,
+                    column: include.position.1,
+                    message: format!("undefined mixin '{}'", include.name),
+                });
+            }
+        }
+    }
+    for mixin in mixins.values() {
+        for include in &mixin.includes {
+            if !mixins.contains_key(&include.name) {
+                return Err(Error {
+                    line: include.position.0,
+                    column: include.position.1,
+                    message: format!("undefined mixin '{}'", include.name),
+                });
+            }
+        }
+    }
+
+    fn visit(
+        name: &str,
+        mixins: &HashMap<String, &Mixin>,
+        visiting: &mut Vec<String>,
+        visited: &mut HashSet<String>,
+    ) -> Result<(), Error> {
+        if visited.contains(name) {
+            return Ok(());
+        }
+        visiting.push(name.to_owned());
+        let mixin = mixins.get(name).expect("mixin includes are validated");
+        for include in &mixin.includes {
+            if visiting.contains(&include.name) {
+                return Err(Error {
+                    line: include.position.0,
+                    column: include.position.1,
+                    message: format!("mixin inclusion cycle involving '{}'", include.name),
+                });
+            }
+            visit(&include.name, mixins, visiting, visited)?;
+        }
+        visiting.pop();
+        visited.insert(name.to_owned());
+        Ok(())
+    }
+
+    let mut visiting = Vec::new();
+    let mut visited = HashSet::new();
+    for name in mixins.keys() {
+        visit(name, mixins, &mut visiting, &mut visited)?;
+    }
+    Ok(())
+}
+
+fn emit_constructor(
+    output: &mut String,
+    class: &Class,
+    classes: &HashMap<String, &Class>,
+    mixins: &HashMap<String, &Mixin>,
+) {
     output.push_str(&format!("#[allow(dead_code, non_snake_case)]\nfn _bloodstone_construct_{}(arguments: Vec<BloodstoneValue>) -> BloodstoneValue {{\n", class.name));
     let chain = class_chain(classes, &class.name);
     let fields = chain.iter().rev().flat_map(|owner| &owner.fields);
@@ -358,7 +619,7 @@ fn emit_constructor(output: &mut String, class: &Class, classes: &HashMap<String
         ));
     }
     output.push_str(&format!("    let instance = BloodstoneValue::Object(std::rc::Rc::new(std::cell::RefCell::new(BloodstoneObject {{ class: {:?}, fields }})));\n", class.name));
-    if find_class_method(classes, &class.name, "init").is_some() {
+    if find_class_method(classes, mixins, &class.name, "init").is_some() {
         output.push_str("    let _ = _bloodstone_invoke(instance.clone(), \"init\", arguments);\n");
     } else {
         output.push_str("    _bloodstone_arity(\"new\", 0, arguments.len());\n");
@@ -366,7 +627,12 @@ fn emit_constructor(output: &mut String, class: &Class, classes: &HashMap<String
     output.push_str("    instance\n}\n");
 }
 
-fn emit_dispatch(output: &mut String, statements: &[Statement], classes: &HashMap<String, &Class>) {
+fn emit_dispatch(
+    output: &mut String,
+    statements: &[Statement],
+    classes: &HashMap<String, &Class>,
+    mixins: &HashMap<String, &Mixin>,
+) {
     output.push_str("fn _bloodstone_is_a(actual: &str, expected: &str) -> bool {\n    match (actual, expected) {\n");
     for (name, _) in statements.iter().filter_map(|statement| match statement {
         Statement::Class(class) => Some((class.name.as_str(), class)),
@@ -397,23 +663,16 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
         _ => None,
     }) {
         let mut method_names = Vec::new();
-        for owner in class_chain(classes, class_name) {
-            for method in &owner.methods {
-                if let Statement::Function {
-                    name,
-                    method_kind: MethodKind::Instance,
-                    ..
-                } = method
-                {
-                    if !method_names.contains(&name.as_str()) {
-                        method_names.push(name.as_str());
-                    }
+        for entry in instance_method_chain(classes, mixins, class_name) {
+            if let Some(name) = method_name(entry.method) {
+                if !method_names.contains(&name) {
+                    method_names.push(name);
                 }
             }
         }
         for name in method_names {
-            if let Some((owner, method)) = find_class_method(classes, class_name, name) {
-                let Statement::Function { parameters, .. } = method else {
+            if let Some(entry) = find_class_method(classes, mixins, class_name, name) {
+                let Statement::Function { parameters, .. } = entry.method else {
                     unreachable!();
                 };
                 output.push_str(&format!("            ({class_name:?}, {name:?}) => {{\n"));
@@ -425,7 +684,7 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
                 }
                 output.push_str(&format!(
                     "                return {}(receiver",
-                    method_rust_name(&owner.name, MethodKind::Instance, name)
+                    method_rust_name(entry.owner, entry.kind, name)
                 ));
                 for _ in 0..*parameters {
                     output.push_str(", arguments.next().expect(\"arity checked\")");
@@ -471,28 +730,16 @@ fn _bloodstone_invoke_class(receiver: BloodstoneValue, name: &str, arguments: Ve
         _ => None,
     }) {
         let mut method_names = Vec::new();
-        for owner in class_chain(classes, class_name) {
-            for method in &owner.methods {
-                if let Statement::Function {
-                    name,
-                    method_kind: MethodKind::Class | MethodKind::Hierarchy,
-                    ..
-                } = method
-                {
-                    if !method_names.contains(&name.as_str()) {
-                        method_names.push(name.as_str());
-                    }
+        for entry in class_side_method_chain(classes, mixins, class_name) {
+            if let Some(name) = method_name(entry.method) {
+                if !method_names.contains(&name) {
+                    method_names.push(name);
                 }
             }
         }
         for name in method_names {
-            if let Some((owner, method)) = find_class_side_method(classes, class_name, name) {
-                let Statement::Function {
-                    parameters,
-                    method_kind,
-                    ..
-                } = method
-                else {
+            if let Some(entry) = find_class_side_method(classes, mixins, class_name, name) {
+                let Statement::Function { parameters, .. } = entry.method else {
                     unreachable!();
                 };
                 output.push_str(&format!(
@@ -503,7 +750,7 @@ fn _bloodstone_invoke_class(receiver: BloodstoneValue, name: &str, arguments: Ve
                 }
                 output.push_str(&format!(
                     "            return {}(receiver",
-                    method_rust_name(&owner.name, *method_kind, name)
+                    method_rust_name(entry.owner, entry.kind, name)
                 ));
                 for _ in 0..*parameters {
                     output.push_str(", arguments.next().expect(\"arity checked\")");
@@ -544,23 +791,16 @@ fn _bloodstone_super_invoke(receiver: BloodstoneValue, defined_class: &str, name
     }) {
         if let Some(parent) = &class.parent {
             let mut method_names = Vec::new();
-            for owner in class_chain(classes, parent) {
-                for method in &owner.methods {
-                    if let Statement::Function {
-                        name,
-                        method_kind: MethodKind::Instance,
-                        ..
-                    } = method
-                    {
-                        if !method_names.contains(&name.as_str()) {
-                            method_names.push(name.as_str());
-                        }
+            for entry in instance_method_chain(classes, mixins, parent) {
+                if let Some(name) = method_name(entry.method) {
+                    if !method_names.contains(&name) {
+                        method_names.push(name);
                     }
                 }
             }
             for name in method_names {
-                if let Some((owner, method)) = find_class_method(classes, parent, name) {
-                    let Statement::Function { parameters, .. } = method else {
+                if let Some(entry) = find_class_method(classes, mixins, parent, name) {
+                    let Statement::Function { parameters, .. } = entry.method else {
                         unreachable!();
                     };
                     output.push_str(&format!(
@@ -572,7 +812,7 @@ fn _bloodstone_super_invoke(receiver: BloodstoneValue, defined_class: &str, name
                     }
                     output.push_str(&format!(
                         "            {}(receiver",
-                        method_rust_name(&owner.name, MethodKind::Instance, name)
+                        method_rust_name(entry.owner, entry.kind, name)
                     ));
                     for _ in 0..*parameters {
                         output.push_str(", arguments.next().expect(\"arity checked\")");
@@ -602,37 +842,30 @@ fn _bloodstone_super_class_invoke(receiver: BloodstoneValue, defined_class: &str
     }) {
         if let Some(parent) = &class.parent {
             for kind in [MethodKind::Class, MethodKind::Hierarchy] {
-                let search_kinds = if kind == MethodKind::Class {
-                    vec![MethodKind::Class, MethodKind::Hierarchy]
-                } else {
-                    vec![MethodKind::Hierarchy]
-                };
+                let eligible: Vec<_> = class_side_method_chain(classes, mixins, parent)
+                    .into_iter()
+                    .filter(|entry| {
+                        if kind == MethodKind::Class {
+                            entry.kind != MethodKind::Hierarchy
+                        } else {
+                            entry.kind == MethodKind::Hierarchy
+                        }
+                    })
+                    .collect();
                 let mut method_names = Vec::new();
-                for method_kind in &search_kinds {
-                    for owner in class_chain(classes, parent) {
-                        for method in &owner.methods {
-                            if let Statement::Function {
-                                name,
-                                method_kind: declared_kind,
-                                ..
-                            } = method
-                            {
-                                if declared_kind == method_kind
-                                    && !method_names.contains(&name.as_str())
-                                {
-                                    method_names.push(name.as_str());
-                                }
-                            }
+                for entry in &eligible {
+                    if let Some(name) = method_name(entry.method) {
+                        if !method_names.contains(&name) {
+                            method_names.push(name);
                         }
                     }
                 }
                 for name in method_names {
-                    let owner_method = search_kinds.iter().find_map(|method_kind| {
-                        find_class_side_method_kind(classes, parent, name, *method_kind)
-                            .map(|(owner, method)| (owner, method, *method_kind))
-                    });
-                    if let Some((owner, method, owner_kind)) = owner_method {
-                        let Statement::Function { parameters, .. } = method else {
+                    if let Some(entry) = eligible
+                        .iter()
+                        .find(|entry| method_name(entry.method) == Some(name))
+                    {
+                        let Statement::Function { parameters, .. } = entry.method else {
                             unreachable!();
                         };
                         let kind_name = match kind {
@@ -651,7 +884,7 @@ fn _bloodstone_super_class_invoke(receiver: BloodstoneValue, defined_class: &str
                         }
                         output.push_str(&format!(
                             "            {}(receiver",
-                            method_rust_name(&owner.name, owner_kind, name)
+                            method_rust_name(entry.owner, entry.kind, name)
                         ));
                         for _ in 0..*parameters {
                             output.push_str(", arguments.next().expect(\"arity checked\")");
@@ -665,6 +898,81 @@ fn _bloodstone_super_class_invoke(receiver: BloodstoneValue, defined_class: &str
     output.push_str(
         r#"        _ => {
             eprintln!("bloodstone: undefined superclass class method '{name}' for {defined_class}");
+            std::process::exit(1);
+        }
+    }
+}
+"#,
+    );
+    output.push_str(r#"
+#[allow(dead_code, unused_variables)]
+fn _bloodstone_mixin_super_invoke(receiver: BloodstoneValue, mixin: &str, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    let (class, scope) = match &receiver {
+        BloodstoneValue::Object(object) => (object.borrow().class, "instance"),
+        BloodstoneValue::ClassRef(class) => (*class, "class"),
+        _ => unreachable!("mixin method receiver must be an object or class"),
+    };
+    match (class, scope, mixin, name) {
+"#);
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        for (scope, chain) in [
+            (
+                "instance",
+                instance_method_chain(classes, mixins, class_name),
+            ),
+            (
+                "class",
+                class_side_method_chain(classes, mixins, class_name),
+            ),
+        ] {
+            for (index, current) in chain.iter().enumerate() {
+                if current.kind != MethodKind::Mixin {
+                    continue;
+                }
+                let mut names = Vec::new();
+                for entry in chain.iter().skip(index + 1) {
+                    if let Some(name) = method_name(entry.method) {
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
+                }
+                for name in names {
+                    let Some(entry) = chain
+                        .iter()
+                        .skip(index + 1)
+                        .find(|entry| method_name(entry.method) == Some(name))
+                    else {
+                        continue;
+                    };
+                    let Statement::Function { parameters, .. } = entry.method else {
+                        unreachable!();
+                    };
+                    output.push_str(&format!(
+                        "        ({class_name:?}, {scope:?}, {:?}, {name:?}) => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n",
+                        current.owner
+                    ));
+                    if *parameters > 0 {
+                        output.push_str("            let mut arguments = arguments.into_iter();\n");
+                    }
+                    output.push_str(&format!(
+                        "            {}(receiver",
+                        method_rust_name(entry.owner, entry.kind, name)
+                    ));
+                    for _ in 0..*parameters {
+                        output.push_str(", arguments.next().expect(\"arity checked\")");
+                    }
+                    output.push_str(")\n        }\n");
+                }
+            }
+        }
+    }
+    output.push_str(
+        r#"        _ => {
+            eprintln!("bloodstone: undefined superclass method '{name}' after mixin '{mixin}' for {class}");
             std::process::exit(1);
         }
     }
@@ -836,6 +1144,9 @@ fn _bloodstone_set_class_field(class: &str, name: &str, value: BloodstoneValue) 
     output.push_str(r#"
 #[allow(dead_code, unused_variables)]
 fn _bloodstone_implicit_call(receiver: BloodstoneValue, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    if matches!(&receiver, BloodstoneValue::ClassRef(_)) {
+        return _bloodstone_implicit_class_call(receiver, name, arguments);
+    }
     let class = match &receiver {
         BloodstoneValue::Object(object) => object.borrow().class,
         _ => unreachable!("method receiver must be an object"),
@@ -847,17 +1158,10 @@ fn _bloodstone_implicit_call(receiver: BloodstoneValue, name: &str, arguments: V
         _ => None,
     }) {
         let mut method_names = Vec::new();
-        for owner in class_chain(classes, class_name) {
-            for method in &owner.methods {
-                if let Statement::Function {
-                    name,
-                    method_kind: MethodKind::Instance,
-                    ..
-                } = method
-                {
-                    if !method_names.contains(&name.as_str()) {
-                        method_names.push(name.as_str());
-                    }
+        for entry in instance_method_chain(classes, mixins, class_name) {
+            if let Some(name) = method_name(entry.method) {
+                if !method_names.contains(&name) {
+                    method_names.push(name);
                 }
             }
         }
@@ -908,22 +1212,15 @@ fn _bloodstone_implicit_class_call(receiver: BloodstoneValue, name: &str, argume
         _ => None,
     }) {
         let mut method_names = Vec::new();
-        for owner in class_chain(classes, class_name) {
-            for method in &owner.methods {
-                if let Statement::Function {
-                    name,
-                    method_kind: MethodKind::Class | MethodKind::Hierarchy,
-                    ..
-                } = method
-                {
-                    if !method_names.contains(&name.as_str()) {
-                        method_names.push(name.as_str());
-                    }
+        for entry in class_side_method_chain(classes, mixins, class_name) {
+            if let Some(name) = method_name(entry.method) {
+                if !method_names.contains(&name) {
+                    method_names.push(name);
                 }
             }
         }
         for name in method_names {
-            if find_class_side_method(classes, class_name, name).is_some() {
+            if find_class_side_method(classes, mixins, class_name, name).is_some() {
                 output.push_str(&format!(
                     "        ({class_name:?}, {name:?}) => return _bloodstone_invoke_class(receiver, name, arguments),\n"
                 ));
@@ -1066,7 +1363,7 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
                 output.push_str(&format!("    let _ = {expression};\n"));
             }
         }
-        Statement::Function { .. } | Statement::Class(_) => {
+        Statement::Function { .. } | Statement::Class(_) | Statement::Mixin(_) => {
             unreachable!("nested definitions are rejected by the parser")
         }
     }
@@ -1113,6 +1410,7 @@ enum Statement {
         method_kind: MethodKind,
     },
     Class(Class),
+    Mixin(Mixin),
     SetMember {
         receiver: Expression,
         name: String,
@@ -1132,6 +1430,7 @@ enum MethodKind {
     Instance,
     Class,
     Hierarchy,
+    Mixin,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1143,9 +1442,26 @@ struct Class {
     class_fields: Vec<Member>,
     hierarchy_fields: Vec<Member>,
     methods: Vec<Statement>,
+    includes: Vec<MixinInclude>,
+    class_includes: Vec<MixinInclude>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct Mixin {
+    name: String,
+    position: (usize, usize),
+    fields: Vec<Member>,
+    methods: Vec<Statement>,
+    includes: Vec<MixinInclude>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MixinInclude {
+    name: String,
+    position: (usize, usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Member {
     name: String,
     default: Expression,
@@ -1164,7 +1480,9 @@ enum ConditionalDelimiter {
 impl Statement {
     fn needs_runtime(&self) -> bool {
         match self {
-            Self::Function { .. } | Self::Class(_) | Self::SetMember { .. } => true,
+            Self::Function { .. } | Self::Class(_) | Self::Mixin(_) | Self::SetMember { .. } => {
+                true
+            }
             Self::Assign { .. } => true,
             Self::Print(value) | Self::Expression(value) => value.needs_runtime(),
             Self::Return(value) => value.as_ref().is_some_and(Expression::needs_runtime),
@@ -1256,19 +1574,19 @@ impl IntegerType {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct IntegerLiteral {
     value: i128,
     integer_type: IntegerType,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct FloatLiteral {
     value: String,
     suffix: &'static str,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Expression {
     String(String),
     Integer(IntegerLiteral),
@@ -1443,6 +1761,9 @@ impl Expression {
                             "_bloodstone_super_class_invoke(_bloodstone_class_self.clone(), {class:?}, {kind:?}, {name:?}, vec![{arguments}])"
                         )
                     }
+                    MethodKind::Mixin => format!(
+                        "_bloodstone_mixin_super_invoke(_bloodstone_self.clone(), {class:?}, {name:?}, vec![{arguments}])"
+                    ),
                     MethodKind::Function => unreachable!("functions do not have super"),
                 }
             }
@@ -1523,15 +1844,53 @@ struct Parser<'a> {
     in_function: bool,
     current_method_kind: Option<MethodKind>,
     current_class: Option<String>,
+    current_mixin: Option<String>,
     member_uses: Vec<(String, String, usize, usize)>,
     member_writes: Vec<(String, String, usize, usize)>,
+    mixin_member_uses: Vec<(String, String, usize, usize)>,
+    mixin_member_writes: Vec<(String, String, usize, usize)>,
+    mixin_super_calls: Vec<(String, String, usize, usize, usize)>,
     class_member_uses: Vec<(String, String, usize, usize)>,
     class_member_writes: Vec<(String, String, usize, usize)>,
     constructors: Vec<(String, usize, usize, usize)>,
     class_names: HashSet<String>,
+    mixin_names: HashSet<String>,
     implicit_calls: Vec<(String, String, usize, usize, usize)>,
     statement_positions: Vec<(usize, usize)>,
     grouping_depth: usize,
+}
+
+fn invalid_member_name(name: &str) -> bool {
+    matches!(
+        name,
+        "class"
+            | "def"
+            | "end"
+            | "include"
+            | "metaclass"
+            | "mixin"
+            | "return"
+            | "self"
+            | "super"
+            | "null"
+            | "true"
+            | "false"
+            | "var"
+            | "if"
+            | "elif"
+            | "else"
+    )
+}
+
+fn is_literal(expression: &Expression) -> bool {
+    matches!(
+        expression,
+        Expression::String(_)
+            | Expression::Integer(_)
+            | Expression::Float(_)
+            | Expression::Bool(_)
+            | Expression::Null
+    )
 }
 
 impl<'a> Parser<'a> {
@@ -1548,12 +1907,17 @@ impl<'a> Parser<'a> {
             in_function: false,
             current_method_kind: None,
             current_class: None,
+            current_mixin: None,
             member_uses: Vec::new(),
             member_writes: Vec::new(),
+            mixin_member_uses: Vec::new(),
+            mixin_member_writes: Vec::new(),
+            mixin_super_calls: Vec::new(),
             class_member_uses: Vec::new(),
             class_member_writes: Vec::new(),
             constructors: Vec::new(),
             class_names: HashSet::new(),
+            mixin_names: HashSet::new(),
             implicit_calls: Vec::new(),
             statement_positions: Vec::new(),
             grouping_depth: 0,
@@ -1632,57 +1996,74 @@ impl<'a> Parser<'a> {
 
     fn parse(mut self) -> Result<Vec<Statement>, Error> {
         let mut statements = self.block(false)?;
-        let classes: HashMap<String, &Class> = statements
-            .iter()
-            .filter_map(|statement| match statement {
-                Statement::Class(class) => Some((class.name.clone(), class)),
-                _ => None,
-            })
-            .collect();
-        let class_definitions: Vec<&Class> = statements
-            .iter()
-            .filter_map(|statement| match statement {
-                Statement::Class(class) => Some(class),
-                _ => None,
-            })
-            .collect();
-        for class in &class_definitions {
-            if let Some(parent) = &class.parent {
-                if is_builtin_type(parent) {
-                    return Err(Error {
-                        line: class.position.0,
-                        column: class.position.1,
-                        message: format!(
-                            "class '{}' cannot inherit from built-in type '{parent}'",
-                            class.name
-                        ),
-                    });
+        let mut mixin_fields = HashMap::new();
+        {
+            let classes = class_map(&statements);
+            let mixins = mixin_map(&statements);
+            let class_definitions: Vec<&Class> = classes.values().copied().collect();
+            for class in &class_definitions {
+                if let Some(parent) = &class.parent {
+                    if is_builtin_type(parent) {
+                        return Err(Error {
+                            line: class.position.0,
+                            column: class.position.1,
+                            message: format!(
+                                "class '{}' cannot inherit from built-in type '{parent}'",
+                                class.name
+                            ),
+                        });
+                    }
+                    if !classes.contains_key(parent) {
+                        return Err(Error {
+                            line: class.position.0,
+                            column: class.position.1,
+                            message: format!(
+                                "undefined parent class '{parent}' for '{}'",
+                                class.name
+                            ),
+                        });
+                    }
                 }
-                if !classes.contains_key(parent) {
-                    return Err(Error {
-                        line: class.position.0,
-                        column: class.position.1,
-                        message: format!("undefined parent class '{parent}' for '{}'", class.name),
-                    });
+            }
+            for class in &class_definitions {
+                let mut seen = HashSet::new();
+                let mut current = Some(class.name.as_str());
+                while let Some(name) = current {
+                    if !seen.insert(name) {
+                        return Err(Error {
+                            line: class.position.0,
+                            column: class.position.1,
+                            message: format!("inheritance cycle involving class '{name}'"),
+                        });
+                    }
+                    current = classes
+                        .get(name)
+                        .and_then(|definition| definition.parent.as_deref());
+                }
+            }
+            validate_mixin_includes(&classes, &mixins)?;
+            let mut cache = HashMap::new();
+            for class in &class_definitions {
+                let fields =
+                    resolve_class_fields(&class.name, &classes, &mixins, false, &mut cache)?;
+                let class_fields =
+                    resolve_class_fields(&class.name, &classes, &mixins, true, &mut cache)?;
+                mixin_fields.insert(
+                    class.name.clone(),
+                    (fields.local_fields, class_fields.local_fields),
+                );
+            }
+        }
+        for statement in &mut statements {
+            if let Statement::Class(class) = statement {
+                if let Some((fields, class_fields)) = mixin_fields.remove(&class.name) {
+                    class.fields.extend(fields);
+                    class.class_fields.extend(class_fields);
                 }
             }
         }
-        for class in &class_definitions {
-            let mut seen = HashSet::new();
-            let mut current = Some(class.name.as_str());
-            while let Some(name) = current {
-                if !seen.insert(name) {
-                    return Err(Error {
-                        line: class.position.0,
-                        column: class.position.1,
-                        message: format!("inheritance cycle involving class '{name}'"),
-                    });
-                }
-                current = classes
-                    .get(name)
-                    .and_then(|definition| definition.parent.as_deref());
-            }
-        }
+        let classes = class_map(&statements);
+        let mixins = mixin_map(&statements);
         for (class, name, line, column) in &self.member_uses {
             let definition = classes
                 .get(class.as_str())
@@ -1731,14 +2112,118 @@ impl<'a> Parser<'a> {
                 });
             }
         }
+        for class in classes.values() {
+            for (class_side, includes) in [
+                (false, class.includes.as_slice()),
+                (true, class.class_includes.as_slice()),
+            ] {
+                let mut seen = HashSet::new();
+                for mixin in included_mixins(&mixins, includes, &mut seen) {
+                    for (owner, name, line, column) in &self.mixin_member_uses {
+                        if owner != &mixin.name {
+                            continue;
+                        }
+                        let member_exists = if class_side {
+                            find_class_member(&classes, &class.name, name).is_some()
+                                || find_hierarchy_member(&classes, &class.name, name).is_some()
+                        } else {
+                            find_class_field(&classes, &class.name, name).is_some()
+                        };
+                        if !member_exists {
+                            return Err(Error {
+                                line: *line,
+                                column: *column,
+                                message: format!(
+                                    "undefined member '{name}' for mixin '{}' included in class '{}'",
+                                    mixin.name, class.name
+                                ),
+                            });
+                        }
+                    }
+                    for (owner, name, line, column) in &self.mixin_member_writes {
+                        if owner != &mixin.name {
+                            continue;
+                        }
+                        let member = if class_side {
+                            find_class_member(&classes, &class.name, name)
+                                .or_else(|| find_hierarchy_member(&classes, &class.name, name))
+                                .map(|(_, field)| field)
+                        } else {
+                            find_class_field(&classes, &class.name, name).map(|(_, field)| field)
+                        };
+                        if !member.is_some_and(|field| field.mutable) {
+                            return Err(Error {
+                                line: *line,
+                                column: *column,
+                                message: format!(
+                                    "cannot assign to immutable member '{name}' used by mixin '{}' in class '{}'",
+                                    mixin.name, class.name
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for class in classes.values() {
+            for (scope, includes) in [
+                ("instance", class.includes.as_slice()),
+                ("class", class.class_includes.as_slice()),
+            ] {
+                let mut seen = HashSet::new();
+                for mixin in included_mixins(&mixins, includes, &mut seen) {
+                    let chain = if scope == "instance" {
+                        instance_method_chain(&classes, &mixins, &class.name)
+                    } else {
+                        class_side_method_chain(&classes, &mixins, &class.name)
+                    };
+                    let Some(index) = chain.iter().position(|entry| {
+                        entry.kind == MethodKind::Mixin && entry.owner == mixin.name
+                    }) else {
+                        continue;
+                    };
+                    for (owner, name, count, line, column) in &self.mixin_super_calls {
+                        if owner != &mixin.name {
+                            continue;
+                        }
+                        let target = chain
+                            .iter()
+                            .skip(index + 1)
+                            .find(|entry| method_name(entry.method) == Some(name));
+                        let Some(target) = target else {
+                            return Err(Error {
+                                line: *line,
+                                column: *column,
+                                message: format!(
+                                    "undefined superclass method '{name}' after mixin '{}'",
+                                    mixin.name
+                                ),
+                            });
+                        };
+                        let Statement::Function { parameters, .. } = target.method else {
+                            unreachable!();
+                        };
+                        if parameters != count {
+                            return Err(Error {
+                                line: *line,
+                                column: *column,
+                                message: format!(
+                                    "superclass method '{name}' expects {parameters} argument(s), got {count}"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         for (name, count, line, column) in &self.constructors {
             let class = classes.get(name.as_str()).ok_or_else(|| Error {
                 line: *line,
                 column: *column,
                 message: format!("undefined class '{name}'"),
             })?;
-            let expected = find_class_method(&classes, &class.name, "init")
-                .and_then(|(_, method)| match method {
+            let expected = find_class_method(&classes, &mixins, &class.name, "init")
+                .and_then(|entry| match entry.method {
                     Statement::Function { parameters, .. } => Some(*parameters),
                     _ => None,
                 })
@@ -1757,8 +2242,8 @@ impl<'a> Parser<'a> {
             let definition = classes
                 .get(class.as_str())
                 .expect("method belongs to a class");
-            let expected = find_class_method(&classes, &definition.name, name)
-                .and_then(|(_, method)| match method {
+            let expected = find_class_method(&classes, &mixins, &definition.name, name)
+                .and_then(|entry| match entry.method {
                     Statement::Function { parameters, .. } => Some(*parameters),
                     _ => None,
                 })
@@ -1947,6 +2432,15 @@ impl<'a> Parser<'a> {
             }
             return self.class();
         }
+        if self.at_keyword("mixin") {
+            if self.in_function || self.current_class.is_some() {
+                return Err(self.error("nested mixin definitions are not supported"));
+            }
+            for _ in 0..5 {
+                self.advance();
+            }
+            return self.mixin();
+        }
         if self.at_keyword("def") {
             if self.in_function {
                 return Err(self.error("nested function definitions are not supported"));
@@ -1982,7 +2476,9 @@ impl<'a> Parser<'a> {
                 "null"
                     | "self"
                     | "super"
+                    | "include"
                     | "metaclass"
+                    | "mixin"
                     | "true"
                     | "false"
                     | "var"
@@ -2025,7 +2521,9 @@ impl<'a> Parser<'a> {
                     "null"
                         | "self"
                         | "super"
+                        | "include"
                         | "metaclass"
+                        | "mixin"
                         | "true"
                         | "false"
                         | "if"
@@ -2084,7 +2582,11 @@ impl<'a> Parser<'a> {
         let expression = self.expression()?;
         if self.peek() == Some('=') {
             if let Expression::Member(receiver, name, via_at) = expression {
-                if self.in_function && matches!(*receiver, Expression::SelfRef) && !via_at {
+                if self.in_function
+                    && self.current_mixin.is_none()
+                    && matches!(*receiver, Expression::SelfRef)
+                    && !via_at
+                {
                     return Err(
                         self.error(format!("use '@{name}' to assign to an instance member"))
                     );
@@ -2105,6 +2607,13 @@ impl<'a> Parser<'a> {
                     if let Some(class) = &self.current_class {
                         self.member_writes.push((
                             class.clone(),
+                            name.clone(),
+                            position.0,
+                            position.1,
+                        ));
+                    } else if let Some(mixin) = &self.current_mixin {
+                        self.mixin_member_writes.push((
+                            mixin.clone(),
                             name.clone(),
                             position.0,
                             position.1,
@@ -2133,7 +2642,7 @@ impl<'a> Parser<'a> {
         if !matches!(name.chars().next(), Some('A'..='Z')) {
             return Err(self.error("class names must start with an uppercase ASCII letter"));
         }
-        if !self.class_names.insert(name.clone()) {
+        if self.mixin_names.contains(&name) || !self.class_names.insert(name.clone()) {
             return Err(self.error(format!("class '{name}' is already defined")));
         }
         self.skip_inline_space();
@@ -2153,6 +2662,8 @@ impl<'a> Parser<'a> {
         let mut class_fields = Vec::new();
         let mut hierarchy_fields = Vec::new();
         let mut methods = Vec::new();
+        let mut includes = Vec::new();
+        let mut class_includes = Vec::new();
         let mut has_metaclass_block = false;
         loop {
             self.skip_space();
@@ -2174,7 +2685,17 @@ impl<'a> Parser<'a> {
                     return Err(self.error("a class can only define one metaclass block"));
                 }
                 has_metaclass_block = true;
-                self.metaclass_body(&mut class_fields, &mut hierarchy_fields, &mut methods)?;
+                self.metaclass_body(
+                    &mut class_fields,
+                    &mut hierarchy_fields,
+                    &mut methods,
+                    &mut class_includes,
+                )?;
+                continue;
+            }
+            if self.at_keyword("include") {
+                includes.push(self.mixin_include()?);
+                self.require_line_end("class include")?;
                 continue;
             }
             if self.at_keyword("def") {
@@ -2212,7 +2733,9 @@ impl<'a> Parser<'a> {
                     "class"
                         | "def"
                         | "end"
+                        | "include"
                         | "metaclass"
+                        | "mixin"
                         | "return"
                         | "self"
                         | "super"
@@ -2266,7 +2789,137 @@ impl<'a> Parser<'a> {
             class_fields,
             hierarchy_fields,
             methods,
+            includes,
+            class_includes,
         }))
+    }
+
+    fn mixin(&mut self) -> Result<Statement, Error> {
+        self.skip_inline_space();
+        let position = (self.line, self.column);
+        let name = self.identifier()?.to_owned();
+        if !matches!(name.chars().next(), Some('A'..='Z')) {
+            return Err(self.error("mixin names must start with an uppercase ASCII letter"));
+        }
+        if self.class_names.contains(&name) || !self.mixin_names.insert(name.clone()) {
+            return Err(self.error(format!("mixin '{name}' is already defined")));
+        }
+        self.skip_inline_space();
+        if !matches!(self.peek(), Some('\n' | ';')) {
+            return Err(self.error("expected a newline or ';' after mixin header"));
+        }
+        self.current_mixin = Some(name.clone());
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        let mut includes = Vec::new();
+        loop {
+            self.skip_space();
+            while self.peek() == Some(';') {
+                self.advance();
+                self.skip_space();
+            }
+            if self.peek().is_none() {
+                return Err(self.error("expected 'end' to close mixin"));
+            }
+            if self.at_keyword("end") {
+                for _ in 0..3 {
+                    self.advance();
+                }
+                break;
+            }
+            if self.at_keyword("include") {
+                includes.push(self.mixin_include()?);
+                self.require_line_end("mixin include")?;
+                continue;
+            }
+            if self.at_keyword("def") {
+                self.statement_positions.push((self.line, self.column));
+                for _ in 0..3 {
+                    self.advance();
+                }
+                let old_kind = self.current_method_kind.replace(MethodKind::Mixin);
+                let method_result = self.function();
+                self.current_method_kind = old_kind;
+                let method = method_result?;
+                if let Statement::Function { name, .. } = &method {
+                    if methods
+                        .iter()
+                        .any(|item| matches!(item, Statement::Function { name: existing, .. } if existing == name))
+                    {
+                        return Err(self.error(format!("method '{name}' is already defined")));
+                    }
+                }
+                methods.push(method);
+                continue;
+            }
+
+            let mutable = if self.at_keyword("var") {
+                for _ in 0..3 {
+                    self.advance();
+                }
+                self.skip_inline_space();
+                true
+            } else {
+                false
+            };
+            let field_position = (self.line, self.column);
+            let field = self.identifier()?.to_owned();
+            if invalid_member_name(&field) {
+                return Err(self.error(format!("invalid member name '{field}'")));
+            }
+            if fields
+                .iter()
+                .any(|existing: &Member| existing.name == field)
+            {
+                return Err(self.error(format!("member '{field}' is already defined")));
+            }
+            self.skip_inline_space();
+            let annotation = self.type_annotation()?;
+            self.expect('=')?;
+            self.skip_space();
+            let value = self.primary()?;
+            if !is_literal(&value) {
+                return Err(self.error("mixin member defaults must be literals"));
+            }
+            fields.push(Member {
+                name: field,
+                default: value,
+                mutable,
+                annotation,
+                position: field_position,
+            });
+            self.require_line_end("mixin member")?;
+        }
+        self.current_mixin = None;
+        Ok(Statement::Mixin(Mixin {
+            name,
+            position,
+            fields,
+            methods,
+            includes,
+        }))
+    }
+
+    fn mixin_include(&mut self) -> Result<MixinInclude, Error> {
+        let position = (self.line, self.column);
+        for _ in 0..7 {
+            self.advance();
+        }
+        self.skip_inline_space();
+        let name = self.identifier()?.to_owned();
+        if !matches!(name.chars().next(), Some('A'..='Z')) {
+            return Err(self.error("mixin names must start with an uppercase ASCII letter"));
+        }
+        Ok(MixinInclude { name, position })
+    }
+
+    fn require_line_end(&mut self, context: &str) -> Result<(), Error> {
+        self.skip_inline_space();
+        if matches!(self.peek(), Some('\n' | ';')) {
+            Ok(())
+        } else {
+            Err(self.error(format!("expected a newline or ';' after {context}")))
+        }
     }
 
     fn metaclass_body(
@@ -2274,6 +2927,7 @@ impl<'a> Parser<'a> {
         class_fields: &mut Vec<Member>,
         hierarchy_fields: &mut Vec<Member>,
         methods: &mut Vec<Statement>,
+        includes: &mut Vec<MixinInclude>,
     ) -> Result<(), Error> {
         for _ in 0..9 {
             self.advance();
@@ -2296,6 +2950,11 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
                 return Ok(());
+            }
+            if self.at_keyword("include") {
+                includes.push(self.mixin_include()?);
+                self.require_line_end("metaclass include")?;
+                continue;
             }
             if self.at_keyword("def") {
                 self.statement_positions.push((self.line, self.column));
@@ -2360,7 +3019,9 @@ impl<'a> Parser<'a> {
                     "class"
                         | "def"
                         | "end"
+                        | "include"
                         | "metaclass"
+                        | "mixin"
                         | "return"
                         | "self"
                         | "super"
@@ -2433,12 +3094,25 @@ impl<'a> Parser<'a> {
         }
         if matches!(
             name.as_str(),
-            "def" | "end" | "return" | "class" | "metaclass" | "var" | "null" | "self" | "super"
-        ) || (name == "println" && self.current_class.is_none())
+            "def"
+                | "end"
+                | "return"
+                | "class"
+                | "include"
+                | "metaclass"
+                | "mixin"
+                | "var"
+                | "null"
+                | "self"
+                | "super"
+        ) || (name == "println" && self.current_class.is_none() && self.current_mixin.is_none())
         {
             return Err(self.error(format!("cannot define function '{name}'")));
         }
-        if self.current_class.is_none() && self.functions.contains_key(&name) {
+        if self.current_class.is_none()
+            && self.current_mixin.is_none()
+            && self.functions.contains_key(&name)
+        {
             return Err(self.error(format!("function '{name}' is already defined")));
         }
         self.skip_inline_space();
@@ -2719,6 +3393,15 @@ impl<'a> Parser<'a> {
                 if let Some(class) = class_member {
                     self.class_member_uses
                         .push((class, method.to_owned(), line, column));
+                } else if matches!(receiver, Expression::SelfRef) {
+                    if let Some(mixin) = &self.current_mixin {
+                        self.mixin_member_uses.push((
+                            mixin.clone(),
+                            method.to_owned(),
+                            line,
+                            column,
+                        ));
+                    }
                 }
                 receiver = Expression::Member(Box::new(receiver), method.to_owned(), false);
                 continue;
@@ -2754,6 +3437,15 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if let Expression::SuperRef(class, kind) = receiver {
+                if kind == MethodKind::Mixin {
+                    self.mixin_super_calls.push((
+                        class.clone(),
+                        method.to_owned(),
+                        arguments.len(),
+                        line,
+                        column,
+                    ));
+                }
                 receiver = Expression::SuperMethod(class, kind, method.to_owned(), arguments);
                 continue;
             }
@@ -2820,16 +3512,26 @@ impl<'a> Parser<'a> {
                         message: "instance members are not available in class methods".into(),
                     });
                 }
-                let class = self
-                    .current_class
-                    .clone()
-                    .filter(|_| self.in_function)
-                    .ok_or_else(|| Error {
+                if self.current_method_kind == Some(MethodKind::Mixin) {
+                    let mixin = self.current_mixin.clone().ok_or_else(|| Error {
                         line,
                         column,
                         message: "instance members are only available inside methods".into(),
                     })?;
-                self.member_uses.push((class, name.clone(), line, column));
+                    self.mixin_member_uses
+                        .push((mixin, name.clone(), line, column));
+                } else {
+                    let class = self
+                        .current_class
+                        .clone()
+                        .filter(|_| self.in_function)
+                        .ok_or_else(|| Error {
+                            line,
+                            column,
+                            message: "instance members are only available inside methods".into(),
+                        })?;
+                    self.member_uses.push((class, name.clone(), line, column));
+                }
                 Ok(Expression::Member(
                     Box::new(Expression::SelfRef),
                     name,
@@ -2856,7 +3558,9 @@ impl<'a> Parser<'a> {
                             Some(MethodKind::Class | MethodKind::Hierarchy) => {
                                 Ok(Expression::ClassSelfRef)
                             }
-                            Some(MethodKind::Instance) => Ok(Expression::SelfRef),
+                            Some(MethodKind::Instance | MethodKind::Mixin) => {
+                                Ok(Expression::SelfRef)
+                            }
                             _ => Err(Error {
                                 line,
                                 column,
@@ -2871,6 +3575,11 @@ impl<'a> Parser<'a> {
                     });
                 }
                 if name == "super" {
+                    if self.current_method_kind == Some(MethodKind::Mixin) {
+                        if let Some(mixin) = &self.current_mixin {
+                            return Ok(Expression::SuperRef(mixin.clone(), MethodKind::Mixin));
+                        }
+                    }
                     if let (Some(class), Some(kind)) =
                         (self.current_class.clone(), self.current_method_kind)
                     {
@@ -2913,6 +3622,11 @@ impl<'a> Parser<'a> {
                         }
                         return Ok(Expression::BuiltinPrint(Box::new(arguments.remove(0))));
                     }
+                    if self.current_method_kind == Some(MethodKind::Mixin)
+                        && self.current_mixin.is_some()
+                    {
+                        return Ok(Expression::ImplicitCall(name.to_owned(), arguments));
+                    }
                     if let Some(class) = self.current_class.clone().filter(|_| self.in_function) {
                         if matches!(
                             self.current_method_kind,
@@ -2951,6 +3665,21 @@ impl<'a> Parser<'a> {
                             name.to_owned(),
                             false,
                         ));
+                    }
+                    if self.current_method_kind == Some(MethodKind::Mixin) {
+                        if let Some(mixin) = &self.current_mixin {
+                            self.mixin_member_uses.push((
+                                mixin.clone(),
+                                name.to_owned(),
+                                line,
+                                column,
+                            ));
+                            return Ok(Expression::Member(
+                                Box::new(Expression::SelfRef),
+                                name.to_owned(),
+                                false,
+                            ));
+                        }
                     }
                     self.member_uses
                         .push((class, name.to_owned(), line, column));
