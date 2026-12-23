@@ -1,0 +1,4435 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use super::{numeric, typecheck};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Error {
+    pub line: usize,
+    pub column: usize,
+    pub message: String,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}: {}", self.line, self.column, self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Compile a Bloodstone source file into a self-contained Rust program.
+pub fn compile(source: &str) -> Result<String, Error> {
+    let statements = Parser::new(source).parse()?;
+    let classes = class_map(&statements);
+    let mixins = mixin_map(&statements);
+    let mut output = String::new();
+    if statements.iter().any(Statement::needs_runtime) {
+        output.push_str("mod numeric {\n");
+        output.push_str(include_str!("numeric.rs"));
+        output.push_str("\n}\n");
+        output.push_str(include_str!("runtime.rs"));
+        output.push('\n');
+        emit_dispatch(&mut output, &statements, &classes, &mixins);
+    }
+    for statement in &statements {
+        match statement {
+            Statement::Function {
+                name,
+                body,
+                parameter_types,
+                return_type,
+                method_kind,
+                ..
+            } => {
+                emit_function(
+                    &mut output,
+                    &format!("_bloodstone_function_{name}"),
+                    parameter_types,
+                    return_type.as_deref(),
+                    body,
+                    *method_kind,
+                );
+            }
+            Statement::Class(class) => {
+                for method in &class.methods {
+                    if let Statement::Function {
+                        name,
+                        body,
+                        parameter_types,
+                        return_type,
+                        method_kind,
+                        ..
+                    } = method
+                    {
+                        emit_function(
+                            &mut output,
+                            &method_rust_name(&class.name, *method_kind, name),
+                            parameter_types,
+                            return_type.as_deref(),
+                            body,
+                            *method_kind,
+                        );
+                    }
+                }
+                emit_constructor(&mut output, class, &classes, &mixins);
+            }
+            Statement::Mixin(mixin) => {
+                for method in &mixin.methods {
+                    if let Statement::Function {
+                        name,
+                        body,
+                        parameter_types,
+                        return_type,
+                        ..
+                    } = method
+                    {
+                        emit_function(
+                            &mut output,
+                            &method_rust_name(&mixin.name, MethodKind::Mixin, name),
+                            parameter_types,
+                            return_type.as_deref(),
+                            body,
+                            MethodKind::Mixin,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    output.push_str("fn main() {\n");
+    if statements
+        .iter()
+        .any(|statement| matches!(statement, Statement::Class(_)))
+    {
+        output.push_str("    _bloodstone_init_class_fields();\n");
+    }
+    for statement in &statements {
+        if !matches!(
+            statement,
+            Statement::Function { .. } | Statement::Class(_) | Statement::Mixin(_)
+        ) {
+            emit_statement(&mut output, statement, false);
+        }
+    }
+    output.push_str("}\n");
+    Ok(output)
+}
+
+fn method_rust_name(class: &str, kind: MethodKind, method: &str) -> String {
+    format!(
+        "_bloodstone_method_{}_{}_{}_{method}",
+        class.len(),
+        class,
+        match kind {
+            MethodKind::Function => "function",
+            MethodKind::Instance => "instance",
+            MethodKind::Class => "class",
+            MethodKind::Hierarchy => "hierarchy",
+            MethodKind::Mixin => "mixin",
+        }
+    )
+}
+
+fn statement_mutates_parameter(statement: &Statement, index: usize) -> bool {
+    match statement {
+        Statement::Assign {
+            variable,
+            mutable,
+            declaration: false,
+            ..
+        } => *mutable && *variable == index,
+        Statement::Conditional {
+            then_body,
+            elifs,
+            else_body,
+            ..
+        } => {
+            then_body
+                .iter()
+                .any(|body| statement_mutates_parameter(body, index))
+                || elifs.iter().any(|(_, body)| {
+                    body.iter()
+                        .any(|body| statement_mutates_parameter(body, index))
+                })
+                || else_body
+                    .iter()
+                    .any(|body| statement_mutates_parameter(body, index))
+        }
+        _ => false,
+    }
+}
+
+fn emit_function(
+    output: &mut String,
+    name: &str,
+    parameter_types: &[Option<String>],
+    return_type: Option<&str>,
+    body: &[Statement],
+    method_kind: MethodKind,
+) {
+    output.push_str(&format!(
+        "#[allow(dead_code, non_snake_case, unreachable_code)]\nfn {name}("
+    ));
+    if matches!(method_kind, MethodKind::Instance | MethodKind::Mixin) {
+        output.push_str("_bloodstone_self: BloodstoneValue");
+    } else if matches!(method_kind, MethodKind::Class | MethodKind::Hierarchy) {
+        output.push_str("_bloodstone_class_self: BloodstoneValue");
+    }
+    for (index, annotation) in parameter_types.iter().enumerate() {
+        if method_kind != MethodKind::Function || index > 0 {
+            output.push_str(", ");
+        }
+        if annotation.as_deref().is_none_or(|ty| ty == "any")
+            && body
+                .iter()
+                .any(|statement| statement_mutates_parameter(statement, index))
+        {
+            output.push_str(&format!("mut _bloodstone_{index}: BloodstoneValue"));
+        } else {
+            output.push_str(&format!("_bloodstone_{index}: BloodstoneValue"));
+        }
+    }
+    output.push_str(") -> BloodstoneValue {\n");
+    for (index, annotation) in parameter_types.iter().enumerate() {
+        if let Some(annotation) = annotation.as_deref().filter(|ty| *ty != "any") {
+            let mutable = if body
+                .iter()
+                .any(|statement| statement_mutates_parameter(statement, index))
+            {
+                "mut "
+            } else {
+                ""
+            };
+            output.push_str(&format!(
+                "    let {mutable}_bloodstone_{index} = _bloodstone_check_type(_bloodstone_{index}, {annotation:?});\n"
+            ));
+        }
+    }
+    if return_type.is_some_and(|ty| ty != "any") {
+        output.push_str("    let _bloodstone_result = (|| -> BloodstoneValue {\n");
+    }
+    for (index, statement) in body.iter().enumerate() {
+        emit_statement(output, statement, index + 1 == body.len());
+    }
+    if body.is_empty() {
+        output.push_str("    BloodstoneValue::Null\n");
+    }
+    if let Some(annotation) = return_type.filter(|ty| *ty != "any") {
+        output.push_str(&format!(
+            "    }})();\n    _bloodstone_check_type(_bloodstone_result, {annotation:?})\n"
+        ));
+    }
+    output.push_str("}\n");
+}
+
+fn class_map(statements: &[Statement]) -> HashMap<String, &Class> {
+    statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::Class(class) => Some((class.name.clone(), class)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn mixin_map(statements: &[Statement]) -> HashMap<String, &Mixin> {
+    statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::Mixin(mixin) => Some((mixin.name.clone(), mixin)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "any"
+            | "null"
+            | "bool"
+            | "string"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "f32"
+            | "f64"
+            | "class"
+    )
+}
+
+fn class_chain<'a>(classes: &'a HashMap<String, &'a Class>, name: &str) -> Vec<&'a Class> {
+    let mut chain = Vec::new();
+    let mut current = Some(name);
+    while let Some(name) = current {
+        let Some(class) = classes.get(name) else {
+            break;
+        };
+        chain.push(*class);
+        current = class.parent.as_deref();
+    }
+    chain
+}
+
+#[derive(Clone, Copy)]
+struct MethodEntry<'a> {
+    owner: &'a str,
+    method: &'a Statement,
+    kind: MethodKind,
+}
+
+fn append_mixin_chain<'a>(
+    mixins: &'a HashMap<String, &'a Mixin>,
+    name: &str,
+    seen: &mut HashSet<String>,
+    output: &mut Vec<&'a Mixin>,
+) {
+    if !seen.insert(name.to_owned()) {
+        return;
+    }
+    let Some(mixin) = mixins.get(name) else {
+        return;
+    };
+    output.push(mixin);
+    for include in mixin.includes.iter().rev() {
+        append_mixin_chain(mixins, &include.name, seen, output);
+    }
+}
+
+pub(crate) fn included_mixins<'a>(
+    mixins: &'a HashMap<String, &'a Mixin>,
+    includes: &[MixinInclude],
+    seen: &mut HashSet<String>,
+) -> Vec<&'a Mixin> {
+    let mut output = Vec::new();
+    for include in includes.iter().rev() {
+        append_mixin_chain(mixins, &include.name, seen, &mut output);
+    }
+    output
+}
+
+fn instance_method_chain<'a>(
+    classes: &'a HashMap<String, &'a Class>,
+    mixins: &'a HashMap<String, &'a Mixin>,
+    class: &str,
+) -> Vec<MethodEntry<'a>> {
+    let mut output = Vec::new();
+    let mut seen_mixins = HashSet::new();
+    for owner in class_chain(classes, class) {
+        output.extend(owner.methods.iter().filter_map(|method| {
+            matches!(
+                method,
+                Statement::Function {
+                    method_kind: MethodKind::Instance,
+                    ..
+                }
+            )
+            .then_some(MethodEntry {
+                owner: &owner.name,
+                method,
+                kind: MethodKind::Instance,
+            })
+        }));
+        for mixin in included_mixins(mixins, &owner.includes, &mut seen_mixins) {
+            output.extend(mixin.methods.iter().map(|method| MethodEntry {
+                owner: &mixin.name,
+                method,
+                kind: MethodKind::Mixin,
+            }));
+        }
+    }
+    output
+}
+
+fn class_side_method_chain<'a>(
+    classes: &'a HashMap<String, &'a Class>,
+    mixins: &'a HashMap<String, &'a Mixin>,
+    class: &str,
+) -> Vec<MethodEntry<'a>> {
+    let mut output = Vec::new();
+    let mut seen_mixins = HashSet::new();
+    let chain = class_chain(classes, class);
+    for owner in &chain {
+        output.extend(owner.methods.iter().filter_map(|method| {
+            matches!(
+                method,
+                Statement::Function {
+                    method_kind: MethodKind::Class,
+                    ..
+                }
+            )
+            .then_some(MethodEntry {
+                owner: &owner.name,
+                method,
+                kind: MethodKind::Class,
+            })
+        }));
+        for mixin in included_mixins(mixins, &owner.class_includes, &mut seen_mixins) {
+            output.extend(mixin.methods.iter().map(|method| MethodEntry {
+                owner: &mixin.name,
+                method,
+                kind: MethodKind::Mixin,
+            }));
+        }
+    }
+    for owner in chain {
+        output.extend(owner.methods.iter().filter_map(|method| {
+            matches!(
+                method,
+                Statement::Function {
+                    method_kind: MethodKind::Hierarchy,
+                    ..
+                }
+            )
+            .then_some(MethodEntry {
+                owner: &owner.name,
+                method,
+                kind: MethodKind::Hierarchy,
+            })
+        }));
+    }
+    output
+}
+
+fn find_class_method<'a>(
+    classes: &'a HashMap<String, &'a Class>,
+    mixins: &'a HashMap<String, &'a Mixin>,
+    class: &str,
+    name: &str,
+) -> Option<MethodEntry<'a>> {
+    instance_method_chain(classes, mixins, class)
+        .into_iter()
+        .find(|entry| method_name(entry.method) == Some(name))
+}
+
+fn find_class_side_method<'a>(
+    classes: &'a HashMap<String, &'a Class>,
+    mixins: &'a HashMap<String, &'a Mixin>,
+    class: &str,
+    name: &str,
+) -> Option<MethodEntry<'a>> {
+    class_side_method_chain(classes, mixins, class)
+        .into_iter()
+        .find(|entry| method_name(entry.method) == Some(name))
+}
+
+fn method_name(method: &Statement) -> Option<&str> {
+    match method {
+        Statement::Function { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+fn find_class_field<'a>(
+    classes: &'a HashMap<String, &'a Class>,
+    class: &str,
+    name: &str,
+) -> Option<(&'a Class, &'a Member)> {
+    class_chain(classes, class).into_iter().find_map(|owner| {
+        owner
+            .fields
+            .iter()
+            .find(|field| field.name == name)
+            .map(|field| (owner, field))
+    })
+}
+
+fn find_class_member<'a>(
+    classes: &'a HashMap<String, &'a Class>,
+    class: &str,
+    name: &str,
+) -> Option<(&'a Class, &'a Member)> {
+    class_chain(classes, class).into_iter().find_map(|owner| {
+        owner
+            .class_fields
+            .iter()
+            .find(|field| field.name == name)
+            .map(|field| (owner, field))
+    })
+}
+
+fn find_hierarchy_member<'a>(
+    classes: &'a HashMap<String, &'a Class>,
+    class: &str,
+    name: &str,
+) -> Option<(&'a Class, &'a Member)> {
+    class_chain(classes, class).into_iter().find_map(|owner| {
+        owner
+            .hierarchy_fields
+            .iter()
+            .find(|field| field.name == name)
+            .map(|field| (owner, field))
+    })
+}
+
+#[derive(Clone, Default)]
+struct ResolvedFields {
+    names: HashSet<String>,
+    included_mixins: HashSet<String>,
+    local_fields: Vec<Member>,
+}
+
+fn resolve_class_fields(
+    class_name: &str,
+    classes: &HashMap<String, &Class>,
+    mixins: &HashMap<String, &Mixin>,
+    class_side: bool,
+    cache: &mut HashMap<(String, bool), ResolvedFields>,
+) -> Result<ResolvedFields, Error> {
+    let key = (class_name.to_owned(), class_side);
+    if let Some(fields) = cache.get(&key) {
+        return Ok(fields.clone());
+    }
+    let class = classes
+        .get(class_name)
+        .expect("class definitions are known");
+    let mut fields = if let Some(parent) = &class.parent {
+        resolve_class_fields(parent, classes, mixins, class_side, cache)?
+    } else {
+        ResolvedFields::default()
+    };
+    let declared_fields = if class_side {
+        &class.class_fields
+    } else {
+        &class.fields
+    };
+    fields
+        .names
+        .extend(declared_fields.iter().map(|field| field.name.clone()));
+    let includes = if class_side {
+        &class.class_includes
+    } else {
+        &class.includes
+    };
+    for mixin in included_mixins(mixins, includes, &mut fields.included_mixins) {
+        for field in &mixin.fields {
+            if !fields.names.insert(field.name.clone()) {
+                return Err(Error {
+                    line: field.position.0,
+                    column: field.position.1,
+                    message: format!(
+                        "mixin member '{}' conflicts with a member of class '{class_name}'",
+                        field.name
+                    ),
+                });
+            }
+            fields.local_fields.push(field.clone());
+        }
+    }
+    cache.insert(key, fields.clone());
+    Ok(fields)
+}
+
+fn validate_mixin_includes(
+    classes: &HashMap<String, &Class>,
+    mixins: &HashMap<String, &Mixin>,
+) -> Result<(), Error> {
+    for class in classes.values() {
+        for include in class.includes.iter().chain(&class.class_includes) {
+            if !mixins.contains_key(&include.name) {
+                return Err(Error {
+                    line: include.position.0,
+                    column: include.position.1,
+                    message: format!("undefined mixin '{}'", include.name),
+                });
+            }
+        }
+    }
+    for mixin in mixins.values() {
+        for include in &mixin.includes {
+            if !mixins.contains_key(&include.name) {
+                return Err(Error {
+                    line: include.position.0,
+                    column: include.position.1,
+                    message: format!("undefined mixin '{}'", include.name),
+                });
+            }
+        }
+    }
+
+    fn visit(
+        name: &str,
+        mixins: &HashMap<String, &Mixin>,
+        visiting: &mut Vec<String>,
+        visited: &mut HashSet<String>,
+    ) -> Result<(), Error> {
+        if visited.contains(name) {
+            return Ok(());
+        }
+        visiting.push(name.to_owned());
+        let mixin = mixins.get(name).expect("mixin includes are validated");
+        for include in &mixin.includes {
+            if visiting.contains(&include.name) {
+                return Err(Error {
+                    line: include.position.0,
+                    column: include.position.1,
+                    message: format!("mixin inclusion cycle involving '{}'", include.name),
+                });
+            }
+            visit(&include.name, mixins, visiting, visited)?;
+        }
+        visiting.pop();
+        visited.insert(name.to_owned());
+        Ok(())
+    }
+
+    let mut visiting = Vec::new();
+    let mut visited = HashSet::new();
+    for name in mixins.keys() {
+        visit(name, mixins, &mut visiting, &mut visited)?;
+    }
+    Ok(())
+}
+
+fn emit_constructor(
+    output: &mut String,
+    class: &Class,
+    classes: &HashMap<String, &Class>,
+    mixins: &HashMap<String, &Mixin>,
+) {
+    output.push_str(&format!("#[allow(dead_code, non_snake_case)]\nfn _bloodstone_construct_{}(arguments: Vec<BloodstoneValue>) -> BloodstoneValue {{\n", class.name));
+    let chain = class_chain(classes, &class.name);
+    let fields = chain.iter().rev().flat_map(|owner| &owner.fields);
+    if chain.iter().all(|owner| owner.fields.is_empty()) {
+        output.push_str("    let fields = std::collections::HashMap::new();\n");
+    } else {
+        output.push_str("    let mut fields = std::collections::HashMap::new();\n");
+    }
+    for member in fields {
+        let value = format!("BloodstoneValue::from({})", member.default.rust());
+        let value = match member.annotation.as_deref().filter(|ty| *ty != "any") {
+            Some(annotation) => {
+                format!("_bloodstone_check_type({value}, {annotation:?})")
+            }
+            None => value,
+        };
+        output.push_str(&format!(
+            "    fields.insert({:?}, BloodstoneField {{ mutable: {mutable}, value: {value}, type_name: {:?} }});\n",
+            member.name,
+            member.annotation.as_deref().filter(|ty| *ty != "any"),
+            mutable = member.mutable,
+        ));
+    }
+    output.push_str(&format!("    let instance = BloodstoneValue::Object(std::rc::Rc::new(std::cell::RefCell::new(BloodstoneObject {{ class: {:?}, fields }})));\n", class.name));
+    if find_class_method(classes, mixins, &class.name, "init").is_some() {
+        output.push_str("    let _ = _bloodstone_invoke(instance.clone(), \"init\", arguments);\n");
+    } else {
+        output.push_str("    _bloodstone_arity(\"new\", 0, arguments.len());\n");
+    }
+    output.push_str("    instance\n}\n");
+}
+
+fn emit_dispatch(
+    output: &mut String,
+    statements: &[Statement],
+    classes: &HashMap<String, &Class>,
+    mixins: &HashMap<String, &Mixin>,
+) {
+    output.push_str("fn _bloodstone_is_a(actual: &str, expected: &str) -> bool {\n    match (actual, expected) {\n");
+    for (name, _) in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some((class.name.as_str(), class)),
+        _ => None,
+    }) {
+        for parent in class_chain(classes, name) {
+            output.push_str(&format!("        ({name:?}, {:?}) => true,\n", parent.name));
+        }
+    }
+    output.push_str("        _ => false,\n    }\n}\n");
+    output.push_str(r#"
+fn _bloodstone_arity(name: &str, expected: usize, actual: usize) {
+    if expected != actual {
+        eprintln!("bloodstone: method '{name}' expects {expected} argument(s), got {actual}");
+        std::process::exit(1);
+    }
+}
+fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    if matches!(&receiver, BloodstoneValue::ClassRef(_)) {
+        return _bloodstone_invoke_class(receiver, name, arguments);
+    }
+    if let BloodstoneValue::Object(object) = &receiver {
+        let class = object.borrow().class;
+        match (class, name) {
+"#);
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        let mut method_names = Vec::new();
+        for entry in instance_method_chain(classes, mixins, class_name) {
+            if let Some(name) = method_name(entry.method) {
+                if !method_names.contains(&name) {
+                    method_names.push(name);
+                }
+            }
+        }
+        for name in method_names {
+            if let Some(entry) = find_class_method(classes, mixins, class_name, name) {
+                let Statement::Function { parameters, .. } = entry.method else {
+                    unreachable!();
+                };
+                output.push_str(&format!("            ({class_name:?}, {name:?}) => {{\n"));
+                output.push_str(&format!(
+                    "                _bloodstone_arity(name, {parameters}, arguments.len());\n"
+                ));
+                if *parameters > 0 {
+                    output.push_str("                let mut arguments = arguments.into_iter();\n");
+                }
+                output.push_str(&format!(
+                    "                return {}(receiver",
+                    method_rust_name(entry.owner, entry.kind, name)
+                ));
+                for _ in 0..*parameters {
+                    output.push_str(", arguments.next().expect(\"arity checked\")");
+                }
+                output.push_str(");\n            }\n");
+            }
+        }
+    }
+    output.push_str(r##"            (_, "to_s") => {
+                _bloodstone_arity(name, 0, arguments.len());
+                return BloodstoneValue::String(format!("#<{}>", class));
+            }
+            _ => {
+                eprintln!("bloodstone: undefined method '{name}' for {class}");
+                std::process::exit(1);
+            }
+        }
+    }
+    match (receiver, name) {
+        (BloodstoneValue::String(value), "concat") => BloodstoneValue::String(BloodstoneValue::String(value).concat(arguments)),
+        (value, "to_s") => {
+            _bloodstone_arity(name, 0, arguments.len());
+            BloodstoneValue::String(value.numeric_to_s())
+        }
+        (value, _) => {
+            eprintln!("bloodstone: undefined method '{name}' for {}", value.kind());
+            std::process::exit(1);
+        }
+    }
+}
+"##);
+    output.push_str(r#"
+#[allow(dead_code, unused_variables)]
+fn _bloodstone_invoke_class(receiver: BloodstoneValue, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    let class = match &receiver {
+        BloodstoneValue::ClassRef(class) => *class,
+        _ => unreachable!("class method receiver must be a class reference"),
+    };
+    match (class, name) {
+"#);
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        let mut method_names = Vec::new();
+        for entry in class_side_method_chain(classes, mixins, class_name) {
+            if let Some(name) = method_name(entry.method) {
+                if !method_names.contains(&name) {
+                    method_names.push(name);
+                }
+            }
+        }
+        for name in method_names {
+            if let Some(entry) = find_class_side_method(classes, mixins, class_name, name) {
+                let Statement::Function { parameters, .. } = entry.method else {
+                    unreachable!();
+                };
+                output.push_str(&format!(
+                    "        ({class_name:?}, {name:?}) => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n"
+                ));
+                if *parameters > 0 {
+                    output.push_str("            let mut arguments = arguments.into_iter();\n");
+                }
+                output.push_str(&format!(
+                    "            return {}(receiver",
+                    method_rust_name(entry.owner, entry.kind, name)
+                ));
+                for _ in 0..*parameters {
+                    output.push_str(", arguments.next().expect(\"arity checked\")");
+                }
+                output.push_str(");\n        }\n");
+            }
+        }
+    }
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        output.push_str(&format!(
+            "        ({class_name:?}, \"new\") => return _bloodstone_construct_{class_name}(arguments),\n"
+        ));
+    }
+    output.push_str(
+        r##"        _ => {
+            if name == "to_s" {
+                _bloodstone_arity(name, 0, arguments.len());
+                return BloodstoneValue::String(format!("#<Class:{class}>"));
+            }
+            eprintln!("bloodstone: undefined class method '{name}' for {class}");
+            std::process::exit(1);
+        }
+    }
+}
+"##,
+    );
+    output.push_str(r#"
+#[allow(dead_code, unused_variables)]
+fn _bloodstone_super_invoke(receiver: BloodstoneValue, defined_class: &str, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    match (defined_class, name) {
+"#);
+    for class in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class),
+        _ => None,
+    }) {
+        if let Some(parent) = &class.parent {
+            let mut method_names = Vec::new();
+            for entry in instance_method_chain(classes, mixins, parent) {
+                if let Some(name) = method_name(entry.method) {
+                    if !method_names.contains(&name) {
+                        method_names.push(name);
+                    }
+                }
+            }
+            for name in method_names {
+                if let Some(entry) = find_class_method(classes, mixins, parent, name) {
+                    let Statement::Function { parameters, .. } = entry.method else {
+                        unreachable!();
+                    };
+                    output.push_str(&format!(
+                        "        ({:?}, {name:?}) => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n",
+                        class.name
+                    ));
+                    if *parameters > 0 {
+                        output.push_str("            let mut arguments = arguments.into_iter();\n");
+                    }
+                    output.push_str(&format!(
+                        "            {}(receiver",
+                        method_rust_name(entry.owner, entry.kind, name)
+                    ));
+                    for _ in 0..*parameters {
+                        output.push_str(", arguments.next().expect(\"arity checked\")");
+                    }
+                    output.push_str(")\n        }\n");
+                }
+            }
+        }
+    }
+    output.push_str(
+        r#"        _ => {
+            eprintln!("bloodstone: undefined superclass method '{name}' for {defined_class}");
+            std::process::exit(1);
+        }
+    }
+}
+"#,
+    );
+    output.push_str(r#"
+#[allow(dead_code, unused_variables)]
+fn _bloodstone_super_class_invoke(receiver: BloodstoneValue, defined_class: &str, kind: &str, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    match (defined_class, kind, name) {
+"#);
+    for class in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class),
+        _ => None,
+    }) {
+        if let Some(parent) = &class.parent {
+            for kind in [MethodKind::Class, MethodKind::Hierarchy] {
+                let eligible: Vec<_> = class_side_method_chain(classes, mixins, parent)
+                    .into_iter()
+                    .filter(|entry| {
+                        if kind == MethodKind::Class {
+                            entry.kind != MethodKind::Hierarchy
+                        } else {
+                            entry.kind == MethodKind::Hierarchy
+                        }
+                    })
+                    .collect();
+                let mut method_names = Vec::new();
+                for entry in &eligible {
+                    if let Some(name) = method_name(entry.method) {
+                        if !method_names.contains(&name) {
+                            method_names.push(name);
+                        }
+                    }
+                }
+                for name in method_names {
+                    if let Some(entry) = eligible
+                        .iter()
+                        .find(|entry| method_name(entry.method) == Some(name))
+                    {
+                        let Statement::Function { parameters, .. } = entry.method else {
+                            unreachable!();
+                        };
+                        let kind_name = match kind {
+                            MethodKind::Class => "class",
+                            MethodKind::Hierarchy => "hierarchy",
+                            _ => unreachable!(),
+                        };
+                        output.push_str(&format!(
+                            "        ({:?}, {kind_name:?}, {name:?}) => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n",
+                            class.name
+                        ));
+                        if *parameters > 0 {
+                            output.push_str(
+                                "            let mut arguments = arguments.into_iter();\n",
+                            );
+                        }
+                        output.push_str(&format!(
+                            "            {}(receiver",
+                            method_rust_name(entry.owner, entry.kind, name)
+                        ));
+                        for _ in 0..*parameters {
+                            output.push_str(", arguments.next().expect(\"arity checked\")");
+                        }
+                        output.push_str(")\n        }\n");
+                    }
+                }
+            }
+        }
+    }
+    output.push_str(
+        r#"        _ => {
+            eprintln!("bloodstone: undefined superclass class method '{name}' for {defined_class}");
+            std::process::exit(1);
+        }
+    }
+}
+"#,
+    );
+    output.push_str(r#"
+#[allow(dead_code, unused_variables)]
+fn _bloodstone_mixin_super_invoke(receiver: BloodstoneValue, mixin: &str, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    let (class, scope) = match &receiver {
+        BloodstoneValue::Object(object) => (object.borrow().class, "instance"),
+        BloodstoneValue::ClassRef(class) => (*class, "class"),
+        _ => unreachable!("mixin method receiver must be an object or class"),
+    };
+    match (class, scope, mixin, name) {
+"#);
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        for (scope, chain) in [
+            (
+                "instance",
+                instance_method_chain(classes, mixins, class_name),
+            ),
+            (
+                "class",
+                class_side_method_chain(classes, mixins, class_name),
+            ),
+        ] {
+            for (index, current) in chain.iter().enumerate() {
+                if current.kind != MethodKind::Mixin {
+                    continue;
+                }
+                let mut names = Vec::new();
+                for entry in chain.iter().skip(index + 1) {
+                    if let Some(name) = method_name(entry.method) {
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
+                }
+                for name in names {
+                    let Some(entry) = chain
+                        .iter()
+                        .skip(index + 1)
+                        .find(|entry| method_name(entry.method) == Some(name))
+                    else {
+                        continue;
+                    };
+                    let Statement::Function { parameters, .. } = entry.method else {
+                        unreachable!();
+                    };
+                    output.push_str(&format!(
+                        "        ({class_name:?}, {scope:?}, {:?}, {name:?}) => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n",
+                        current.owner
+                    ));
+                    if *parameters > 0 {
+                        output.push_str("            let mut arguments = arguments.into_iter();\n");
+                    }
+                    output.push_str(&format!(
+                        "            {}(receiver",
+                        method_rust_name(entry.owner, entry.kind, name)
+                    ));
+                    for _ in 0..*parameters {
+                        output.push_str(", arguments.next().expect(\"arity checked\")");
+                    }
+                    output.push_str(")\n        }\n");
+                }
+            }
+        }
+    }
+    output.push_str(
+        r#"        _ => {
+            eprintln!("bloodstone: undefined superclass method '{name}' after mixin '{mixin}' for {class}");
+            std::process::exit(1);
+        }
+    }
+}
+"#,
+    );
+    output.push_str(r#"
+thread_local! {
+    static _BLOODSTONE_CLASS_FIELDS: std::cell::RefCell<std::collections::HashMap<&'static str, std::collections::HashMap<&'static str, BloodstoneField>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static _BLOODSTONE_HIERARCHY_FIELDS: std::cell::RefCell<std::collections::HashMap<&'static str, std::collections::HashMap<&'static str, BloodstoneField>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+#[allow(dead_code, unused_variables, unused_mut)]
+fn _bloodstone_init_class_fields() {
+    _BLOODSTONE_CLASS_FIELDS.with(|fields| {
+        let mut fields = fields.borrow_mut();
+"#);
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        let mut field_names = Vec::new();
+        for owner in class_chain(classes, class_name) {
+            for field in &owner.class_fields {
+                if !field_names.contains(&field.name.as_str()) {
+                    field_names.push(field.name.as_str());
+                }
+            }
+        }
+        for field_name in field_names {
+            let (_, field) =
+                find_class_member(classes, class_name, field_name).expect("collected class member");
+            let value = format!("BloodstoneValue::from({})", field.default.rust());
+            let value = match field.annotation.as_deref().filter(|ty| *ty != "any") {
+                Some(annotation) => {
+                    format!("_bloodstone_check_type({value}, {annotation:?})")
+                }
+                None => value,
+            };
+            output.push_str(&format!(
+                "        fields.entry({class_name:?}).or_default().insert({field_name:?}, BloodstoneField {{ mutable: {}, value: {value}, type_name: {:?} }});\n",
+                field.mutable,
+                field.annotation.as_deref().filter(|ty| *ty != "any"),
+            ));
+        }
+    }
+    output.push_str(
+        r#"    });
+    _BLOODSTONE_HIERARCHY_FIELDS.with(|fields| {
+        let mut fields = fields.borrow_mut();
+"#,
+    );
+    for class in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class),
+        _ => None,
+    }) {
+        for field in &class.hierarchy_fields {
+            let value = format!("BloodstoneValue::from({})", field.default.rust());
+            let value = match field.annotation.as_deref().filter(|ty| *ty != "any") {
+                Some(annotation) => {
+                    format!("_bloodstone_check_type({value}, {annotation:?})")
+                }
+                None => value,
+            };
+            output.push_str(&format!(
+                "        fields.entry({:?}).or_default().insert({:?}, BloodstoneField {{ mutable: {}, value: {value}, type_name: {:?} }});\n",
+                class.name,
+                field.name,
+                field.mutable,
+                field.annotation.as_deref().filter(|ty| *ty != "any"),
+            ));
+        }
+    }
+    output.push_str(
+        r#"    });
+}
+#[allow(dead_code, unused_variables)]
+fn _bloodstone_class_field_slot(class: &str, name: &str) -> Option<(&'static str, bool)> {
+    match (class, name) {
+"#,
+    );
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        let mut names = Vec::new();
+        for owner in class_chain(classes, class_name) {
+            for field in owner.class_fields.iter().chain(&owner.hierarchy_fields) {
+                if !names.contains(&field.name.as_str()) {
+                    names.push(field.name.as_str());
+                }
+            }
+        }
+        for name in names {
+            if let Some((owner, _)) = find_class_member(classes, class_name, name) {
+                output.push_str(&format!(
+                    "        ({class_name:?}, {name:?}) => Some(({class_name:?}, false)),\n"
+                ));
+                let _ = owner;
+            } else if let Some((owner, _)) = find_hierarchy_member(classes, class_name, name) {
+                output.push_str(&format!(
+                    "        ({class_name:?}, {name:?}) => Some(({owner:?}, true)),\n",
+                    owner = owner.name
+                ));
+            }
+        }
+    }
+    output.push_str(r#"        _ => None,
+    }
+}
+#[allow(dead_code, unused_variables)]
+fn _bloodstone_get_class_field(class: &str, name: &str) -> BloodstoneValue {
+    let (owner, hierarchy) = _bloodstone_class_field_slot(class, name)
+        .unwrap_or_else(|| {
+            eprintln!("bloodstone: undefined class member '{name}' for {class}");
+            std::process::exit(1);
+        });
+    let value = if hierarchy {
+        _BLOODSTONE_HIERARCHY_FIELDS.with(|fields| fields.borrow().get(owner).and_then(|members| members.get(name)).map(|field| field.value.clone()))
+    } else {
+        _BLOODSTONE_CLASS_FIELDS.with(|fields| fields.borrow().get(owner).and_then(|members| members.get(name)).map(|field| field.value.clone()))
+    };
+    value.unwrap_or_else(|| {
+        eprintln!("bloodstone: undefined class member '{name}' for {class}");
+        std::process::exit(1);
+    })
+}
+#[allow(dead_code, unused_variables)]
+fn _bloodstone_set_class_field(class: &str, name: &str, value: BloodstoneValue) -> BloodstoneValue {
+    let (owner, hierarchy) = _bloodstone_class_field_slot(class, name)
+        .unwrap_or_else(|| {
+            eprintln!("bloodstone: undefined class member '{name}' for {class}");
+            std::process::exit(1);
+        });
+    let update = |field: &mut BloodstoneField| {
+        if !field.mutable {
+            eprintln!("bloodstone: cannot assign to immutable class member '{name}'");
+            std::process::exit(1);
+        }
+        let value = match field.type_name {
+            Some(expected) => _bloodstone_check_type(value, expected),
+            None => value,
+        };
+        field.value = value.clone();
+        value
+    };
+    if hierarchy {
+        _BLOODSTONE_HIERARCHY_FIELDS.with(|fields| {
+            let mut fields = fields.borrow_mut();
+            let field = fields.get_mut(owner).and_then(|members| members.get_mut(name)).unwrap_or_else(|| {
+                eprintln!("bloodstone: undefined class member '{name}' for {class}");
+                std::process::exit(1);
+            });
+            update(field)
+        })
+    } else {
+        _BLOODSTONE_CLASS_FIELDS.with(|fields| {
+            let mut fields = fields.borrow_mut();
+            let field = fields.get_mut(owner).and_then(|members| members.get_mut(name)).unwrap_or_else(|| {
+                eprintln!("bloodstone: undefined class member '{name}' for {class}");
+                std::process::exit(1);
+            });
+            update(field)
+        })
+    }
+}
+"#);
+    output.push_str(r#"
+#[allow(dead_code, unused_variables)]
+fn _bloodstone_implicit_call(receiver: BloodstoneValue, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    if matches!(&receiver, BloodstoneValue::ClassRef(_)) {
+        return _bloodstone_implicit_class_call(receiver, name, arguments);
+    }
+    let class = match &receiver {
+        BloodstoneValue::Object(object) => object.borrow().class,
+        _ => unreachable!("method receiver must be an object"),
+    };
+    match (class, name) {
+"#);
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        let mut method_names = Vec::new();
+        for entry in instance_method_chain(classes, mixins, class_name) {
+            if let Some(name) = method_name(entry.method) {
+                if !method_names.contains(&name) {
+                    method_names.push(name);
+                }
+            }
+        }
+        for name in method_names {
+            output.push_str(&format!("        ({class_name:?}, {name:?}) => return _bloodstone_invoke(receiver, name, arguments),\n"));
+        }
+    }
+    output.push_str("        _ => {}\n    }\n    match name {\n");
+    for statement in statements {
+        if let Statement::Function {
+            name, parameters, ..
+        } = statement
+        {
+            output.push_str(&format!("        {name:?} => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n"));
+            if *parameters > 0 {
+                output.push_str("            let mut arguments = arguments.into_iter();\n");
+            }
+            output.push_str(&format!("            _bloodstone_function_{name}("));
+            for index in 0..*parameters {
+                if index > 0 {
+                    output.push_str(", ");
+                }
+                output.push_str("arguments.next().expect(\"arity checked\")");
+            }
+            output.push_str(")\n        }\n");
+        }
+    }
+    output.push_str(
+        r#"        _ => {
+            eprintln!("bloodstone: undefined function or method '{name}'");
+            std::process::exit(1);
+        }
+    }
+}
+"#,
+    );
+    output.push_str(r#"
+#[allow(dead_code, unused_variables)]
+fn _bloodstone_implicit_class_call(receiver: BloodstoneValue, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    let class = match &receiver {
+        BloodstoneValue::ClassRef(class) => *class,
+        _ => unreachable!("class method receiver must be a class reference"),
+    };
+    match (class, name) {
+"#);
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        let mut method_names = Vec::new();
+        for entry in class_side_method_chain(classes, mixins, class_name) {
+            if let Some(name) = method_name(entry.method) {
+                if !method_names.contains(&name) {
+                    method_names.push(name);
+                }
+            }
+        }
+        for name in method_names {
+            if find_class_side_method(classes, mixins, class_name, name).is_some() {
+                output.push_str(&format!(
+                    "        ({class_name:?}, {name:?}) => return _bloodstone_invoke_class(receiver, name, arguments),\n"
+                ));
+            }
+        }
+    }
+    output.push_str("        _ => {}\n    }\n    match name {\n");
+    for statement in statements {
+        if let Statement::Function {
+            name,
+            parameters,
+            method_kind: MethodKind::Function,
+            ..
+        } = statement
+        {
+            output.push_str(&format!("        {name:?} => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n"));
+            if *parameters > 0 {
+                output.push_str("            let mut arguments = arguments.into_iter();\n");
+            }
+            output.push_str(&format!("            _bloodstone_function_{name}("));
+            for index in 0..*parameters {
+                if index > 0 {
+                    output.push_str(", ");
+                }
+                output.push_str("arguments.next().expect(\"arity checked\")");
+            }
+            output.push_str(")\n        }\n");
+        }
+    }
+    output.push_str(
+        r#"        _ => {
+            eprintln!("bloodstone: undefined function or class method '{name}'");
+            std::process::exit(1);
+        }
+    }
+}
+"#,
+    );
+}
+
+fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
+    match statement {
+        Statement::Assign {
+            variable,
+            value,
+            declaration,
+            mutable,
+            annotation,
+        } => {
+            let value = match annotation.as_deref().filter(|ty| *ty != "any") {
+                Some(annotation) => format!(
+                    "_bloodstone_check_type({}, {annotation:?})",
+                    value.bloodstone_rust()
+                ),
+                None => value.bloodstone_rust(),
+            };
+            if *declaration {
+                let binding = if *mutable { "let mut " } else { "let " };
+                output.push_str(&format!(
+                    "    {binding}_bloodstone_{variable} = {};\n",
+                    value
+                ));
+                if is_last {
+                    output.push_str(&format!("    _bloodstone_{variable}.clone()\n"));
+                }
+            } else if *mutable {
+                output.push_str(&format!("    _bloodstone_{variable} = {};\n", value));
+                if is_last {
+                    output.push_str(&format!("    _bloodstone_{variable}.clone()\n"));
+                }
+            } else {
+                unreachable!("immutable rebindings are rejected by the parser")
+            }
+        }
+        Statement::Print(value) => {
+            emit_print(output, value);
+            if is_last {
+                output.push_str("    BloodstoneValue::Null\n");
+            }
+        }
+        Statement::Expression(value) => {
+            if is_last {
+                output.push_str(&format!("    {}\n", value.bloodstone_rust()));
+            } else {
+                output.push_str(&format!("    let _ = {};\n", value.rust()));
+            }
+        }
+        Statement::Return(value) => match value {
+            Some(value) => output.push_str(&format!("    return {};\n", value.bloodstone_rust())),
+            None => output.push_str("    return BloodstoneValue::Null;\n"),
+        },
+        Statement::SetMember {
+            receiver,
+            name,
+            value,
+        } => {
+            let expr = format!(
+                "({}).set_field({name:?}, {})",
+                receiver.rust(),
+                value.bloodstone_rust()
+            );
+            if is_last {
+                output.push_str(&format!("    {expr}\n"));
+            } else {
+                output.push_str(&format!("    let _ = {expr};\n"));
+            }
+        }
+        Statement::Conditional {
+            condition,
+            then_body,
+            elifs,
+            else_body,
+        } => {
+            let emit_branch = |body: &[Statement]| {
+                let mut branch = String::from("{\n");
+                if body.is_empty() {
+                    branch.push_str("    BloodstoneValue::Null\n");
+                } else {
+                    let mut emitted = String::new();
+                    for (index, statement) in body.iter().enumerate() {
+                        emit_statement(&mut emitted, statement, index + 1 == body.len());
+                    }
+                    branch.push_str(&emitted);
+                }
+                branch.push('}');
+                branch
+            };
+            let mut expression = format!("{{ if {} ", condition.truthy_rust());
+            expression.push_str(&emit_branch(then_body));
+            for (condition, body) in elifs {
+                expression.push_str(&format!(" else if {} ", condition.truthy_rust()));
+                expression.push_str(&emit_branch(body));
+            }
+            expression.push_str(" else ");
+            expression.push_str(&emit_branch(else_body));
+            expression.push('}');
+            if is_last {
+                output.push_str(&format!("    {expression}\n"));
+            } else {
+                output.push_str(&format!("    let _ = {expression};\n"));
+            }
+        }
+        Statement::Function { .. } | Statement::Class(_) | Statement::Mixin(_) => {
+            unreachable!("nested definitions are rejected by the parser")
+        }
+    }
+    if is_last && matches!(statement, Statement::Return(_)) {
+        output.push_str("    BloodstoneValue::Null\n");
+    }
+}
+
+fn emit_print(output: &mut String, value: &Expression) {
+    if matches!(value, Expression::Variable(_)) {
+        output.push_str(&format!(
+            "    println!(\"{{}}\", ({}).text());\n",
+            value.rust()
+        ));
+        return;
+    }
+    let (format, value) = match value.value_type() {
+        ValueType::Float => ("{:?}", value.rust()),
+        ValueType::Dynamic => ("{}", format!("({}).text()", value.rust())),
+        ValueType::Class => ("{}", format!("({}).text()", value.rust())),
+        _ => ("{}", value.rust()),
+    };
+    output.push_str(&format!("    println!(\"{format}\", {value});\n"));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Statement {
+    Assign {
+        variable: usize,
+        value: Expression,
+        declaration: bool,
+        mutable: bool,
+        annotation: Option<String>,
+    },
+    Print(Expression),
+    Expression(Expression),
+    Return(Option<Expression>),
+    Function {
+        name: String,
+        parameters: usize,
+        parameter_types: Vec<Option<String>>,
+        return_type: Option<String>,
+        body: Vec<Statement>,
+        method_kind: MethodKind,
+    },
+    Class(Class),
+    Mixin(Mixin),
+    SetMember {
+        receiver: Expression,
+        name: String,
+        value: Expression,
+    },
+    Conditional {
+        condition: Expression,
+        then_body: Vec<Statement>,
+        elifs: Vec<(Expression, Vec<Statement>)>,
+        else_body: Vec<Statement>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MethodKind {
+    Function,
+    Instance,
+    Class,
+    Hierarchy,
+    Mixin,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Class {
+    pub(crate) name: String,
+    pub(crate) parent: Option<String>,
+    position: (usize, usize),
+    pub(crate) fields: Vec<Member>,
+    pub(crate) class_fields: Vec<Member>,
+    pub(crate) hierarchy_fields: Vec<Member>,
+    pub(crate) methods: Vec<Statement>,
+    pub(crate) includes: Vec<MixinInclude>,
+    pub(crate) class_includes: Vec<MixinInclude>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Mixin {
+    pub(crate) name: String,
+    position: (usize, usize),
+    pub(crate) fields: Vec<Member>,
+    pub(crate) methods: Vec<Statement>,
+    pub(crate) includes: Vec<MixinInclude>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MixinInclude {
+    pub(crate) name: String,
+    pub(crate) position: (usize, usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Member {
+    pub(crate) name: String,
+    pub(crate) default: Expression,
+    pub(crate) mutable: bool,
+    pub(crate) annotation: Option<String>,
+    pub(crate) position: (usize, usize),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ConditionalDelimiter {
+    Elif,
+    Else,
+    End,
+}
+
+impl Statement {
+    fn needs_runtime(&self) -> bool {
+        match self {
+            Self::Function { .. } | Self::Class(_) | Self::Mixin(_) | Self::SetMember { .. } => {
+                true
+            }
+            Self::Assign { .. } => true,
+            Self::Print(value) | Self::Expression(value) => value.needs_runtime(),
+            Self::Return(value) => value.as_ref().is_some_and(Expression::needs_runtime),
+            Self::Conditional {
+                condition,
+                then_body,
+                elifs,
+                else_body,
+            } => {
+                condition.needs_runtime()
+                    || then_body.iter().any(Self::needs_runtime)
+                    || elifs.iter().any(|(condition, body)| {
+                        condition.needs_runtime() || body.iter().any(Self::needs_runtime)
+                    })
+                    || else_body.iter().any(Self::needs_runtime)
+                    || true
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValueType {
+    String,
+    Integer,
+    Float,
+    Bool,
+    Dynamic,
+    Class,
+}
+
+impl fmt::Display for ValueType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::String => write!(f, "string"),
+            Self::Integer => write!(f, "integer"),
+            Self::Float => write!(f, "float"),
+            Self::Bool => write!(f, "bool"),
+            Self::Dynamic => write!(f, "value"),
+            Self::Class => write!(f, "class"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Variable {
+    pub(crate) id: usize,
+    value_type: ValueType,
+    mutable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntegerType {
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+impl IntegerType {
+    pub(crate) fn suffix(self) -> &'static str {
+        match self {
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+        }
+    }
+
+    fn fits(self, value: i128) -> bool {
+        match self {
+            Self::I8 => i8::try_from(value).is_ok(),
+            Self::I16 => i16::try_from(value).is_ok(),
+            Self::I32 => i32::try_from(value).is_ok(),
+            Self::I64 => i64::try_from(value).is_ok(),
+            Self::U8 => u8::try_from(value).is_ok(),
+            Self::U16 => u16::try_from(value).is_ok(),
+            Self::U32 => u32::try_from(value).is_ok(),
+            Self::U64 => u64::try_from(value).is_ok(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IntegerLiteral {
+    value: i128,
+    pub(crate) integer_type: IntegerType,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FloatLiteral {
+    value: String,
+    pub(crate) suffix: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Expression {
+    String(String),
+    Integer(IntegerLiteral),
+    Float(FloatLiteral),
+    Bool(bool),
+    Variable(Variable),
+    Concat(Box<Expression>, Vec<Expression>),
+    ToString(Box<Expression>),
+    Call(String, Vec<Expression>),
+    BuiltinPrint(Box<Expression>),
+    Null,
+    SelfRef,
+    ClassSelfRef,
+    SuperRef(String, MethodKind),
+    SuperMethod(String, MethodKind, String, Vec<Expression>),
+    ImplicitClassCall(String, Vec<Expression>),
+    ClassRef(String),
+    Construct(String, Vec<Expression>),
+    Member(Box<Expression>, String, bool),
+    Method(Box<Expression>, String, Vec<Expression>),
+    ImplicitCall(String, Vec<Expression>),
+    Unary(bool, Box<Expression>),
+    Binary(numeric::Op, Box<Expression>, Box<Expression>),
+    Cast(Box<Expression>, String),
+}
+
+impl Expression {
+    fn truthy_rust(&self) -> String {
+        match self {
+            Self::Bool(value) => value.to_string(),
+            Self::Null => "false".into(),
+            Self::String(_) | Self::Integer(_) | Self::Float(_) => "true".into(),
+            Self::Variable(variable) => {
+                format!("_bloodstone_truthy(&_bloodstone_{})", variable.id)
+            }
+            Self::SelfRef => "_bloodstone_truthy(&_bloodstone_self)".into(),
+            _ => format!("_bloodstone_truthy(&{})", self.bloodstone_rust()),
+        }
+    }
+
+    fn bloodstone_rust(&self) -> String {
+        match self {
+            Self::Variable(..)
+            | Self::Call(..)
+            | Self::BuiltinPrint(..)
+            | Self::Null
+            | Self::SelfRef
+            | Self::ClassSelfRef
+            | Self::ClassRef(..)
+            | Self::ImplicitClassCall(..)
+            | Self::SuperMethod(..)
+            | Self::Construct(..)
+            | Self::Member(..)
+            | Self::Method(..)
+            | Self::ImplicitCall(..)
+            | Self::Unary(..)
+            | Self::Binary(..)
+            | Self::Cast(..) => self.rust(),
+            _ => format!("BloodstoneValue::from({})", self.rust()),
+        }
+    }
+
+    fn arguments_rust(arguments: &[Self]) -> String {
+        arguments
+            .iter()
+            .map(|arg| arg.bloodstone_rust())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn value_type(&self) -> ValueType {
+        match self {
+            Self::String(_) | Self::Concat(..) | Self::ToString(_) => ValueType::String,
+            Self::Integer(_) => ValueType::Integer,
+            Self::Float(_) => ValueType::Float,
+            Self::Bool(_) => ValueType::Bool,
+            Self::Call(..)
+            | Self::BuiltinPrint(..)
+            | Self::Null
+            | Self::SelfRef
+            | Self::SuperRef(..)
+            | Self::SuperMethod(..)
+            | Self::Construct(..)
+            | Self::Member(..)
+            | Self::Method(..)
+            | Self::ImplicitCall(..)
+            | Self::ImplicitClassCall(..)
+            | Self::Unary(..)
+            | Self::Binary(..)
+            | Self::Cast(..) => ValueType::Dynamic,
+            Self::ClassRef(..) | Self::ClassSelfRef => ValueType::Class,
+            Self::Variable(variable) => variable.value_type,
+        }
+    }
+
+    fn needs_runtime(&self) -> bool {
+        match self {
+            Self::Call(..)
+            | Self::BuiltinPrint(..)
+            | Self::Null
+            | Self::SelfRef
+            | Self::ClassSelfRef
+            | Self::SuperRef(..)
+            | Self::SuperMethod(..)
+            | Self::ClassRef(..)
+            | Self::Construct(..)
+            | Self::Member(..)
+            | Self::Method(..)
+            | Self::ImplicitCall(..)
+            | Self::ImplicitClassCall(..)
+            | Self::Unary(..)
+            | Self::Binary(..)
+            | Self::Cast(..) => true,
+            Self::ToString(value) => value.needs_runtime(),
+            Self::Concat(receiver, arguments) => {
+                receiver.needs_runtime() || arguments.iter().any(Self::needs_runtime)
+            }
+            Self::Variable(_) => true,
+            _ => false,
+        }
+    }
+
+    fn to_string_rust(&self) -> String {
+        if matches!(self, Self::Variable(_)) {
+            return format!("({}).text()", self.rust());
+        }
+        match self.value_type() {
+            ValueType::Float => format!("format!(\"{{:?}}\", {})", self.rust()),
+            ValueType::Dynamic => format!("({}).numeric_to_s()", self.rust()),
+            ValueType::Bool => format!("{}.to_string()", self.rust()),
+            ValueType::Class => format!("({}).text()", self.rust()),
+            _ => format!("({}).to_string()", self.rust()),
+        }
+    }
+
+    fn rust(&self) -> String {
+        match self {
+            // Debug formatting produces a correctly escaped Rust string literal.
+            Self::String(value) => format!("String::from({value:?})"),
+            Self::Integer(value) => format!("{}{}", value.value, value.integer_type.suffix()),
+            Self::Float(value) => format!("{}{}", value.value, value.suffix),
+            Self::Bool(value) => value.to_string(),
+            Self::Unary(negative, value) => {
+                format!("_bloodstone_unary({}, {negative})", value.bloodstone_rust())
+            }
+            Self::Binary(op, left, right) => format!(
+                "_bloodstone_binary({}, {}, numeric::Op::{op:?})",
+                left.bloodstone_rust(),
+                right.bloodstone_rust()
+            ),
+            Self::Cast(value, target) => {
+                format!("_bloodstone_cast({}, {target:?})", value.bloodstone_rust())
+            }
+            Self::Variable(variable) => format!("_bloodstone_{}.clone()", variable.id),
+            Self::Null => "BloodstoneValue::Null".into(),
+            Self::SelfRef => "_bloodstone_self.clone()".into(),
+            Self::ClassSelfRef => "_bloodstone_class_self.clone()".into(),
+            Self::SuperRef(..) => unreachable!("super must be used for a method call"),
+            Self::SuperMethod(class, kind, name, arguments) => {
+                let arguments = Self::arguments_rust(arguments);
+                match kind {
+                    MethodKind::Instance => format!(
+                        "_bloodstone_super_invoke(_bloodstone_self.clone(), {class:?}, {name:?}, vec![{arguments}])"
+                    ),
+                    MethodKind::Class | MethodKind::Hierarchy => {
+                        let kind = if *kind == MethodKind::Class {
+                            "class"
+                        } else {
+                            "hierarchy"
+                        };
+                        format!(
+                            "_bloodstone_super_class_invoke(_bloodstone_class_self.clone(), {class:?}, {kind:?}, {name:?}, vec![{arguments}])"
+                        )
+                    }
+                    MethodKind::Mixin => format!(
+                        "_bloodstone_mixin_super_invoke(_bloodstone_self.clone(), {class:?}, {name:?}, vec![{arguments}])"
+                    ),
+                    MethodKind::Function => unreachable!("functions do not have super"),
+                }
+            }
+            Self::ImplicitClassCall(name, arguments) => {
+                let arguments = Self::arguments_rust(arguments);
+                format!(
+                    "_bloodstone_implicit_class_call(_bloodstone_class_self.clone(), {name:?}, vec![{arguments}])"
+                )
+            }
+            Self::ClassRef(name) => format!("BloodstoneValue::ClassRef({name:?})"),
+            Self::Construct(name, arguments) => {
+                let arguments = Self::arguments_rust(arguments);
+                format!("_bloodstone_construct_{name}(vec![{arguments}])")
+            }
+            Self::Member(receiver, name, _) => format!("({}).get_field({name:?})", receiver.rust()),
+            Self::Method(receiver, name, arguments) => {
+                let arguments = Self::arguments_rust(arguments);
+                format!(
+                    "_bloodstone_invoke({}, {name:?}, vec![{arguments}])",
+                    receiver.rust()
+                )
+            }
+            Self::ImplicitCall(name, arguments) => {
+                let arguments = Self::arguments_rust(arguments);
+                format!("_bloodstone_implicit_call(_bloodstone_self.clone(), {name:?}, vec![{arguments}])")
+            }
+            Self::ToString(value) => value.to_string_rust(),
+            Self::Call(name, arguments) => {
+                let arguments = Self::arguments_rust(arguments);
+                format!("_bloodstone_function_{name}({arguments})")
+            }
+            Self::BuiltinPrint(value) => {
+                let mut output = String::from("{\n");
+                emit_print(&mut output, value);
+                output.push_str("    BloodstoneValue::Null\n}");
+                output
+            }
+            Self::Concat(receiver, arguments) => {
+                if arguments.is_empty() {
+                    return receiver.rust();
+                }
+                let receiver_rust = if matches!(receiver.as_ref(), Self::Variable(_)) {
+                    format!("({}).text()", receiver.rust())
+                } else {
+                    receiver.rust()
+                };
+                let mut output = format!("{{ let mut _bloodstone_result = {receiver_rust}; ");
+                for argument in arguments {
+                    let value = match argument.value_type() {
+                        ValueType::String if matches!(argument, Self::Variable(_)) => {
+                            format!("({}).text()", argument.rust())
+                        }
+                        ValueType::String => argument.rust(),
+                        ValueType::Integer | ValueType::Float | ValueType::Bool => {
+                            argument.to_string_rust()
+                        }
+                        ValueType::Dynamic => format!("({}).text()", argument.rust()),
+                        ValueType::Class => format!("({}).text()", argument.rust()),
+                    };
+                    output.push_str(&format!("_bloodstone_result.push_str(&{value}); "));
+                }
+                output.push_str("_bloodstone_result }");
+                output
+            }
+        }
+    }
+}
+
+struct Parser<'a> {
+    source: &'a str,
+    offset: usize,
+    line: usize,
+    column: usize,
+    variables: HashMap<String, Variable>,
+    mutable_variables: HashSet<String>,
+    functions: HashMap<String, usize>,
+    calls: Vec<(String, usize, usize, usize)>,
+    in_function: bool,
+    current_method_kind: Option<MethodKind>,
+    current_class: Option<String>,
+    current_mixin: Option<String>,
+    member_uses: Vec<(String, String, usize, usize)>,
+    member_writes: Vec<(String, String, usize, usize)>,
+    mixin_member_uses: Vec<(String, String, usize, usize)>,
+    mixin_member_writes: Vec<(String, String, usize, usize)>,
+    mixin_super_calls: Vec<(String, String, usize, usize, usize)>,
+    class_member_uses: Vec<(String, String, usize, usize)>,
+    class_member_writes: Vec<(String, String, usize, usize)>,
+    constructors: Vec<(String, usize, usize, usize)>,
+    class_names: HashSet<String>,
+    mixin_names: HashSet<String>,
+    implicit_calls: Vec<(String, String, usize, usize, usize)>,
+    statement_positions: Vec<(usize, usize)>,
+    grouping_depth: usize,
+}
+
+fn invalid_member_name(name: &str) -> bool {
+    matches!(
+        name,
+        "class"
+            | "def"
+            | "end"
+            | "include"
+            | "metaclass"
+            | "mixin"
+            | "return"
+            | "self"
+            | "super"
+            | "null"
+            | "true"
+            | "false"
+            | "var"
+            | "if"
+            | "elif"
+            | "else"
+    )
+}
+
+fn is_literal(expression: &Expression) -> bool {
+    matches!(
+        expression,
+        Expression::String(_)
+            | Expression::Integer(_)
+            | Expression::Float(_)
+            | Expression::Bool(_)
+            | Expression::Null
+    )
+}
+
+impl<'a> Parser<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            offset: 0,
+            line: 1,
+            column: 1,
+            variables: HashMap::new(),
+            mutable_variables: HashSet::new(),
+            functions: HashMap::new(),
+            calls: Vec::new(),
+            in_function: false,
+            current_method_kind: None,
+            current_class: None,
+            current_mixin: None,
+            member_uses: Vec::new(),
+            member_writes: Vec::new(),
+            mixin_member_uses: Vec::new(),
+            mixin_member_writes: Vec::new(),
+            mixin_super_calls: Vec::new(),
+            class_member_uses: Vec::new(),
+            class_member_writes: Vec::new(),
+            constructors: Vec::new(),
+            class_names: HashSet::new(),
+            mixin_names: HashSet::new(),
+            implicit_calls: Vec::new(),
+            statement_positions: Vec::new(),
+            grouping_depth: 0,
+        }
+    }
+
+    fn error(&self, message: impl Into<String>) -> Error {
+        Error {
+            line: self.line,
+            column: self.column,
+            message: message.into(),
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.source[self.offset..].chars().next()
+    }
+
+    fn advance(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.offset += ch.len_utf8();
+        if ch == '\n' {
+            self.line += 1;
+            self.column = 1;
+        } else {
+            self.column += 1;
+        }
+        Some(ch)
+    }
+
+    fn skip_comment(&mut self) {
+        while !matches!(self.peek(), None | Some('\n')) {
+            self.advance();
+        }
+    }
+
+    fn skip_inline_space(&mut self) {
+        loop {
+            match self.peek() {
+                Some(' ' | '\t' | '\r') => {
+                    self.advance();
+                }
+                Some('#') => self.skip_comment(),
+                _ => break,
+            }
+        }
+    }
+
+    fn skip_space(&mut self) {
+        loop {
+            self.skip_inline_space();
+            if self.peek() == Some('\n') {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn skip_expression_space(&mut self) {
+        if self.grouping_depth > 0 {
+            self.skip_space();
+        } else {
+            self.skip_inline_space();
+        }
+    }
+
+    fn expect(&mut self, expected: char) -> Result<(), Error> {
+        if self.peek() == Some(expected) {
+            self.advance();
+            Ok(())
+        } else {
+            Err(self.error(format!("expected '{expected}'")))
+        }
+    }
+
+    fn parse(mut self) -> Result<Vec<Statement>, Error> {
+        let mut statements = self.block(false)?;
+        let mut mixin_fields = HashMap::new();
+        {
+            let classes = class_map(&statements);
+            let mixins = mixin_map(&statements);
+            let class_definitions: Vec<&Class> = classes.values().copied().collect();
+            for class in &class_definitions {
+                if let Some(parent) = &class.parent {
+                    if is_builtin_type(parent) {
+                        return Err(Error {
+                            line: class.position.0,
+                            column: class.position.1,
+                            message: format!(
+                                "class '{}' cannot inherit from built-in type '{parent}'",
+                                class.name
+                            ),
+                        });
+                    }
+                    if !classes.contains_key(parent) {
+                        return Err(Error {
+                            line: class.position.0,
+                            column: class.position.1,
+                            message: format!(
+                                "undefined parent class '{parent}' for '{}'",
+                                class.name
+                            ),
+                        });
+                    }
+                }
+            }
+            for class in &class_definitions {
+                let mut seen = HashSet::new();
+                let mut current = Some(class.name.as_str());
+                while let Some(name) = current {
+                    if !seen.insert(name) {
+                        return Err(Error {
+                            line: class.position.0,
+                            column: class.position.1,
+                            message: format!("inheritance cycle involving class '{name}'"),
+                        });
+                    }
+                    current = classes
+                        .get(name)
+                        .and_then(|definition| definition.parent.as_deref());
+                }
+            }
+            validate_mixin_includes(&classes, &mixins)?;
+            let mut cache = HashMap::new();
+            for class in &class_definitions {
+                let fields =
+                    resolve_class_fields(&class.name, &classes, &mixins, false, &mut cache)?;
+                let class_fields =
+                    resolve_class_fields(&class.name, &classes, &mixins, true, &mut cache)?;
+                mixin_fields.insert(
+                    class.name.clone(),
+                    (fields.local_fields, class_fields.local_fields),
+                );
+            }
+        }
+        for statement in &mut statements {
+            if let Statement::Class(class) = statement {
+                if let Some((fields, class_fields)) = mixin_fields.remove(&class.name) {
+                    class.fields.extend(fields);
+                    class.class_fields.extend(class_fields);
+                }
+            }
+        }
+        let classes = class_map(&statements);
+        let mixins = mixin_map(&statements);
+        for (class, name, line, column) in &self.member_uses {
+            let definition = classes
+                .get(class.as_str())
+                .expect("method belongs to a class");
+            if find_class_field(&classes, &definition.name, name).is_none() {
+                return Err(Error {
+                    line: *line,
+                    column: *column,
+                    message: format!("undefined member '{name}' for {class}"),
+                });
+            }
+        }
+        for (class, name, line, column) in &self.member_writes {
+            let definition = classes
+                .get(class.as_str())
+                .expect("method belongs to a class");
+            if !find_class_field(&classes, &definition.name, name)
+                .is_some_and(|(_, field)| field.mutable)
+            {
+                return Err(Error {
+                    line: *line,
+                    column: *column,
+                    message: format!("cannot assign to immutable member '{name}' of {class}"),
+                });
+            }
+        }
+        for (class, name, line, column) in &self.class_member_uses {
+            if find_class_member(&classes, class, name).is_none()
+                && find_hierarchy_member(&classes, class, name).is_none()
+            {
+                return Err(Error {
+                    line: *line,
+                    column: *column,
+                    message: format!("undefined class member '{name}' for {class}"),
+                });
+            }
+        }
+        for (class, name, line, column) in &self.class_member_writes {
+            let member = find_class_member(&classes, class, name)
+                .or_else(|| find_hierarchy_member(&classes, class, name));
+            if !member.is_some_and(|(_, field)| field.mutable) {
+                return Err(Error {
+                    line: *line,
+                    column: *column,
+                    message: format!("cannot assign to immutable class member '{name}' of {class}"),
+                });
+            }
+        }
+        for class in classes.values() {
+            for (class_side, includes) in [
+                (false, class.includes.as_slice()),
+                (true, class.class_includes.as_slice()),
+            ] {
+                let mut seen = HashSet::new();
+                for mixin in included_mixins(&mixins, includes, &mut seen) {
+                    for (owner, name, line, column) in &self.mixin_member_uses {
+                        if owner != &mixin.name {
+                            continue;
+                        }
+                        let member_exists = if class_side {
+                            find_class_member(&classes, &class.name, name).is_some()
+                                || find_hierarchy_member(&classes, &class.name, name).is_some()
+                        } else {
+                            find_class_field(&classes, &class.name, name).is_some()
+                        };
+                        if !member_exists {
+                            return Err(Error {
+                                line: *line,
+                                column: *column,
+                                message: format!(
+                                    "undefined member '{name}' for mixin '{}' included in class '{}'",
+                                    mixin.name, class.name
+                                ),
+                            });
+                        }
+                    }
+                    for (owner, name, line, column) in &self.mixin_member_writes {
+                        if owner != &mixin.name {
+                            continue;
+                        }
+                        let member = if class_side {
+                            find_class_member(&classes, &class.name, name)
+                                .or_else(|| find_hierarchy_member(&classes, &class.name, name))
+                                .map(|(_, field)| field)
+                        } else {
+                            find_class_field(&classes, &class.name, name).map(|(_, field)| field)
+                        };
+                        if !member.is_some_and(|field| field.mutable) {
+                            return Err(Error {
+                                line: *line,
+                                column: *column,
+                                message: format!(
+                                    "cannot assign to immutable member '{name}' used by mixin '{}' in class '{}'",
+                                    mixin.name, class.name
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for class in classes.values() {
+            for (scope, includes) in [
+                ("instance", class.includes.as_slice()),
+                ("class", class.class_includes.as_slice()),
+            ] {
+                let mut seen = HashSet::new();
+                for mixin in included_mixins(&mixins, includes, &mut seen) {
+                    let chain = if scope == "instance" {
+                        instance_method_chain(&classes, &mixins, &class.name)
+                    } else {
+                        class_side_method_chain(&classes, &mixins, &class.name)
+                    };
+                    let Some(index) = chain.iter().position(|entry| {
+                        entry.kind == MethodKind::Mixin && entry.owner == mixin.name
+                    }) else {
+                        continue;
+                    };
+                    for (owner, name, count, line, column) in &self.mixin_super_calls {
+                        if owner != &mixin.name {
+                            continue;
+                        }
+                        let target = chain
+                            .iter()
+                            .skip(index + 1)
+                            .find(|entry| method_name(entry.method) == Some(name));
+                        let Some(target) = target else {
+                            return Err(Error {
+                                line: *line,
+                                column: *column,
+                                message: format!(
+                                    "undefined superclass method '{name}' after mixin '{}'",
+                                    mixin.name
+                                ),
+                            });
+                        };
+                        let Statement::Function { parameters, .. } = target.method else {
+                            unreachable!();
+                        };
+                        if parameters != count {
+                            return Err(Error {
+                                line: *line,
+                                column: *column,
+                                message: format!(
+                                    "superclass method '{name}' expects {parameters} argument(s), got {count}"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for (name, count, line, column) in &self.constructors {
+            let class = classes.get(name.as_str()).ok_or_else(|| Error {
+                line: *line,
+                column: *column,
+                message: format!("undefined class '{name}'"),
+            })?;
+            let expected = find_class_method(&classes, &mixins, &class.name, "init")
+                .and_then(|entry| match entry.method {
+                    Statement::Function { parameters, .. } => Some(*parameters),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            if *count != expected {
+                return Err(Error {
+                    line: *line,
+                    column: *column,
+                    message: format!(
+                        "class '{name}' expects {expected} constructor argument(s), got {count}"
+                    ),
+                });
+            }
+        }
+        for (class, name, count, line, column) in &self.implicit_calls {
+            let definition = classes
+                .get(class.as_str())
+                .expect("method belongs to a class");
+            let expected = find_class_method(&classes, &mixins, &definition.name, name)
+                .and_then(|entry| match entry.method {
+                    Statement::Function { parameters, .. } => Some(*parameters),
+                    _ => None,
+                })
+                .or_else(|| self.functions.get(name).copied())
+                .ok_or_else(|| Error {
+                    line: *line,
+                    column: *column,
+                    message: format!("undefined function or method '{name}'"),
+                })?;
+            if expected != *count {
+                return Err(Error {
+                    line: *line,
+                    column: *column,
+                    message: format!(
+                        "function or method '{name}' expects {expected} argument(s), got {count}"
+                    ),
+                });
+            }
+        }
+        for (name, count, line, column) in &self.calls {
+            match self.functions.get(name) {
+                None => {
+                    return Err(Error {
+                        line: *line,
+                        column: *column,
+                        message: format!("undefined function '{name}'"),
+                    })
+                }
+                Some(expected) if expected != count => {
+                    return Err(Error {
+                        line: *line,
+                        column: *column,
+                        message: format!(
+                            "function '{name}' expects {expected} argument(s), got {count}"
+                        ),
+                    })
+                }
+                _ => {}
+            }
+        }
+        typecheck::check(&mut statements, &self.statement_positions)?;
+        Ok(statements)
+    }
+
+    fn block(&mut self, in_function: bool) -> Result<Vec<Statement>, Error> {
+        let mut statements = Vec::new();
+        loop {
+            self.skip_space();
+            while self.peek() == Some(';') {
+                self.advance();
+                self.skip_space();
+            }
+            if self.peek().is_none() {
+                return if in_function {
+                    Err(self.error("expected 'end' to close function"))
+                } else {
+                    Ok(statements)
+                };
+            }
+            if self.at_keyword("end") {
+                if !in_function {
+                    return Err(self.error("unexpected 'end'"));
+                }
+                for _ in 0..3 {
+                    self.advance();
+                }
+                return Ok(statements);
+            }
+
+            statements.push(self.statement()?);
+            self.skip_inline_space();
+            if !matches!(self.peek(), None | Some('\n' | ';')) {
+                return Err(self.error("expected a newline or ';' after the statement"));
+            }
+        }
+    }
+
+    fn at_keyword(&self, keyword: &str) -> bool {
+        self.source[self.offset..]
+            .strip_prefix(keyword)
+            .is_some_and(|rest| !matches!(rest.chars().next(), Some(c) if c.is_ascii_alphanumeric() || c == '_'))
+    }
+
+    fn conditional_separator(&mut self) -> Result<(), Error> {
+        self.skip_inline_space();
+        if self.peek() == Some('\n') {
+            self.advance();
+            Ok(())
+        } else if self.peek() == Some(';') {
+            self.advance();
+            self.skip_inline_space();
+            Ok(())
+        } else {
+            Err(self.error("expected a newline or ';' after conditional header"))
+        }
+    }
+
+    fn conditional_block(&mut self) -> Result<(Vec<Statement>, ConditionalDelimiter), Error> {
+        let mut statements = Vec::new();
+        loop {
+            self.skip_space();
+            while self.peek() == Some(';') {
+                self.advance();
+                self.skip_space();
+            }
+            if self.at_keyword("elif") {
+                return Ok((statements, ConditionalDelimiter::Elif));
+            }
+            if self.at_keyword("else") {
+                return Ok((statements, ConditionalDelimiter::Else));
+            }
+            if self.at_keyword("end") {
+                return Ok((statements, ConditionalDelimiter::End));
+            }
+            if self.peek().is_none() {
+                return Err(self.error("expected 'end' to close conditional"));
+            }
+            statements.push(self.statement()?);
+            self.skip_inline_space();
+            if !matches!(self.peek(), None | Some('\n' | ';')) {
+                return Err(self.error("expected a newline or ';' after the statement"));
+            }
+        }
+    }
+
+    fn conditional(&mut self) -> Result<Statement, Error> {
+        self.skip_inline_space();
+        let condition = self.expression()?;
+        self.conditional_separator()?;
+
+        let (then_body, delimiter) = self.conditional_block()?;
+        let mut elifs = Vec::new();
+        let mut delimiter = delimiter;
+        let mut else_body = Vec::new();
+
+        while matches!(delimiter, ConditionalDelimiter::Elif) {
+            for _ in 0..4 {
+                self.advance();
+            }
+            self.skip_inline_space();
+            let elif_condition = self.expression()?;
+            self.conditional_separator()?;
+            let (body, next_delimiter) = self.conditional_block()?;
+            elifs.push((elif_condition, body));
+            delimiter = next_delimiter;
+        }
+
+        if matches!(delimiter, ConditionalDelimiter::Else) {
+            for _ in 0..4 {
+                self.advance();
+            }
+            self.conditional_separator()?;
+            let (body, next_delimiter) = self.conditional_block()?;
+            else_body = body;
+            delimiter = next_delimiter;
+        }
+
+        if !matches!(delimiter, ConditionalDelimiter::End) {
+            return Err(self.error("expected 'end' to close conditional"));
+        }
+        for _ in 0..3 {
+            self.advance();
+        }
+        Ok(Statement::Conditional {
+            condition,
+            then_body,
+            elifs,
+            else_body,
+        })
+    }
+
+    fn statement(&mut self) -> Result<Statement, Error> {
+        self.statement_positions.push((self.line, self.column));
+        if self.at_keyword("if") {
+            for _ in 0..2 {
+                self.advance();
+            }
+            return self.conditional();
+        }
+        if self.at_keyword("class") {
+            if self.in_function {
+                return Err(self.error("nested class definitions are not supported"));
+            }
+            for _ in 0..5 {
+                self.advance();
+            }
+            return self.class();
+        }
+        if self.at_keyword("mixin") {
+            if self.in_function || self.current_class.is_some() {
+                return Err(self.error("nested mixin definitions are not supported"));
+            }
+            for _ in 0..5 {
+                self.advance();
+            }
+            return self.mixin();
+        }
+        if self.at_keyword("def") {
+            if self.in_function {
+                return Err(self.error("nested function definitions are not supported"));
+            }
+            for _ in 0..3 {
+                self.advance();
+            }
+            return self.function();
+        }
+        if self.at_keyword("return") {
+            if !self.in_function {
+                return Err(self.error("'return' is only allowed inside a function"));
+            }
+            for _ in 0..6 {
+                self.advance();
+            }
+            self.skip_inline_space();
+            let value = if matches!(self.peek(), None | Some('\n' | ';')) {
+                None
+            } else {
+                Some(self.expression()?)
+            };
+            return Ok(Statement::Return(value));
+        }
+        if self.at_keyword("var") {
+            for _ in 0..3 {
+                self.advance();
+            }
+            self.skip_inline_space();
+            let name = self.identifier()?.to_owned();
+            if matches!(
+                name.as_str(),
+                "null"
+                    | "self"
+                    | "super"
+                    | "include"
+                    | "metaclass"
+                    | "mixin"
+                    | "true"
+                    | "false"
+                    | "var"
+                    | "if"
+                    | "elif"
+                    | "else"
+            ) {
+                return Err(self.error(format!("cannot declare variable '{name}'")));
+            }
+            if self.variables.contains_key(&name) {
+                return Err(self.error(format!("variable '{name}' is already defined")));
+            }
+            self.skip_inline_space();
+            let annotation = self.type_annotation()?;
+            self.expect('=')?;
+            self.skip_space();
+            let value = self.expression()?;
+            let variable = Variable {
+                id: self.variables.len(),
+                value_type: ValueType::Dynamic,
+                mutable: true,
+            };
+            self.variables.insert(name.clone(), variable);
+            self.mutable_variables.insert(name);
+            return Ok(Statement::Assign {
+                variable: variable.id,
+                value,
+                declaration: true,
+                mutable: true,
+                annotation,
+            });
+        }
+        if matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
+            let position = (self.offset, self.line, self.column);
+            let name = self.identifier()?;
+            self.skip_space();
+            if matches!(self.peek(), Some('=' | ':')) {
+                if matches!(
+                    name,
+                    "null"
+                        | "self"
+                        | "super"
+                        | "include"
+                        | "metaclass"
+                        | "mixin"
+                        | "true"
+                        | "false"
+                        | "if"
+                        | "elif"
+                        | "else"
+                ) {
+                    return Err(self.error(format!("cannot assign to '{name}'")));
+                }
+                let annotation = self.type_annotation()?;
+                self.expect('=')?;
+                self.skip_space();
+                let value = self.expression()?;
+                let (variable, declaration) = if let Some(variable) = self.variables.get_mut(name) {
+                    if annotation.is_some() {
+                        return Err(Error {
+                            line: position.1,
+                            column: position.2,
+                            message: "type annotations are only allowed on declarations".into(),
+                        });
+                    }
+                    if !self.mutable_variables.contains(name) {
+                        return Err(Error {
+                            line: position.1,
+                            column: position.2,
+                            message: format!(
+                                "cannot reassign immutable variable '{name}'; declare it with 'var'"
+                            ),
+                        });
+                    }
+                    variable.value_type = ValueType::Dynamic;
+                    (*variable, false)
+                } else {
+                    let variable = Variable {
+                        id: self.variables.len(),
+                        value_type: if annotation.as_deref() == Some("any") {
+                            ValueType::Dynamic
+                        } else {
+                            value.value_type()
+                        },
+                        mutable: false,
+                    };
+                    self.variables.insert(name.to_owned(), variable);
+                    (variable, true)
+                };
+                return Ok(Statement::Assign {
+                    variable: variable.id,
+                    value,
+                    declaration,
+                    mutable: variable.mutable,
+                    annotation,
+                });
+            }
+            (self.offset, self.line, self.column) = position;
+        }
+        let position = (self.line, self.column);
+        let expression = self.expression()?;
+        if self.peek() == Some('=') {
+            if let Expression::Member(receiver, name, via_at) = expression {
+                if self.in_function
+                    && self.current_mixin.is_none()
+                    && matches!(*receiver, Expression::SelfRef)
+                    && !via_at
+                {
+                    return Err(
+                        self.error(format!("use '@{name}' to assign to an instance member"))
+                    );
+                }
+                let class_receiver = match receiver.as_ref() {
+                    Expression::ClassRef(class) => Some(class.clone()),
+                    Expression::ClassSelfRef => self.current_class.clone(),
+                    _ => None,
+                };
+                self.advance();
+                self.skip_space();
+                let value = self.expression()?;
+                if let Some(class) = class_receiver {
+                    self.class_member_writes
+                        .push((class, name.clone(), position.0, position.1));
+                }
+                if self.in_function && matches!(*receiver, Expression::SelfRef) {
+                    if let Some(class) = &self.current_class {
+                        self.member_writes.push((
+                            class.clone(),
+                            name.clone(),
+                            position.0,
+                            position.1,
+                        ));
+                    } else if let Some(mixin) = &self.current_mixin {
+                        self.mixin_member_writes.push((
+                            mixin.clone(),
+                            name.clone(),
+                            position.0,
+                            position.1,
+                        ));
+                    }
+                }
+                return Ok(Statement::SetMember {
+                    receiver: *receiver,
+                    name,
+                    value,
+                });
+            }
+            return Err(self.error("invalid assignment target"));
+        }
+        if let Expression::BuiltinPrint(value) = expression {
+            Ok(Statement::Print(*value))
+        } else {
+            Ok(Statement::Expression(expression))
+        }
+    }
+
+    fn class(&mut self) -> Result<Statement, Error> {
+        self.skip_inline_space();
+        let position = (self.line, self.column);
+        let name = self.identifier()?.to_owned();
+        if !matches!(name.chars().next(), Some('A'..='Z')) {
+            return Err(self.error("class names must start with an uppercase ASCII letter"));
+        }
+        if self.mixin_names.contains(&name) || !self.class_names.insert(name.clone()) {
+            return Err(self.error(format!("class '{name}' is already defined")));
+        }
+        self.skip_inline_space();
+        let parent = if self.peek() == Some('<') {
+            self.advance();
+            self.skip_inline_space();
+            Some(self.identifier()?.to_owned())
+        } else {
+            None
+        };
+        self.skip_inline_space();
+        if !matches!(self.peek(), Some('\n' | ';')) {
+            return Err(self.error("expected a newline or ';' after class header"));
+        }
+        self.current_class = Some(name.clone());
+        let mut fields: Vec<Member> = Vec::new();
+        let mut class_fields = Vec::new();
+        let mut hierarchy_fields = Vec::new();
+        let mut methods = Vec::new();
+        let mut includes = Vec::new();
+        let mut class_includes = Vec::new();
+        let mut has_metaclass_block = false;
+        loop {
+            self.skip_space();
+            while self.peek() == Some(';') {
+                self.advance();
+                self.skip_space();
+            }
+            if self.peek().is_none() {
+                return Err(self.error("expected 'end' to close class"));
+            }
+            if self.at_keyword("end") {
+                for _ in 0..3 {
+                    self.advance();
+                }
+                break;
+            }
+            if self.at_keyword("metaclass") {
+                if has_metaclass_block {
+                    return Err(self.error("a class can only define one metaclass block"));
+                }
+                has_metaclass_block = true;
+                self.metaclass_body(
+                    &mut class_fields,
+                    &mut hierarchy_fields,
+                    &mut methods,
+                    &mut class_includes,
+                )?;
+                continue;
+            }
+            if self.at_keyword("include") {
+                includes.push(self.mixin_include()?);
+                self.require_line_end("class include")?;
+                continue;
+            }
+            if self.at_keyword("def") {
+                self.statement_positions.push((self.line, self.column));
+                for _ in 0..3 {
+                    self.advance();
+                }
+                let old_kind = self.current_method_kind.replace(MethodKind::Instance);
+                let method_result = self.function();
+                self.current_method_kind = old_kind;
+                let method = method_result?;
+                if let Statement::Function {
+                    name, method_kind, ..
+                } = &method
+                {
+                    if methods.iter().any(|item| matches!(item, Statement::Function { name: existing, method_kind: existing_kind, .. } if existing == name && existing_kind == method_kind)) {
+                        return Err(self.error(format!("method '{name}' is already defined")));
+                    }
+                }
+                methods.push(method);
+            } else {
+                let mutable = if self.at_keyword("var") {
+                    for _ in 0..3 {
+                        self.advance();
+                    }
+                    self.skip_inline_space();
+                    true
+                } else {
+                    false
+                };
+                let position = (self.line, self.column);
+                let field = self.identifier()?.to_owned();
+                if matches!(
+                    field.as_str(),
+                    "class"
+                        | "def"
+                        | "end"
+                        | "include"
+                        | "metaclass"
+                        | "mixin"
+                        | "return"
+                        | "self"
+                        | "super"
+                        | "null"
+                        | "true"
+                        | "false"
+                        | "var"
+                        | "if"
+                        | "elif"
+                        | "else"
+                ) {
+                    return Err(self.error(format!("invalid member name '{field}'")));
+                }
+                if fields.iter().any(|existing| existing.name == field) {
+                    return Err(self.error(format!("member '{field}' is already defined")));
+                }
+                self.skip_inline_space();
+                let annotation = self.type_annotation()?;
+                self.expect('=')?;
+                self.skip_space();
+                let value = self.primary()?;
+                if !matches!(
+                    value,
+                    Expression::String(_)
+                        | Expression::Integer(_)
+                        | Expression::Float(_)
+                        | Expression::Bool(_)
+                        | Expression::Null
+                ) {
+                    return Err(self.error("class member defaults must be literals"));
+                }
+                fields.push(Member {
+                    name: field,
+                    default: value,
+                    mutable,
+                    annotation,
+                    position,
+                });
+            }
+            self.skip_inline_space();
+            if !matches!(self.peek(), Some('\n' | ';')) {
+                return Err(self.error("expected a newline or ';' after class member"));
+            }
+        }
+        self.current_class = None;
+        Ok(Statement::Class(Class {
+            name,
+            parent,
+            position,
+            fields,
+            class_fields,
+            hierarchy_fields,
+            methods,
+            includes,
+            class_includes,
+        }))
+    }
+
+    fn mixin(&mut self) -> Result<Statement, Error> {
+        self.skip_inline_space();
+        let position = (self.line, self.column);
+        let name = self.identifier()?.to_owned();
+        if !matches!(name.chars().next(), Some('A'..='Z')) {
+            return Err(self.error("mixin names must start with an uppercase ASCII letter"));
+        }
+        if self.class_names.contains(&name) || !self.mixin_names.insert(name.clone()) {
+            return Err(self.error(format!("mixin '{name}' is already defined")));
+        }
+        self.skip_inline_space();
+        if !matches!(self.peek(), Some('\n' | ';')) {
+            return Err(self.error("expected a newline or ';' after mixin header"));
+        }
+        self.current_mixin = Some(name.clone());
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        let mut includes = Vec::new();
+        loop {
+            self.skip_space();
+            while self.peek() == Some(';') {
+                self.advance();
+                self.skip_space();
+            }
+            if self.peek().is_none() {
+                return Err(self.error("expected 'end' to close mixin"));
+            }
+            if self.at_keyword("end") {
+                for _ in 0..3 {
+                    self.advance();
+                }
+                break;
+            }
+            if self.at_keyword("include") {
+                includes.push(self.mixin_include()?);
+                self.require_line_end("mixin include")?;
+                continue;
+            }
+            if self.at_keyword("def") {
+                self.statement_positions.push((self.line, self.column));
+                for _ in 0..3 {
+                    self.advance();
+                }
+                let old_kind = self.current_method_kind.replace(MethodKind::Mixin);
+                let method_result = self.function();
+                self.current_method_kind = old_kind;
+                let method = method_result?;
+                if let Statement::Function { name, .. } = &method {
+                    if methods
+                        .iter()
+                        .any(|item| matches!(item, Statement::Function { name: existing, .. } if existing == name))
+                    {
+                        return Err(self.error(format!("method '{name}' is already defined")));
+                    }
+                }
+                methods.push(method);
+                continue;
+            }
+
+            let mutable = if self.at_keyword("var") {
+                for _ in 0..3 {
+                    self.advance();
+                }
+                self.skip_inline_space();
+                true
+            } else {
+                false
+            };
+            let field_position = (self.line, self.column);
+            let field = self.identifier()?.to_owned();
+            if invalid_member_name(&field) {
+                return Err(self.error(format!("invalid member name '{field}'")));
+            }
+            if fields
+                .iter()
+                .any(|existing: &Member| existing.name == field)
+            {
+                return Err(self.error(format!("member '{field}' is already defined")));
+            }
+            self.skip_inline_space();
+            let annotation = self.type_annotation()?;
+            self.expect('=')?;
+            self.skip_space();
+            let value = self.primary()?;
+            if !is_literal(&value) {
+                return Err(self.error("mixin member defaults must be literals"));
+            }
+            fields.push(Member {
+                name: field,
+                default: value,
+                mutable,
+                annotation,
+                position: field_position,
+            });
+            self.require_line_end("mixin member")?;
+        }
+        self.current_mixin = None;
+        Ok(Statement::Mixin(Mixin {
+            name,
+            position,
+            fields,
+            methods,
+            includes,
+        }))
+    }
+
+    fn mixin_include(&mut self) -> Result<MixinInclude, Error> {
+        let position = (self.line, self.column);
+        for _ in 0..7 {
+            self.advance();
+        }
+        self.skip_inline_space();
+        let name = self.identifier()?.to_owned();
+        if !matches!(name.chars().next(), Some('A'..='Z')) {
+            return Err(self.error("mixin names must start with an uppercase ASCII letter"));
+        }
+        Ok(MixinInclude { name, position })
+    }
+
+    fn require_line_end(&mut self, context: &str) -> Result<(), Error> {
+        self.skip_inline_space();
+        if matches!(self.peek(), Some('\n' | ';')) {
+            Ok(())
+        } else {
+            Err(self.error(format!("expected a newline or ';' after {context}")))
+        }
+    }
+
+    fn metaclass_body(
+        &mut self,
+        class_fields: &mut Vec<Member>,
+        hierarchy_fields: &mut Vec<Member>,
+        methods: &mut Vec<Statement>,
+        includes: &mut Vec<MixinInclude>,
+    ) -> Result<(), Error> {
+        for _ in 0..9 {
+            self.advance();
+        }
+        self.skip_inline_space();
+        if !matches!(self.peek(), Some('\n' | ';')) {
+            return Err(self.error("expected a newline or ';' after 'metaclass'"));
+        }
+        loop {
+            self.skip_space();
+            while self.peek() == Some(';') {
+                self.advance();
+                self.skip_space();
+            }
+            if self.peek().is_none() {
+                return Err(self.error("expected 'end' to close metaclass block"));
+            }
+            if self.at_keyword("end") {
+                for _ in 0..3 {
+                    self.advance();
+                }
+                return Ok(());
+            }
+            if self.at_keyword("include") {
+                includes.push(self.mixin_include()?);
+                self.require_line_end("metaclass include")?;
+                continue;
+            }
+            if self.at_keyword("def") {
+                self.statement_positions.push((self.line, self.column));
+                for _ in 0..3 {
+                    self.advance();
+                }
+                let old_kind = self.current_method_kind.replace(MethodKind::Class);
+                let method_result = self.function();
+                self.current_method_kind = old_kind;
+                let method = method_result?;
+                if let Statement::Function {
+                    name, method_kind, ..
+                } = &method
+                {
+                    if methods.iter().any(|item| matches!(item, Statement::Function { name: existing, method_kind: existing_kind, .. } if existing == name && existing_kind == method_kind)) {
+                        return Err(self.error(format!("method '{name}' is already defined")));
+                    }
+                }
+                methods.push(method);
+            } else {
+                let mutable = if self.at_keyword("var") {
+                    for _ in 0..3 {
+                        self.advance();
+                    }
+                    self.skip_inline_space();
+                    true
+                } else {
+                    false
+                };
+                let position = (self.line, self.column);
+                let hierarchy = if self.at_keyword("class") {
+                    for _ in 0..5 {
+                        self.advance();
+                    }
+                    self.skip_inline_space();
+                    self.expect('.')?;
+                    self.skip_inline_space();
+                    if !self.at_keyword("class") {
+                        return Err(self.error("expected 'class' after 'class.'"));
+                    }
+                    for _ in 0..5 {
+                        self.advance();
+                    }
+                    self.skip_inline_space();
+                    self.expect('.')?;
+                    self.skip_inline_space();
+                    true
+                } else {
+                    false
+                };
+                if !hierarchy && self.at_keyword("self") {
+                    for _ in 0..4 {
+                        self.advance();
+                    }
+                    self.skip_inline_space();
+                    self.expect('.')?;
+                    self.skip_inline_space();
+                }
+                let field = self.identifier()?.to_owned();
+                if matches!(
+                    field.as_str(),
+                    "class"
+                        | "def"
+                        | "end"
+                        | "include"
+                        | "metaclass"
+                        | "mixin"
+                        | "return"
+                        | "self"
+                        | "super"
+                        | "null"
+                        | "true"
+                        | "false"
+                        | "var"
+                        | "if"
+                        | "elif"
+                        | "else"
+                ) {
+                    return Err(self.error(format!("invalid member name '{field}'")));
+                }
+                let fields = if hierarchy {
+                    &mut *hierarchy_fields
+                } else {
+                    &mut *class_fields
+                };
+                if fields.iter().any(|existing| existing.name == field) {
+                    return Err(self.error(format!("member '{field}' is already defined")));
+                }
+                self.skip_inline_space();
+                let annotation = self.type_annotation()?;
+                self.expect('=')?;
+                self.skip_space();
+                let value = self.primary()?;
+                if !matches!(
+                    value,
+                    Expression::String(_)
+                        | Expression::Integer(_)
+                        | Expression::Float(_)
+                        | Expression::Bool(_)
+                        | Expression::Null
+                ) {
+                    return Err(self.error("class member defaults must be literals"));
+                }
+                fields.push(Member {
+                    name: field,
+                    default: value,
+                    mutable,
+                    annotation,
+                    position,
+                });
+            }
+            self.skip_inline_space();
+            if !matches!(self.peek(), Some('\n' | ';')) {
+                return Err(self.error("expected a newline or ';' after metaclass member"));
+            }
+        }
+    }
+
+    fn function(&mut self) -> Result<Statement, Error> {
+        self.skip_inline_space();
+        let mut name = self.identifier()?.to_owned();
+        let mut method_kind = self.current_method_kind.unwrap_or(MethodKind::Function);
+        if name == "class" && self.peek() == Some('.') {
+            if self.current_class.is_none() {
+                return Err(self.error("class-side methods must be defined inside a class"));
+            }
+            self.advance();
+            self.skip_inline_space();
+            name = self.identifier()?.to_owned();
+            method_kind = MethodKind::Class;
+            if name == "class" && self.peek() == Some('.') {
+                self.advance();
+                self.skip_inline_space();
+                name = self.identifier()?.to_owned();
+                method_kind = MethodKind::Hierarchy;
+            }
+        }
+        if matches!(
+            name.as_str(),
+            "def"
+                | "end"
+                | "return"
+                | "class"
+                | "include"
+                | "metaclass"
+                | "mixin"
+                | "var"
+                | "null"
+                | "self"
+                | "super"
+        ) || (name == "println" && self.current_class.is_none() && self.current_mixin.is_none())
+        {
+            return Err(self.error(format!("cannot define function '{name}'")));
+        }
+        if self.current_class.is_none()
+            && self.current_mixin.is_none()
+            && self.functions.contains_key(&name)
+        {
+            return Err(self.error(format!("function '{name}' is already defined")));
+        }
+        self.skip_inline_space();
+        let parenthesized = self.peek() == Some('(');
+        if parenthesized {
+            self.advance();
+            self.skip_space();
+        }
+        let mut parameters = HashMap::new();
+        let mut parameter_types = Vec::new();
+        let mut mutable_parameters = HashSet::new();
+        let has_parameters = if parenthesized {
+            self.peek() != Some(')')
+        } else {
+            !matches!(self.peek(), None | Some('\n' | ';' | '-'))
+        };
+        if has_parameters {
+            loop {
+                let mutable = if self.at_keyword("var") {
+                    for _ in 0..3 {
+                        self.advance();
+                    }
+                    self.skip_inline_space();
+                    true
+                } else {
+                    false
+                };
+                let param = self.identifier()?.to_owned();
+                if matches!(
+                    param.as_str(),
+                    "def"
+                        | "end"
+                        | "return"
+                        | "class"
+                        | "metaclass"
+                        | "self"
+                        | "super"
+                        | "null"
+                        | "true"
+                        | "false"
+                        | "var"
+                        | "if"
+                        | "elif"
+                        | "else"
+                ) {
+                    return Err(self.error(format!("invalid parameter name '{param}'")));
+                }
+                self.skip_inline_space();
+                parameter_types.push(self.type_annotation()?);
+                let id = parameters.len();
+                if parameters
+                    .insert(
+                        param.clone(),
+                        Variable {
+                            id,
+                            value_type: ValueType::Dynamic,
+                            mutable,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(self.error(format!("duplicate parameter '{param}'")));
+                }
+                if mutable {
+                    mutable_parameters.insert(param);
+                }
+                if parenthesized {
+                    self.skip_space();
+                } else {
+                    self.skip_inline_space();
+                }
+                if self.peek() != Some(',') {
+                    break;
+                }
+                self.advance();
+                if parenthesized {
+                    self.skip_space();
+                } else {
+                    self.skip_inline_space();
+                }
+            }
+        }
+        if parenthesized {
+            self.expect(')')?;
+            self.skip_inline_space();
+        }
+        let return_type = if self.peek() == Some('-') {
+            self.advance();
+            self.expect('>')?;
+            self.skip_inline_space();
+            let name = self.identifier()?.to_owned();
+            self.skip_inline_space();
+            Some(name)
+        } else {
+            None
+        };
+        if !matches!(self.peek(), Some('\n' | ';')) {
+            return Err(self.error("expected a newline or ';' after function header"));
+        }
+        let count = parameters.len();
+        if method_kind == MethodKind::Function {
+            self.functions.insert(name.clone(), count);
+        }
+        let outer_variables = std::mem::replace(&mut self.variables, parameters);
+        let outer_mutable_variables =
+            std::mem::replace(&mut self.mutable_variables, mutable_parameters);
+        let outer_method_kind = self.current_method_kind.replace(method_kind);
+        self.in_function = true;
+        let body = self.block(true)?;
+        self.in_function = false;
+        self.current_method_kind = outer_method_kind;
+        self.variables = outer_variables;
+        self.mutable_variables = outer_mutable_variables;
+        Ok(Statement::Function {
+            name,
+            parameters: count,
+            parameter_types,
+            return_type,
+            body,
+            method_kind,
+        })
+    }
+
+    fn type_annotation(&mut self) -> Result<Option<String>, Error> {
+        self.skip_inline_space();
+        if self.peek() != Some(':') {
+            return Ok(None);
+        }
+        self.advance();
+        self.skip_inline_space();
+        let name = self.identifier()?.to_owned();
+        self.skip_inline_space();
+        Ok(Some(name))
+    }
+
+    fn identifier(&mut self) -> Result<&'a str, Error> {
+        let start = self.offset;
+        if !matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
+            return Err(self.error("expected a variable name or println call"));
+        }
+        self.advance();
+        while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+            self.advance();
+        }
+        Ok(&self.source[start..self.offset])
+    }
+
+    fn expression(&mut self) -> Result<Expression, Error> {
+        let mut left = self.multiplicative()?;
+        loop {
+            self.skip_expression_space();
+            let op = match self.peek() {
+                Some('+') => numeric::Op::Add,
+                Some('-') => numeric::Op::Subtract,
+                _ => return Ok(left),
+            };
+            self.advance();
+            self.skip_space();
+            let right = self.multiplicative()?;
+            left = Expression::Binary(op, Box::new(left), Box::new(right));
+        }
+    }
+
+    fn multiplicative(&mut self) -> Result<Expression, Error> {
+        let mut left = self.cast()?;
+        loop {
+            self.skip_expression_space();
+            let (op, length) = if self.source[self.offset..].starts_with("//") {
+                (numeric::Op::FloorDivide, 2)
+            } else {
+                match self.peek() {
+                    Some('*') => (numeric::Op::Multiply, 1),
+                    Some('/') => (numeric::Op::Divide, 1),
+                    Some('%') => (numeric::Op::Modulo, 1),
+                    _ => return Ok(left),
+                }
+            };
+            for _ in 0..length {
+                self.advance();
+            }
+            self.skip_space();
+            let right = self.cast()?;
+            left = Expression::Binary(op, Box::new(left), Box::new(right));
+        }
+    }
+
+    fn cast(&mut self) -> Result<Expression, Error> {
+        let mut value = self.unary()?;
+        loop {
+            self.skip_expression_space();
+            if !self.at_keyword("as") {
+                return Ok(value);
+            }
+            self.advance();
+            self.advance();
+            self.skip_expression_space();
+            let target = self.identifier()?.to_owned();
+            value = Expression::Cast(Box::new(value), target);
+        }
+    }
+
+    fn unary(&mut self) -> Result<Expression, Error> {
+        self.skip_inline_space();
+        if self.peek() == Some('-')
+            && matches!(
+                self.source[self.offset + 1..].chars().next(),
+                Some('0'..='9')
+            )
+        {
+            let position = (self.offset, self.line, self.column);
+            let parsed = self.number();
+            self.skip_expression_space();
+            let power_follows = self.source[self.offset..].starts_with("**");
+            (self.offset, self.line, self.column) = position;
+            parsed?;
+            if !power_follows {
+                return self.power();
+            }
+        }
+        if matches!(self.peek(), Some('+' | '-')) {
+            let negative = self.advance() == Some('-');
+            self.skip_space();
+            return Ok(Expression::Unary(negative, Box::new(self.unary()?)));
+        }
+        self.power()
+    }
+
+    fn power(&mut self) -> Result<Expression, Error> {
+        let left = self.postfix()?;
+        self.skip_expression_space();
+        if self.source[self.offset..].starts_with("**") {
+            self.advance();
+            self.advance();
+            self.skip_space();
+            let right = self.unary()?;
+            Ok(Expression::Binary(
+                numeric::Op::Power,
+                Box::new(left),
+                Box::new(right),
+            ))
+        } else {
+            Ok(left)
+        }
+    }
+
+    fn postfix(&mut self) -> Result<Expression, Error> {
+        let mut receiver = self.primary()?;
+        loop {
+            self.skip_expression_space();
+            if self.peek() != Some('.') {
+                if matches!(receiver, Expression::ClassRef(_)) {
+                    return Err(self.error("class names can only be used with .new()"));
+                }
+                if matches!(receiver, Expression::SuperRef(..)) {
+                    return Err(self.error("super must be followed by a parent method call"));
+                }
+                return Ok(receiver);
+            }
+            self.advance();
+            self.skip_space();
+            let (line, column) = (self.line, self.column);
+            let method = self.identifier()?;
+            self.skip_inline_space();
+            if self.peek() != Some('(') {
+                let class_receiver =
+                    matches!(receiver, Expression::ClassRef(_) | Expression::ClassSelfRef);
+                if receiver.value_type() != ValueType::Dynamic && !class_receiver {
+                    return Err(self.error("member access requires an instance"));
+                }
+                if matches!(receiver, Expression::SuperRef(..)) {
+                    return Err(self.error("super must be followed by a parent method call"));
+                }
+                let class_member = match &receiver {
+                    Expression::ClassRef(class) => Some(class.clone()),
+                    Expression::ClassSelfRef => self.current_class.clone(),
+                    _ => None,
+                };
+                if let Some(class) = class_member {
+                    self.class_member_uses
+                        .push((class, method.to_owned(), line, column));
+                } else if matches!(receiver, Expression::SelfRef) {
+                    if let Some(mixin) = &self.current_mixin {
+                        self.mixin_member_uses.push((
+                            mixin.clone(),
+                            method.to_owned(),
+                            line,
+                            column,
+                        ));
+                    }
+                }
+                receiver = Expression::Member(Box::new(receiver), method.to_owned(), false);
+                continue;
+            }
+            self.expect('(')?;
+            self.grouping_depth += 1;
+            self.skip_space();
+            let mut arguments = Vec::new();
+            while self.peek() != Some(')') {
+                arguments.push(self.expression()?);
+                self.skip_space();
+                if self.peek() != Some(',') {
+                    break;
+                }
+                self.advance();
+                self.skip_space();
+            }
+            self.expect(')')?;
+            self.grouping_depth -= 1;
+
+            if let Expression::ClassRef(name) = receiver {
+                if method == "new" {
+                    self.constructors
+                        .push((name.clone(), arguments.len(), line, column));
+                    receiver = Expression::Construct(name, arguments);
+                } else {
+                    receiver = Expression::Method(
+                        Box::new(Expression::ClassRef(name)),
+                        method.to_owned(),
+                        arguments,
+                    );
+                }
+                continue;
+            }
+            if let Expression::SuperRef(class, kind) = receiver {
+                if kind == MethodKind::Mixin {
+                    self.mixin_super_calls.push((
+                        class.clone(),
+                        method.to_owned(),
+                        arguments.len(),
+                        line,
+                        column,
+                    ));
+                }
+                receiver = Expression::SuperMethod(class, kind, method.to_owned(), arguments);
+                continue;
+            }
+            if matches!(receiver, Expression::ClassSelfRef) {
+                receiver = Expression::Method(Box::new(receiver), method.to_owned(), arguments);
+                continue;
+            }
+            receiver = match (receiver.value_type(), method) {
+                (ValueType::String, "concat") => Expression::Concat(Box::new(receiver), arguments),
+                (ValueType::Dynamic, _) => {
+                    Expression::Method(Box::new(receiver), method.to_owned(), arguments)
+                }
+                (ValueType::Integer | ValueType::Float | ValueType::Bool, "to_s")
+                    if arguments.is_empty() =>
+                {
+                    Expression::ToString(Box::new(receiver))
+                }
+                (
+                    value_type @ (ValueType::Integer | ValueType::Float | ValueType::Bool),
+                    "to_s",
+                ) => {
+                    return Err(Error {
+                        line,
+                        column,
+                        message: format!("{value_type} method 'to_s' takes no arguments"),
+                    });
+                }
+                (value_type, _) => {
+                    return Err(Error {
+                        line,
+                        column,
+                        message: format!("undefined method '{method}' for {value_type}"),
+                    });
+                }
+            };
+        }
+    }
+
+    fn primary(&mut self) -> Result<Expression, Error> {
+        match self.peek() {
+            Some('\'' | '"') => Ok(Expression::String(self.string()?)),
+            Some('-' | '0'..='9') => self.number(),
+            Some('(') => {
+                self.advance();
+                self.grouping_depth += 1;
+                self.skip_space();
+                let value = self.expression()?;
+                self.skip_space();
+                self.expect(')')?;
+                self.grouping_depth -= 1;
+                Ok(value)
+            }
+            Some('@') => {
+                let (line, column) = (self.line, self.column);
+                self.advance();
+                let name = self.identifier()?.to_owned();
+                if matches!(
+                    self.current_method_kind,
+                    Some(MethodKind::Class | MethodKind::Hierarchy)
+                ) {
+                    return Err(Error {
+                        line,
+                        column,
+                        message: "instance members are not available in class methods".into(),
+                    });
+                }
+                if self.current_method_kind == Some(MethodKind::Mixin) {
+                    let mixin = self.current_mixin.clone().ok_or_else(|| Error {
+                        line,
+                        column,
+                        message: "instance members are only available inside methods".into(),
+                    })?;
+                    self.mixin_member_uses
+                        .push((mixin, name.clone(), line, column));
+                } else {
+                    let class = self
+                        .current_class
+                        .clone()
+                        .filter(|_| self.in_function)
+                        .ok_or_else(|| Error {
+                            line,
+                            column,
+                            message: "instance members are only available inside methods".into(),
+                        })?;
+                    self.member_uses.push((class, name.clone(), line, column));
+                }
+                Ok(Expression::Member(
+                    Box::new(Expression::SelfRef),
+                    name,
+                    true,
+                ))
+            }
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                let line = self.line;
+                let column = self.column;
+                let name = self.identifier()?;
+                self.skip_inline_space();
+                if name == "true" {
+                    return Ok(Expression::Bool(true));
+                }
+                if name == "false" {
+                    return Ok(Expression::Bool(false));
+                }
+                if name == "null" {
+                    return Ok(Expression::Null);
+                }
+                if name == "self" {
+                    if self.in_function {
+                        return match self.current_method_kind {
+                            Some(MethodKind::Class | MethodKind::Hierarchy) => {
+                                Ok(Expression::ClassSelfRef)
+                            }
+                            Some(MethodKind::Instance | MethodKind::Mixin) => {
+                                Ok(Expression::SelfRef)
+                            }
+                            _ => Err(Error {
+                                line,
+                                column,
+                                message: "'self' is only available inside methods".into(),
+                            }),
+                        };
+                    }
+                    return Err(Error {
+                        line,
+                        column,
+                        message: "'self' is only available inside methods".into(),
+                    });
+                }
+                if name == "super" {
+                    if self.current_method_kind == Some(MethodKind::Mixin) {
+                        if let Some(mixin) = &self.current_mixin {
+                            return Ok(Expression::SuperRef(mixin.clone(), MethodKind::Mixin));
+                        }
+                    }
+                    if let (Some(class), Some(kind)) =
+                        (self.current_class.clone(), self.current_method_kind)
+                    {
+                        if kind != MethodKind::Function {
+                            return Ok(Expression::SuperRef(class, kind));
+                        }
+                    }
+                    return Err(Error {
+                        line,
+                        column,
+                        message: "'super' is only available inside methods".into(),
+                    });
+                }
+                if self.peek() == Some('(') {
+                    self.advance();
+                    self.grouping_depth += 1;
+                    self.skip_space();
+                    let mut arguments = Vec::new();
+                    while self.peek() != Some(')') {
+                        arguments.push(self.expression()?);
+                        self.skip_space();
+                        if self.peek() != Some(',') {
+                            break;
+                        }
+                        self.advance();
+                        self.skip_space();
+                    }
+                    self.expect(')')?;
+                    self.grouping_depth -= 1;
+                    if name == "println" {
+                        if arguments.len() != 1 {
+                            return Err(Error {
+                                line,
+                                column,
+                                message: format!(
+                                    "function 'println' expects 1 argument, got {}",
+                                    arguments.len()
+                                ),
+                            });
+                        }
+                        return Ok(Expression::BuiltinPrint(Box::new(arguments.remove(0))));
+                    }
+                    if self.current_method_kind == Some(MethodKind::Mixin)
+                        && self.current_mixin.is_some()
+                    {
+                        return Ok(Expression::ImplicitCall(name.to_owned(), arguments));
+                    }
+                    if let Some(class) = self.current_class.clone().filter(|_| self.in_function) {
+                        if matches!(
+                            self.current_method_kind,
+                            Some(MethodKind::Class | MethodKind::Hierarchy)
+                        ) {
+                            return Ok(Expression::ImplicitClassCall(name.to_owned(), arguments));
+                        }
+                        self.implicit_calls.push((
+                            class,
+                            name.to_owned(),
+                            arguments.len(),
+                            line,
+                            column,
+                        ));
+                        return Ok(Expression::ImplicitCall(name.to_owned(), arguments));
+                    }
+                    self.calls
+                        .push((name.to_owned(), arguments.len(), line, column));
+                    return Ok(Expression::Call(name.to_owned(), arguments));
+                }
+                if let Some(variable) = self.variables.get(name) {
+                    return Ok(Expression::Variable(*variable));
+                }
+                if matches!(name.chars().next(), Some('A'..='Z')) && self.peek() == Some('.') {
+                    return Ok(Expression::ClassRef(name.to_owned()));
+                }
+                if let Some(class) = self.current_class.clone().filter(|_| self.in_function) {
+                    if matches!(
+                        self.current_method_kind,
+                        Some(MethodKind::Class | MethodKind::Hierarchy)
+                    ) {
+                        self.class_member_uses
+                            .push((class, name.to_owned(), line, column));
+                        return Ok(Expression::Member(
+                            Box::new(Expression::ClassSelfRef),
+                            name.to_owned(),
+                            false,
+                        ));
+                    }
+                    if self.current_method_kind == Some(MethodKind::Mixin) {
+                        if let Some(mixin) = &self.current_mixin {
+                            self.mixin_member_uses.push((
+                                mixin.clone(),
+                                name.to_owned(),
+                                line,
+                                column,
+                            ));
+                            return Ok(Expression::Member(
+                                Box::new(Expression::SelfRef),
+                                name.to_owned(),
+                                false,
+                            ));
+                        }
+                    }
+                    self.member_uses
+                        .push((class, name.to_owned(), line, column));
+                    return Ok(Expression::Member(
+                        Box::new(Expression::SelfRef),
+                        name.to_owned(),
+                        false,
+                    ));
+                }
+                Err(Error {
+                    line,
+                    column,
+                    message: format!("undefined variable '{name}'"),
+                })
+            }
+            _ => {
+                Err(self.error("expected a string, number, variable, or parenthesized expression"))
+            }
+        }
+    }
+
+    fn number(&mut self) -> Result<Expression, Error> {
+        let start = self.offset;
+        let negative = self.peek() == Some('-');
+        if negative {
+            self.advance();
+        }
+        if !matches!(self.peek(), Some('0'..='9')) {
+            return Err(self.error("expected a digit after '-'"));
+        }
+        self.decimal_digits();
+        let integer_end = self.offset;
+        let mut is_float = false;
+        if self.peek() == Some('.') {
+            self.advance();
+            is_float = true;
+            if matches!(self.peek(), Some('0'..='9')) {
+                self.decimal_digits();
+            } else {
+                if matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
+                    return Err(self.error(
+                        "a period after a number starts a float; use parentheses for method calls",
+                    ));
+                }
+                let value = format!("{}0", self.source[start..self.offset].replace('_', ""));
+                return self.float(value, "f64");
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            is_float = true;
+            self.advance();
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.advance();
+            }
+            while self.peek() == Some('_') {
+                self.advance();
+            }
+            if !matches!(self.peek(), Some('0'..='9')) {
+                return Err(self.error("expected digits in floating-point exponent"));
+            }
+            self.decimal_digits();
+        }
+        let suffix_start = self.offset;
+        while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+            self.advance();
+        }
+        let suffix = &self.source[suffix_start..self.offset];
+        if is_float || matches!(suffix, "f32" | "f64") {
+            let value = self.source[start..suffix_start].replace('_', "");
+            return self.float(value, suffix);
+        }
+
+        let integer = &self.source[start..integer_end];
+        let digits = integer.strip_prefix('-').unwrap_or(integer);
+        if digits.ends_with('_') || digits.contains("__") {
+            return Err(self.error("underscores must appear singly between digits"));
+        }
+        self.integer(integer, suffix, negative)
+            .map(Expression::Integer)
+    }
+
+    fn decimal_digits(&mut self) {
+        while matches!(self.peek(), Some('0'..='9' | '_')) {
+            self.advance();
+        }
+    }
+
+    fn float(&self, value: String, suffix: &str) -> Result<Expression, Error> {
+        let suffix = match suffix {
+            "" | "f64" => "f64",
+            "f32" => "f32",
+            _ => return Err(self.error(format!("unsupported floating-point suffix '{suffix}'"))),
+        };
+        let finite = match suffix {
+            "f32" => value.parse::<f32>().is_ok_and(f32::is_finite),
+            _ => value.parse::<f64>().is_ok_and(f64::is_finite),
+        };
+        if !finite {
+            return Err(self.error(format!(
+                "floating-point literal is outside the range of {suffix}"
+            )));
+        }
+        Ok(Expression::Float(FloatLiteral { value, suffix }))
+    }
+
+    fn integer(
+        &self,
+        integer: &str,
+        suffix: &str,
+        negative: bool,
+    ) -> Result<IntegerLiteral, Error> {
+        let (candidates, range_error): (&[IntegerType], String) = match suffix {
+            "" | "s" => (
+                &[
+                    IntegerType::I8,
+                    IntegerType::I16,
+                    IntegerType::I32,
+                    IntegerType::I64,
+                ],
+                "integer literal is outside the 64-bit signed range".into(),
+            ),
+            "u" => (
+                &[
+                    IntegerType::U8,
+                    IntegerType::U16,
+                    IntegerType::U32,
+                    IntegerType::U64,
+                ],
+                "integer literal is outside the 64-bit unsigned range".into(),
+            ),
+            "i8" => (
+                &[IntegerType::I8],
+                "integer literal is outside the range of i8".into(),
+            ),
+            "i16" => (
+                &[IntegerType::I16],
+                "integer literal is outside the range of i16".into(),
+            ),
+            "i32" => (
+                &[IntegerType::I32],
+                "integer literal is outside the range of i32".into(),
+            ),
+            "i64" => (
+                &[IntegerType::I64],
+                "integer literal is outside the range of i64".into(),
+            ),
+            "u8" => (
+                &[IntegerType::U8],
+                "integer literal is outside the range of u8".into(),
+            ),
+            "u16" => (
+                &[IntegerType::U16],
+                "integer literal is outside the range of u16".into(),
+            ),
+            "u32" => (
+                &[IntegerType::U32],
+                "integer literal is outside the range of u32".into(),
+            ),
+            "u64" => (
+                &[IntegerType::U64],
+                "integer literal is outside the range of u64".into(),
+            ),
+            _ => return Err(self.error(format!("unsupported integer suffix '{suffix}'"))),
+        };
+        if negative && suffix.starts_with('u') {
+            return Err(self.error("unsigned integer literals cannot be negative"));
+        }
+        let digits = integer.replace('_', "");
+        let value: i128 = digits.parse().map_err(|_| self.error(&range_error))?;
+        let integer_type = candidates
+            .iter()
+            .copied()
+            .find(|candidate| candidate.fits(value))
+            .ok_or_else(|| self.error(range_error))?;
+        Ok(IntegerLiteral {
+            value,
+            integer_type,
+        })
+    }
+
+    fn string(&mut self) -> Result<String, Error> {
+        let quote = match self.advance() {
+            Some(c @ ('\'' | '"')) => c,
+            _ => return Err(self.error("expected a string literal")),
+        };
+        let mut bytes = Vec::new();
+        loop {
+            match self.advance() {
+                None => return Err(self.error("unterminated string literal")),
+                Some(c) if c == quote => {
+                    return String::from_utf8(bytes)
+                        .map_err(|_| self.error("string literal is not valid UTF-8"));
+                }
+                Some('\\') if quote == '\'' => match self.advance() {
+                    Some(c @ ('\\' | '\'')) => push_char(&mut bytes, c),
+                    Some(c) => {
+                        bytes.push(b'\\');
+                        push_char(&mut bytes, c);
+                    }
+                    None => return Err(self.error("unterminated string literal")),
+                },
+                Some('\\') => self.double_escape(&mut bytes)?,
+                Some('#') if quote == '"' && matches!(self.peek(), Some('{' | '$' | '@')) => {
+                    return Err(self.error("string interpolation is not supported"));
+                }
+                Some(c) => push_char(&mut bytes, c),
+            }
+        }
+    }
+
+    fn double_escape(&mut self, bytes: &mut Vec<u8>) -> Result<(), Error> {
+        match self.advance() {
+            None => return Err(self.error("unterminated string literal")),
+            Some('\n') => {}
+            Some('\r') if self.peek() == Some('\n') => {
+                self.advance();
+            }
+            Some('n') => bytes.push(b'\n'),
+            Some('r') => bytes.push(b'\r'),
+            Some('t') => bytes.push(b'\t'),
+            Some('f') => bytes.push(0x0c),
+            Some('v') => bytes.push(0x0b),
+            Some('a') => bytes.push(0x07),
+            Some('b') => bytes.push(0x08),
+            Some('e') => bytes.push(0x1b),
+            Some('s') => bytes.push(b' '),
+            Some('x') => {
+                let value = self.digits(16, 1, 2)?;
+                bytes.push(value as u8);
+            }
+            Some(c @ '0'..='7') => {
+                let mut value = c.to_digit(8).unwrap();
+                for _ in 0..2 {
+                    if let Some(digit) = self.peek().and_then(|ch| ch.to_digit(8)) {
+                        self.advance();
+                        value = value * 8 + digit;
+                    } else {
+                        break;
+                    }
+                }
+                if value > u8::MAX as u32 {
+                    return Err(self.error("octal escape exceeds one byte"));
+                }
+                bytes.push(value as u8);
+            }
+            Some('u') => self.unicode_escape(bytes)?,
+            Some('c' | 'C' | 'M') => {
+                return Err(self.error("control and meta escapes are not supported"));
+            }
+            Some(c) => push_char(bytes, c),
+        }
+        Ok(())
+    }
+
+    fn digits(&mut self, radix: u32, min: usize, max: usize) -> Result<u32, Error> {
+        let mut value = 0;
+        let mut count = 0;
+        while count < max {
+            match self.peek().and_then(|c| c.to_digit(radix)) {
+                Some(digit) => {
+                    self.advance();
+                    value = value * radix + digit;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        if count < min {
+            Err(self.error(format!("expected {min} hexadecimal digit(s)")))
+        } else {
+            Ok(value)
+        }
+    }
+
+    fn unicode_escape(&mut self, bytes: &mut Vec<u8>) -> Result<(), Error> {
+        if self.peek() == Some('{') {
+            self.advance();
+            let mut count = 0;
+            loop {
+                while matches!(self.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+                    self.advance();
+                }
+                if self.peek() == Some('}') {
+                    if count == 0 {
+                        return Err(self.error("empty Unicode escape"));
+                    }
+                    self.advance();
+                    break;
+                }
+                let value = self.digits(16, 1, 6)?;
+                self.push_codepoint(bytes, value)?;
+                count += 1;
+                if !matches!(self.peek(), Some('}' | ' ' | '\t' | '\n' | '\r')) {
+                    return Err(self.error("expected whitespace or '}' in Unicode escape"));
+                }
+            }
+        } else {
+            let value = self.digits(16, 4, 4)?;
+            self.push_codepoint(bytes, value)?;
+        }
+        Ok(())
+    }
+
+    fn push_codepoint(&self, bytes: &mut Vec<u8>, value: u32) -> Result<(), Error> {
+        let c = char::from_u32(value).ok_or_else(|| self.error("invalid Unicode code point"))?;
+        push_char(bytes, c);
+        Ok(())
+    }
+}
+
+fn push_char(bytes: &mut Vec<u8>, ch: char) {
+    let mut buffer = [0; 4];
+    bytes.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(source: &str) -> Vec<String> {
+        Parser::new(source)
+            .parse()
+            .unwrap()
+            .into_iter()
+            .map(|statement| match statement {
+                Statement::Print(Expression::String(value)) => value,
+                other => panic!("expected a string print, got {other:?}"),
+            })
+            .collect()
+    }
+
+    fn rejects(source: &str, message: &str) {
+        let error = Parser::new(source).parse().unwrap_err();
+        assert!(error.message.contains(message), "{error}");
+    }
+
+    fn integer(value: i128, integer_type: IntegerType) -> Expression {
+        Expression::Integer(IntegerLiteral {
+            value,
+            integer_type,
+        })
+    }
+
+    #[test]
+    fn single_quoted_strings() {
+        assert_eq!(
+            parsed(r#"println(''); println('hello'); println('it\'s \\ \n \x41 " #{}')"#),
+            ["", "hello", "it's \\ \\n \\x41 \" #{}"]
+        );
+    }
+
+    #[test]
+    fn double_quoted_escapes() {
+        assert_eq!(
+            parsed(r#"println("\" \\ \n \r \t \f \v \a \b \e \s \q \#")"#),
+            ["\" \\ \n \r \t \u{c} \u{b} \u{7} \u{8} \u{1b}   q #"]
+        );
+    }
+
+    #[test]
+    fn unicode_and_byte_escapes() {
+        assert_eq!(
+            parsed(r#"println("é 😀 \u00e9 \u{1F600 41} \xC3\xA9 \303\251 \0 \x41 \101")"#),
+            ["é 😀 é 😀A é é \0 A A"]
+        );
+        assert_eq!(parsed(r#"println("\x4z\1z")"#), ["\u{4}z\u{1}z"]);
+    }
+
+    #[test]
+    fn multiline_and_continuation() {
+        assert_eq!(
+            parsed(
+                "println('first\nsecond'); println(\"first\\\nsecond\"); println(\"first\\\r\nsecond\")"
+            ),
+            ["first\nsecond", "firstsecond", "firstsecond"]
+        );
+    }
+
+    #[test]
+    fn interpolation_and_unsupported_escapes_are_errors() {
+        for source in [
+            r##"println("#{x}")"##,
+            r##"println("#$x")"##,
+            r##"println("#@x")"##,
+        ] {
+            rejects(source, "interpolation");
+        }
+        for source in [
+            r#"println("\cA")"#,
+            r#"println("\C-A")"#,
+            r#"println("\M-a")"#,
+        ] {
+            rejects(source, "control and meta");
+        }
+        assert_eq!(parsed(r#"println("\#{x}")"#), ["#{x}"]);
+    }
+
+    #[test]
+    fn invalid_string_escapes_are_errors() {
+        for source in [
+            r#"println("\x")"#,
+            r#"println("\u123")"#,
+            r#"println("\u{}")"#,
+            r#"println("\u{110000}")"#,
+            r#"println("\uD800")"#,
+            r#"println("\u{1234567}")"#,
+            r#"println("\400")"#,
+            r#"println("\xff")"#,
+            "println('unterminated",
+            "println(\"trailing\\",
+        ] {
+            assert!(Parser::new(source).parse().is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn integer_literals() {
+        use IntegerType::*;
+        for (literal, value, integer_type) in [
+            ("0", 0, I8),
+            ("-0", 0, I8),
+            ("000_123", 123, I8),
+            ("127", 127, I8),
+            ("128", 128, I16),
+            ("-128", -128, I8),
+            ("-129", -129, I16),
+            ("32767s", 32767, I16),
+            ("32768s", 32768, I32),
+            ("-32768s", -32768, I16),
+            ("-32769s", -32769, I32),
+            ("2147483647", 2147483647, I32),
+            ("2147483648", 2147483648, I64),
+            ("-2147483648", -2147483648, I32),
+            ("-2147483649", -2147483649, I64),
+            ("9_223_372_036_854_775_807", i64::MAX as i128, I64),
+            ("-9_223_372_036_854_775_808", i64::MIN as i128, I64),
+            ("0u", 0, U8),
+            ("255u", 255, U8),
+            ("256u", 256, U16),
+            ("65535u", 65535, U16),
+            ("65536u", 65536, U32),
+            ("4294967295u", 4294967295, U32),
+            ("4294967296u", 4294967296, U64),
+            ("18_446_744_073_709_551_615u", u64::MAX as i128, U64),
+            ("-128i8", -128, I8),
+            ("127i8", 127, I8),
+            ("1i16", 1, I16),
+            ("1i32", 1, I32),
+            ("1i64", 1, I64),
+            ("255u8", 255, U8),
+            ("1u16", 1, U16),
+            ("1u32", 1, U32),
+            ("18446744073709551615u64", u64::MAX as i128, U64),
+        ] {
+            assert_eq!(
+                Parser::new(&format!("println({literal})")).parse().unwrap(),
+                [Statement::Print(integer(value, integer_type))],
+                "{literal}"
+            );
+        }
+        assert_eq!(
+            Parser::new(&format!("println({}1)", "0".repeat(100)))
+                .parse()
+                .unwrap(),
+            [Statement::Print(integer(1, I8))]
+        );
+    }
+
+    #[test]
+    fn invalid_integer_literals() {
+        for source in [
+            "println(1_)",
+            "println(1__2)",
+            "println(-_1)",
+            "println(-)",
+            "println(1_foo)",
+            "println(0x10)",
+        ] {
+            assert!(Parser::new(source).parse().is_err(), "{source}");
+        }
+        for source in [
+            "println(9223372036854775808)",
+            "println(-9223372036854775809)",
+            "println(999999999999999999999999999999999999999)",
+            "println(9223372036854775808s)",
+        ] {
+            rejects(source, "outside the 64-bit signed range");
+        }
+        for (source, message) in [
+            ("println(18446744073709551616u)", "64-bit unsigned range"),
+            ("println(18446744073709551616u64)", "range of u64"),
+            ("println(128i8)", "range of i8"),
+            ("println(-129i8)", "range of i8"),
+            ("println(32768i16)", "range of i16"),
+            ("println(-32769i16)", "range of i16"),
+            ("println(2147483648i32)", "range of i32"),
+            ("println(-2147483649i32)", "range of i32"),
+            ("println(9223372036854775808i64)", "range of i64"),
+            ("println(-9223372036854775809i64)", "range of i64"),
+            ("println(256u8)", "range of u8"),
+            ("println(65536u16)", "range of u16"),
+            ("println(4294967296u32)", "range of u32"),
+            ("println(-1u)", "cannot be negative"),
+            ("println(-0u8)", "cannot be negative"),
+            ("println(1i128)", "unsupported integer suffix"),
+            ("println(1u128)", "unsupported integer suffix"),
+            ("println(1s8)", "unsupported integer suffix"),
+            ("println(1u8foo)", "unsupported integer suffix"),
+            ("println(1_i8)", "underscores must appear singly"),
+        ] {
+            rejects(source, message);
+        }
+    }
+
+    #[test]
+    fn variables_are_defined_in_statement_order() {
+        assert_eq!(
+            Parser::new("var x = 1; y = x; x = 'hello'; println(x); println(y)")
+                .parse()
+                .unwrap(),
+            [
+                Statement::Assign {
+                    variable: 0,
+                    value: integer(1, IntegerType::I8),
+                    declaration: true,
+                    mutable: true,
+                    annotation: None,
+                },
+                Statement::Assign {
+                    variable: 1,
+                    value: Expression::Variable(Variable {
+                        id: 0,
+                        value_type: ValueType::Dynamic,
+                        mutable: true,
+                    }),
+                    declaration: true,
+                    mutable: false,
+                    annotation: None,
+                },
+                Statement::Assign {
+                    variable: 0,
+                    value: Expression::String("hello".into()),
+                    declaration: false,
+                    mutable: true,
+                    annotation: None,
+                },
+                Statement::Print(Expression::Variable(Variable {
+                    id: 0,
+                    value_type: ValueType::Dynamic,
+                    mutable: true,
+                })),
+                Statement::Print(Expression::Variable(Variable {
+                    id: 1,
+                    value_type: ValueType::Dynamic,
+                    mutable: false,
+                })),
+            ]
+        );
+        for source in ["println(x)", "x = x", "x = y; y = 1", "println(x); x = 1"] {
+            rejects(source, "undefined variable");
+        }
+        rejects("x = 1; x = 2", "immutable variable");
+        rejects("var x = 1; var x = 2", "already defined");
+        let error = compile("\nx = missing").unwrap_err();
+        assert_eq!((error.line, error.column), (2, 5));
+        assert_eq!(error.message, "undefined variable 'missing'");
+    }
+
+    #[test]
+    fn method_calls_are_typed_and_can_be_chained() {
+        let statements = Parser::new("var x = 42; x = x.to_s().concat('!', -1); println(x)")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            statements,
+            [
+                Statement::Assign {
+                    variable: 0,
+                    value: integer(42, IntegerType::I8),
+                    declaration: true,
+                    mutable: true,
+                    annotation: None,
+                },
+                Statement::Assign {
+                    variable: 0,
+                    value: Expression::Method(
+                        Box::new(Expression::Method(
+                            Box::new(Expression::Variable(Variable {
+                                id: 0,
+                                value_type: ValueType::Dynamic,
+                                mutable: true,
+                            })),
+                            "to_s".into(),
+                            vec![],
+                        )),
+                        "concat".into(),
+                        vec![Expression::String("!".into()), integer(-1, IntegerType::I8)]
+                    ),
+                    declaration: false,
+                    mutable: true,
+                    annotation: None,
+                },
+                Statement::Print(Expression::Variable(Variable {
+                    id: 0,
+                    value_type: ValueType::Dynamic,
+                    mutable: true,
+                })),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_method_calls_are_errors() {
+        for (source, message) in [
+            (
+                "println((1).concat())",
+                "undefined method 'concat' for integer",
+            ),
+            ("println('x'.to_s())", "undefined method 'to_s' for string"),
+            (
+                "println('x'.unknown())",
+                "undefined method 'unknown' for string",
+            ),
+            ("println((1).to_s(2))", "takes no arguments"),
+            (
+                "println('x'.concat(missing))",
+                "undefined variable 'missing'",
+            ),
+            ("println('x'.concat)", "member access requires an instance"),
+            (
+                "println('x'.concat(,1))",
+                "expected a string, number, variable, or parenthesized expression",
+            ),
+            (
+                "println('x'.concat(1,,2))",
+                "expected a string, number, variable, or parenthesized expression",
+            ),
+        ] {
+            rejects(source, message);
+        }
+        let error = compile("\nprintln((1).nope())").unwrap_err();
+        assert_eq!((error.line, error.column), (2, 13));
+    }
+
+    #[test]
+    fn self_and_super_are_method_only_keywords() {
+        for (source, message) in [
+            ("println(self)", "'self' is only available inside methods"),
+            ("println(super)", "'super' is only available inside methods"),
+            (
+                "class A\n def f()\n super.f()\n end\nend",
+                "undefined superclass method 'f'",
+            ),
+            (
+                "class A\n def f()\n super\n end\nend",
+                "super must be followed by a parent method call",
+            ),
+        ] {
+            rejects(source, message);
+        }
+    }
+
+    #[test]
+    fn floating_point_literals() {
+        for (literal, value, suffix) in [
+            ("1.", "1.0", "f64"),
+            ("-0.", "-0.0", "f64"),
+            ("1.5", "1.5", "f64"),
+            ("1.5f64", "1.5", "f64"),
+            ("1.5f32", "1.5", "f32"),
+            ("1f32", "1", "f32"),
+            ("1f64", "1", "f64"),
+            ("1e3", "1e3", "f64"),
+            ("1E+3", "1E+3", "f64"),
+            ("1.5e-2f32", "1.5e-2", "f32"),
+            ("1__2.3__4_", "12.34", "f64"),
+            ("1_2_.3_", "12.3", "f64"),
+            ("1_f32", "1", "f32"),
+            ("1e_2", "1e2", "f64"),
+            ("1.2e__3_f64", "1.2e3", "f64"),
+            ("1e-9999", "1e-9999", "f64"),
+        ] {
+            assert_eq!(
+                Parser::new(&format!("println({literal})")).parse().unwrap(),
+                [Statement::Print(Expression::Float(FloatLiteral {
+                    value: value.into(),
+                    suffix
+                }))],
+                "{literal}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_floating_point_literals() {
+        for (source, message) in [
+            ("println(1.to_s())", "use parentheses"),
+            ("println(1.f32)", "use parentheses"),
+            ("println(1._2)", "use parentheses"),
+            ("println(1e)", "expected digits in floating-point exponent"),
+            (
+                "println(1e+__)",
+                "expected digits in floating-point exponent",
+            ),
+            (
+                "println(1.0e-)",
+                "expected digits in floating-point exponent",
+            ),
+            ("println(1.0f16)", "unsupported floating-point suffix"),
+            ("println(1.0i8)", "unsupported floating-point suffix"),
+            ("println(1e9999)", "outside the range of f64"),
+            ("println(-1e9999)", "outside the range of f64"),
+            ("println(1e39f32)", "outside the range of f32"),
+        ] {
+            rejects(source, message);
+        }
+        for source in ["println(.5)", "println(1.2.3)"] {
+            assert!(Parser::new(source).parse().is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn grouped_numbers_and_float_methods() {
+        assert!(compile(
+            "println(((1)).to_s()); println(1i8.to_s()); \
+             println(1.0.to_s()); println(1f32.to_s()); println(1..to_s())"
+        )
+        .is_ok());
+        rejects(
+            "println(1.0.to_s(2))",
+            "float method 'to_s' takes no arguments",
+        );
+    }
+
+    #[test]
+    fn syntax_and_locations() {
+        assert_eq!(
+            parsed("# comment\n println(\n 'a' # comment\n ) ; println(\"b\") # end"),
+            ["a", "b"]
+        );
+        for source in [
+            "println 'x'",
+            "println()",
+            "print('x')",
+            "println('x') println('y')",
+            "println('x', 'y')",
+        ] {
+            assert!(Parser::new(source).parse().is_err(), "{source}");
+        }
+        let error = compile("\nprintln('x')\nprintln('y'").unwrap_err();
+        assert_eq!((error.line, error.column), (3, 12));
+        assert_eq!(compile("").unwrap(), "fn main() {\n}\n");
+    }
+}

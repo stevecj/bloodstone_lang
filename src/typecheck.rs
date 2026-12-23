@@ -1,7 +1,8 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
-use super::{Class, Error, Expression, Mixin, Statement};
+use super::basic::{Class, Error, Expression, MethodKind, Mixin, Statement};
+use super::numeric;
 
 #[derive(Clone)]
 struct Signature {
@@ -105,7 +106,7 @@ impl Checker {
             || actual == "any"
             || expected == actual
             || self.is_subclass(actual, expected)
-            || super::numeric::represents_all(expected, actual)
+            || numeric::represents_all(expected, actual)
         {
             Ok(())
         } else {
@@ -151,13 +152,13 @@ impl Checker {
     ) -> Result<String, Error> {
         let result = match expression {
             Expression::Cast(value, target) => {
-                if !super::numeric::is_numeric(target) {
+                if !numeric::is_numeric(target) {
                     return Err(
                         self.error(format!("cast target '{target}' must be a numeric type"))
                     );
                 }
                 let source = self.expression(value, variables, class)?;
-                if source != "any" && !super::numeric::is_numeric(&source) {
+                if source != "any" && !numeric::is_numeric(&source) {
                     return Err(self.error(format!(
                         "cannot cast {source} to {target}: expected numeric value"
                     )));
@@ -166,7 +167,7 @@ impl Checker {
             }
             Expression::Unary(_, value) => {
                 let ty = self.expression(value, variables, class)?;
-                if ty != "any" && !super::numeric::is_numeric(&ty) {
+                if ty != "any" && !numeric::is_numeric(&ty) {
                     return Err(self.error(format!("unary operand must be numeric, got {ty}")));
                 }
                 ty
@@ -176,16 +177,14 @@ impl Checker {
                 let right = self.expression(right, variables, class)?;
                 if left == "any" || right == "any" {
                     for ty in [&left, &right] {
-                        if ty != "any" && !super::numeric::is_numeric(ty) {
+                        if ty != "any" && !numeric::is_numeric(ty) {
                             return Err(self.error(format!(
                                 "operator '{}' requires numeric operands, got {ty}",
                                 op.symbol()
                             )));
                         }
-                        if matches!(
-                            op,
-                            super::numeric::Op::FloorDivide | super::numeric::Op::Modulo
-                        ) && matches!(ty.as_str(), "f32" | "f64")
+                        if matches!(op, numeric::Op::FloorDivide | numeric::Op::Modulo)
+                            && matches!(ty.as_str(), "f32" | "f64")
                         {
                             return Err(self.error(format!(
                                 "operator '{}' requires integer operands",
@@ -193,13 +192,13 @@ impl Checker {
                             )));
                         }
                     }
-                    if *op == super::numeric::Op::Power {
+                    if *op == numeric::Op::Power {
                         "f64".into()
                     } else {
                         "any".into()
                     }
                 } else {
-                    super::numeric::result_type(*op, &left, &right)
+                    numeric::result_type(*op, &left, &right)
                         .map_err(|message| {
                             self.error(format!(
                                 "operator '{}' with {left} and {right}: {message}",
@@ -265,7 +264,7 @@ impl Checker {
                 }
             }
             Expression::SuperMethod(class, kind, name, arguments) => {
-                if *kind == super::MethodKind::Mixin {
+                if *kind == MethodKind::Mixin {
                     for argument in arguments {
                         self.expression(argument, variables, None)?;
                     }
@@ -277,14 +276,14 @@ impl Checker {
                         .and_then(|info| info.parent.as_ref())
                         .and_then(|parent| self.classes.get(parent))
                         .and_then(|info| match kind {
-                            super::MethodKind::Instance => info.methods.get(name),
-                            super::MethodKind::Class => info
+                            MethodKind::Instance => info.methods.get(name),
+                            MethodKind::Class => info
                                 .class_methods
                                 .get(name)
                                 .or_else(|| info.hierarchy_methods.get(name)),
-                            super::MethodKind::Hierarchy => info.hierarchy_methods.get(name),
-                            super::MethodKind::Function => None,
-                            super::MethodKind::Mixin => None,
+                            MethodKind::Hierarchy => info.hierarchy_methods.get(name),
+                            MethodKind::Function => None,
+                            MethodKind::Mixin => None,
                         })
                         .ok_or_else(|| {
                             self.error(format!("undefined superclass method '{name}'"))
@@ -572,7 +571,7 @@ fn class_info(
         info.hierarchy_fields.insert(field.name.clone(), ty);
     }
     let mut seen = HashSet::new();
-    for mixin in super::included_mixins(mixins, &class.includes, &mut seen)
+    for mixin in super::basic::included_mixins(mixins, &class.includes, &mut seen)
         .into_iter()
         .rev()
     {
@@ -583,7 +582,7 @@ fn class_info(
         }
     }
     let mut seen = HashSet::new();
-    for mixin in super::included_mixins(mixins, &class.class_includes, &mut seen)
+    for mixin in super::basic::included_mixins(mixins, &class.class_includes, &mut seen)
         .into_iter()
         .rev()
     {
@@ -599,17 +598,17 @@ fn class_info(
         } = method
         {
             match method_kind {
-                super::MethodKind::Instance => {
+                MethodKind::Instance => {
                     info.methods.insert(name.clone(), signature(method));
                 }
-                super::MethodKind::Class => {
+                MethodKind::Class => {
                     info.class_methods.insert(name.clone(), signature(method));
                 }
-                super::MethodKind::Hierarchy => {
+                MethodKind::Hierarchy => {
                     info.hierarchy_methods
                         .insert(name.clone(), signature(method));
                 }
-                super::MethodKind::Function | super::MethodKind::Mixin => {}
+                MethodKind::Function | MethodKind::Mixin => {}
             }
         }
     }
