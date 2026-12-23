@@ -60,3 +60,177 @@ undecided.
 Methods may be allowed to override member reads and/or writes, similar to
 Ruby, though the syntax could differ. This is tentative: it may be omitted
 if it cannot be implemented without excessive performance impact.
+
+## Crates, modules, and Rust interoperability
+
+This section is a provisional proposal for refinement, not a finalized
+specification. Syntax, artifact formats, and build conventions remain
+undecided.
+
+The goal is to follow Rust's crate and module patterns fairly directly.
+A Bloodstone module should be able to cross-compile to a Rust module in a
+project that also contains handwritten Rust modules. The design must
+support transparent Bloodstone-to-Bloodstone use within a crate and across
+library dependencies, as well as practical calls in both directions
+between Bloodstone and Rust.
+
+### Crates and module structure
+
+Use Cargo crates and Rust's module tree as the organizational model rather
+than introducing a separate Bloodstone package system. Cargo should own
+dependency resolution, features, targets, and linking.
+
+Bloodstone paths should follow Rust's `crate`, `self`, `super`, and
+dependency-name concepts, with comparable visibility rules. A crate may
+contain handwritten Rust modules, generated Bloodstone modules, or both.
+
+A Bloodstone module should generate Rust module contents instead of
+necessarily generating a complete executable. A Rust crate root can
+include those contents alongside handwritten modules. An all-Bloodstone
+project could have its Rust root generated automatically.
+
+Initially, a build helper invoked from `build.rs` could generate Rust into
+`OUT_DIR`. A Bloodstone command could later provide a convenient front end
+to the same build process.
+
+The recommended starting rule is that library modules contain declarations
+and explicit initialization functions, rather than executing arbitrary
+top-level statements on import. Executable entry modules could retain
+today's script-like behavior. The exact initialization rules need a
+decision.
+
+### Bloodstone interfaces
+
+Keep the public Bloodstone interface separate from its generated Rust
+representation. This should allow Basic and Release to use different
+internal representations without changing the source-level contract.
+Interoperation between their generated representations still requires
+compatible boundary types or adapters.
+
+Generate a versioned, machine-readable Bloodstone interface artifact
+alongside the Rust output. It should describe exported names, visibility,
+Bloodstone types, mutability, class relationships, mixins, and method
+signatures.
+
+For imports within a crate, the compiler can use interfaces produced
+during the current build. For imports from a dependency, it should consume
+interfaces distributed with that dependency. Both should present the same
+source-level API to Bloodstone callers. Handwritten Rust callers would
+instead use ordinary public Rust items.
+
+A normal compiled Rust library alone does not provide this information
+through a supported general-purpose API. Bloodstone-aware crates must
+distribute their interfaces, and build integration must locate them.
+Binary-only distribution would require an explicit interface-distribution
+convention as well.
+
+Interfaces should record format and runtime requirements and the active
+configuration. The build must reject incompatible or stale interfaces
+rather than silently miscompile consumers. Imported mixins may require
+implementation templates or another composition mechanism in addition to
+signatures.
+
+Artifact packaging, discovery, configuration tracking, and the information
+needed for cross-crate mixin composition remain open questions.
+
+### Shared runtime and separate compilation
+
+The current compiler assumes a complete program: it embeds its own dynamic
+value type, emits dispatch and inheritance checks from locally known
+classes, identifies classes by unqualified names, and initializes
+class-side storage from generated `main`. Those assumptions need to change
+before independently generated modules and crates can cooperate.
+
+The proposed direction is one compatible runtime dependency across
+cooperating crates. It would provide shared dynamic values, object
+handles, runtime errors, and class descriptors. Standalone compilation
+could still assemble the runtime automatically.
+
+Use per-class descriptors and dispatch rather than an application-wide
+match over every class. Objects should carry class identity and dispatch
+information. Code in an upstream dependency must be able to call an
+overriding method on a downstream-defined object without rebuilding that
+dependency.
+
+Class identity must distinguish modules and resolved dependency instances,
+not just class names. Dispatch must preserve definition-site `super` and
+mixin lookup semantics across module and crate boundaries.
+
+Class-side initialization needs a defined, idempotent mechanism that does
+not depend on a particular generated executable entry point.
+
+Runtime compatibility policy, descriptor representation, and initialization
+ordering remain to be designed. These are Rust build-time compatibility
+contracts, not a promise of a stable binary ABI.
+
+### Calling Rust from Bloodstone
+
+Start with explicit Rust bindings describing a supported subset instead
+of promising transparent access to arbitrary Rust APIs. Bloodstone does
+not yet express Rust's lifetimes, borrowing, traits, generics, or macros.
+
+The initial binding surface could support primitive values, defined string
+conversions, owned opaque Rust objects, functions and methods with
+specified ownership behavior, and explicit mappings for `Option` and
+`Result`.
+
+Bloodstone would call bindings normally. Generated Rust adapters would
+perform conversions, and `rustc` would verify that the declared Rust calls
+are valid. A small handwritten Rust wrapper would be the escape hatch for
+unsupported APIs. Binding generation could be added later.
+
+Initially, copy borrowed Rust strings into owned Bloodstone strings rather
+than retaining borrowed references. General borrowed-reference support is
+a larger language commitment and should be deferred.
+
+Binding syntax, ownership and conversion rules, and error mappings need
+further decisions.
+
+### Calling Bloodstone from Rust
+
+Explicitly typed Bloodstone functions should expose ordinary typed Rust
+functions where practical. Rust callers should not need argument vectors
+or dynamic values for an API expressed entirely in supported static types.
+
+For illustration, a Bloodstone function taking and returning `i32` could
+expose a Rust API shaped like:
+
+```rust
+pub fn double(value: i32) -> Result<i32, bloodstone_runtime::Error>;
+```
+
+The `Result` accounts for failures such as integer overflow. Its use here
+is a proposal, not a settled error model. Runtime library code must not
+unconditionally terminate the host process as the current runtime does;
+the executable wrapper should decide whether a failure ends the process.
+
+Classes could expose typed Rust handle structs with ordinary methods,
+hiding storage and dispatch details. Cloning a handle should preserve
+Bloodstone's shared-instance semantics. Basic's current handles would
+remain non-`Send` and non-`Sync`; adapters must not imply thread safety.
+
+An API involving `any` may reasonably expose a runtime `Value`. Such APIs
+would have a stronger runtime-version dependency than primitive-only APIs.
+Generated facades should hide implementation details without promising
+compatibility beyond the chosen runtime and build contracts.
+
+Public API syntax, generated naming, supported type mappings, and failure
+propagation remain open.
+
+### Suggested validation milestones
+
+First, build one mixed Cargo crate containing a handwritten Rust module
+and two Bloodstone modules, with calls in both directions. Check ordinary
+typed calls, shared dynamic values and objects, and explicit initialization
+without requiring a generated `main`.
+
+Then build a second crate consuming the first crate's Bloodstone interface
+and Rust facade. Include a downstream subclass override called from
+upstream code, plus cross-crate `super` and mixin behavior. This should
+verify genuine separate compilation rather than merely splitting generated
+files.
+
+Also check that identically named classes in different modules remain
+distinct, incompatible interfaces are rejected, library failures do not
+terminate the host process, and Cargo feature or target changes select
+matching interfaces.
