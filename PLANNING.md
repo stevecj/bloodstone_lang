@@ -33,6 +33,47 @@ Variables will optionally have type definitions. Assigning a value to a
 typeless variable will automatically wrap it if it is not already wrapped;
 assigning a wrapped value to a typed variable will automatically unwrap it.
 
+## Date and time
+
+Date and time functionality will be exposed under `std::time`, keeping
+these names out of the global namespace. Core date and time values will be
+language primitives despite their qualified names: the compiler may use
+specialized representations and operations rather than ordinary class
+wrappers. Their implementation representation is not part of the source
+contract.
+
+The type model should distinguish a calendar date, a wall-clock time, a
+local date-time, an instant (`Timestamp`), and a date-time associated with
+a named time zone (`ZonedDateTime`). These names illustrate the concepts;
+the exact type set and names remain open. A timestamp identifies an instant
+and does not retain the input time zone. A zoned date-time retains its
+named-zone context. Local date-times do not imply a time zone or a unique
+instant. Time-zone conversion must account for ambiguous and nonexistent
+local times rather than silently choosing an interpretation.
+
+Calendar arithmetic should remain distinct from elapsed-time arithmetic.
+The exact operations and types for representing durations and periods
+remain open.
+
+Parsing should be explicit and type-directed, for example
+`Timestamp.parse(text)` or `ZonedDateTime.parse(text)`, rather than
+depending on Rust-style trait inference from `text.parse()`. Parsing and
+formatting behavior, including errors, must be defined by Bloodstone.
+Parsing a zoned input as a timestamp may produce its instant, but callers
+that need to preserve its named zone should parse it as a zoned date-time.
+
+Jiff is a candidate implementation backend, and its API patterns may
+inform Bloodstone's design. Jiff types and version-specific behavior must
+not define the language contract or leak through Bloodstone APIs,
+generated interfaces, or Rust facades. A compiler release should use a
+controlled Jiff version; backend upgrades must preserve Bloodstone's
+specified behavior. Time-zone database sourcing and update policy need
+separate decisions.
+
+The supported precision and range, complete parsing and formatting
+surface, arithmetic rules, error model, time-zone database policy, and
+locale support remain to be specified.
+
 ## Memory management
 
 From the programmer's perspective, memory will be managed using reference
