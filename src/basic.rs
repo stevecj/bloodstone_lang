@@ -19,19 +19,20 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Compile a Bloodstone source file into a self-contained Rust program.
+///
+/// The source is the executable's main module and must declare a
+/// zero-argument `main` function returning `null`.
 pub fn compile(source: &str) -> Result<String, Error> {
-    let statements = Parser::new(source).parse()?;
+    let statements = Parser::new(source).parse(true)?;
     let classes = class_map(&statements);
     let mixins = mixin_map(&statements);
     let mut output = String::new();
-    if statements.iter().any(Statement::needs_runtime) {
-        output.push_str("mod numeric {\n");
-        output.push_str(include_str!("numeric.rs"));
-        output.push_str("\n}\n");
-        output.push_str(include_str!("runtime.rs"));
-        output.push('\n');
-        emit_dispatch(&mut output, &statements, &classes, &mixins);
-    }
+    output.push_str("mod numeric {\n");
+    output.push_str(include_str!("numeric.rs"));
+    output.push_str("\n}\n");
+    output.push_str(include_str!("runtime.rs"));
+    output.push('\n');
+    emit_dispatch(&mut output, &statements, &classes, &mixins);
     for statement in &statements {
         match statement {
             Statement::Function {
@@ -105,14 +106,7 @@ pub fn compile(source: &str) -> Result<String, Error> {
     {
         output.push_str("    _bloodstone_init_class_fields();\n");
     }
-    for statement in &statements {
-        if !matches!(
-            statement,
-            Statement::Function { .. } | Statement::Class(_) | Statement::Mixin(_)
-        ) {
-            emit_statement(&mut output, statement, false);
-        }
-    }
+    output.push_str("    let _ = _bloodstone_function_main();\n");
     output.push_str("}\n");
     Ok(output)
 }
@@ -1402,6 +1396,7 @@ pub(crate) enum Statement {
     Return(Option<Expression>),
     Function {
         name: String,
+        position: (usize, usize),
         parameters: usize,
         parameter_types: Vec<Option<String>>,
         return_type: Option<String>,
@@ -1474,33 +1469,6 @@ enum ConditionalDelimiter {
     Elif,
     Else,
     End,
-}
-
-impl Statement {
-    fn needs_runtime(&self) -> bool {
-        match self {
-            Self::Function { .. } | Self::Class(_) | Self::Mixin(_) | Self::SetMember { .. } => {
-                true
-            }
-            Self::Assign { .. } => true,
-            Self::Print(value) | Self::Expression(value) => value.needs_runtime(),
-            Self::Return(value) => value.as_ref().is_some_and(Expression::needs_runtime),
-            Self::Conditional {
-                condition,
-                then_body,
-                elifs,
-                else_body,
-            } => {
-                condition.needs_runtime()
-                    || then_body.iter().any(Self::needs_runtime)
-                    || elifs.iter().any(|(condition, body)| {
-                        condition.needs_runtime() || body.iter().any(Self::needs_runtime)
-                    })
-                    || else_body.iter().any(Self::needs_runtime)
-                    || true
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1678,33 +1646,6 @@ impl Expression {
             | Self::Cast(..) => ValueType::Dynamic,
             Self::ClassRef(..) | Self::ClassSelfRef => ValueType::Class,
             Self::Variable(variable) => variable.value_type,
-        }
-    }
-
-    fn needs_runtime(&self) -> bool {
-        match self {
-            Self::Call(..)
-            | Self::BuiltinPrint(..)
-            | Self::Null
-            | Self::SelfRef
-            | Self::ClassSelfRef
-            | Self::SuperRef(..)
-            | Self::SuperMethod(..)
-            | Self::ClassRef(..)
-            | Self::Construct(..)
-            | Self::Member(..)
-            | Self::Method(..)
-            | Self::ImplicitCall(..)
-            | Self::ImplicitClassCall(..)
-            | Self::Unary(..)
-            | Self::Binary(..)
-            | Self::Cast(..) => true,
-            Self::ToString(value) => value.needs_runtime(),
-            Self::Concat(receiver, arguments) => {
-                receiver.needs_runtime() || arguments.iter().any(Self::needs_runtime)
-            }
-            Self::Variable(_) => true,
-            _ => false,
         }
     }
 
@@ -1993,8 +1934,41 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse(mut self) -> Result<Vec<Statement>, Error> {
+    fn parse(mut self, executable: bool) -> Result<Vec<Statement>, Error> {
         let mut statements = self.block(false)?;
+        if executable {
+            let entrypoint = statements.iter_mut().find(
+                |statement| matches!(statement, Statement::Function { name, .. } if name == "main"),
+            );
+            let Some(Statement::Function {
+                parameters,
+                return_type,
+                position,
+                ..
+            }) = entrypoint
+            else {
+                return Err(Error {
+                    line: 1,
+                    column: 1,
+                    message: "executable requires a top-level 'main' function".into(),
+                });
+            };
+            if *parameters != 0 {
+                return Err(Error {
+                    line: position.0,
+                    column: position.1,
+                    message: "entrypoint 'main' must take no arguments".into(),
+                });
+            }
+            if return_type.as_deref().is_some_and(|ty| ty != "null") {
+                return Err(Error {
+                    line: position.0,
+                    column: position.1,
+                    message: "entrypoint 'main' must return null".into(),
+                });
+            }
+            *return_type = Some("null".into());
+        }
         let mut mixin_fields = HashMap::new();
         {
             let classes = class_map(&statements);
@@ -2416,6 +2390,15 @@ impl<'a> Parser<'a> {
 
     fn statement(&mut self) -> Result<Statement, Error> {
         self.statement_positions.push((self.line, self.column));
+        if !self.in_function
+            && !self.at_keyword("def")
+            && !self.at_keyword("class")
+            && !self.at_keyword("mixin")
+        {
+            return Err(self.error(
+                "module scope only allows function, class, and mixin declarations; executable statements must be inside a function",
+            ));
+        }
         if self.at_keyword("if") {
             for _ in 0..2 {
                 self.advance();
@@ -3073,6 +3056,10 @@ impl<'a> Parser<'a> {
     }
 
     fn function(&mut self) -> Result<Statement, Error> {
+        let position = *self
+            .statement_positions
+            .last()
+            .expect("function declaration has a source position");
         self.skip_inline_space();
         let mut name = self.identifier()?.to_owned();
         let mut method_kind = self.current_method_kind.unwrap_or(MethodKind::Function);
@@ -3227,6 +3214,7 @@ impl<'a> Parser<'a> {
         self.mutable_variables = outer_mutable_variables;
         Ok(Statement::Function {
             name,
+            position,
             parameters: count,
             parameter_types,
             return_type,
@@ -3998,9 +3986,16 @@ fn push_char(bytes: &mut Vec<u8>, ch: char) {
 mod tests {
     use super::*;
 
+    fn parse_body(source: &str) -> Result<Vec<Statement>, Error> {
+        let statements = Parser::new(&format!("def test_body()\n{source}\nend")).parse(false)?;
+        let Statement::Function { body, .. } = statements.into_iter().next().unwrap() else {
+            unreachable!()
+        };
+        Ok(body)
+    }
+
     fn parsed(source: &str) -> Vec<String> {
-        Parser::new(source)
-            .parse()
+        parse_body(source)
             .unwrap()
             .into_iter()
             .map(|statement| match statement {
@@ -4011,7 +4006,11 @@ mod tests {
     }
 
     fn rejects(source: &str, message: &str) {
-        let error = Parser::new(source).parse().unwrap_err();
+        let error = if source.starts_with("class ") {
+            Parser::new(source).parse(false).unwrap_err()
+        } else {
+            parse_body(source).unwrap_err()
+        };
         assert!(error.message.contains(message), "{error}");
     }
 
@@ -4020,6 +4019,83 @@ mod tests {
             value,
             integer_type,
         })
+    }
+
+    #[test]
+    fn module_scope_only_allows_declarations() {
+        for source in [
+            "println('outside')",
+            "value = 1",
+            "var value = 1",
+            "1",
+            "if true\nend",
+            "return",
+            "class A\nend\nA.new()",
+            "class A\n metaclass\n  var count = 0\n end\nend\nA.count = 1",
+            "def main()\nend\nprintln('outside')",
+        ] {
+            let error = Parser::new(source).parse(false).unwrap_err();
+            assert!(
+                error
+                    .message
+                    .contains("executable statements must be inside a function"),
+                "{source}: {error}"
+            );
+        }
+        assert!(
+            Parser::new("class A\n value = 1\nend\nmixin M\nend\ndef helper()\nend")
+                .parse(false)
+                .is_ok()
+        );
+        assert!(Parser::new("def main(value: i8) -> i8\n value\nend")
+            .parse(false)
+            .is_ok());
+    }
+
+    #[test]
+    fn executable_requires_a_zero_argument_null_entrypoint() {
+        for source in [
+            "",
+            "def helper()\nend",
+            "class A\n def main()\n end\nend",
+            "mixin M\n def main()\n end\nend",
+        ] {
+            assert!(
+                compile(source)
+                    .unwrap_err()
+                    .message
+                    .contains("requires a top-level 'main'"),
+                "{source}"
+            );
+        }
+        for (source, message, position) in [
+            ("\n\ndef main(value)\nend", "must take no arguments", (3, 1)),
+            (
+                "def helper()\nend\n  def main() -> i32\n  0\nend",
+                "must return null",
+                (3, 3),
+            ),
+            ("def main() -> any\nend", "must return null", (1, 1)),
+            (
+                "def main()\n  1\nend",
+                "type mismatch: expected null, got i8",
+                (2, 3),
+            ),
+            (
+                "def main()\n  return true\nend",
+                "type mismatch: expected null, got bool",
+                (2, 3),
+            ),
+            (
+                "def main()\n  if true\n    1\n  end\nend",
+                "type mismatch: expected null, got i8",
+                (3, 5),
+            ),
+        ] {
+            let error = compile(source).unwrap_err();
+            assert!(error.message.contains(message), "{source}: {error}");
+            assert_eq!((error.line, error.column), position, "{source}");
+        }
     }
 
     #[test]
@@ -4090,7 +4166,7 @@ mod tests {
             "println('unterminated",
             "println(\"trailing\\",
         ] {
-            assert!(Parser::new(source).parse().is_err(), "{source}");
+            assert!(parse_body(source).is_err(), "{source}");
         }
     }
 
@@ -4134,15 +4210,13 @@ mod tests {
             ("18446744073709551615u64", u64::MAX as i128, U64),
         ] {
             assert_eq!(
-                Parser::new(&format!("println({literal})")).parse().unwrap(),
+                parse_body(&format!("println({literal})")).unwrap(),
                 [Statement::Print(integer(value, integer_type))],
                 "{literal}"
             );
         }
         assert_eq!(
-            Parser::new(&format!("println({}1)", "0".repeat(100)))
-                .parse()
-                .unwrap(),
+            parse_body(&format!("println({}1)", "0".repeat(100))).unwrap(),
             [Statement::Print(integer(1, I8))]
         );
     }
@@ -4157,7 +4231,7 @@ mod tests {
             "println(1_foo)",
             "println(0x10)",
         ] {
-            assert!(Parser::new(source).parse().is_err(), "{source}");
+            assert!(parse_body(source).is_err(), "{source}");
         }
         for source in [
             "println(9223372036854775808)",
@@ -4196,9 +4270,7 @@ mod tests {
     #[test]
     fn variables_are_defined_in_statement_order() {
         assert_eq!(
-            Parser::new("var x = 1; y = x; x = 'hello'; println(x); println(y)")
-                .parse()
-                .unwrap(),
+            parse_body("var x = 1; y = x; x = 'hello'; println(x); println(y)").unwrap(),
             [
                 Statement::Assign {
                     variable: 0,
@@ -4242,16 +4314,15 @@ mod tests {
         }
         rejects("x = 1; x = 2", "immutable variable");
         rejects("var x = 1; var x = 2", "already defined");
-        let error = compile("\nx = missing").unwrap_err();
+        let error = compile("def main()\nx = missing\nend").unwrap_err();
         assert_eq!((error.line, error.column), (2, 5));
         assert_eq!(error.message, "undefined variable 'missing'");
     }
 
     #[test]
     fn method_calls_are_typed_and_can_be_chained() {
-        let statements = Parser::new("var x = 42; x = x.to_s().concat('!', -1); println(x)")
-            .parse()
-            .unwrap();
+        let statements =
+            parse_body("var x = 42; x = x.to_s().concat('!', -1); println(x)").unwrap();
         assert_eq!(
             statements,
             [
@@ -4319,7 +4390,7 @@ mod tests {
         ] {
             rejects(source, message);
         }
-        let error = compile("\nprintln((1).nope())").unwrap_err();
+        let error = compile("def main()\nprintln((1).nope())\nend").unwrap_err();
         assert_eq!((error.line, error.column), (2, 13));
     }
 
@@ -4362,7 +4433,7 @@ mod tests {
             ("1e-9999", "1e-9999", "f64"),
         ] {
             assert_eq!(
-                Parser::new(&format!("println({literal})")).parse().unwrap(),
+                parse_body(&format!("println({literal})")).unwrap(),
                 [Statement::Print(Expression::Float(FloatLiteral {
                     value: value.into(),
                     suffix
@@ -4396,15 +4467,15 @@ mod tests {
             rejects(source, message);
         }
         for source in ["println(.5)", "println(1.2.3)"] {
-            assert!(Parser::new(source).parse().is_err(), "{source}");
+            assert!(parse_body(source).is_err(), "{source}");
         }
     }
 
     #[test]
     fn grouped_numbers_and_float_methods() {
         assert!(compile(
-            "println(((1)).to_s()); println(1i8.to_s()); \
-             println(1.0.to_s()); println(1f32.to_s()); println(1..to_s())"
+            "def main()\nprintln(((1)).to_s()); println(1i8.to_s()); \
+             println(1.0.to_s()); println(1f32.to_s()); println(1..to_s())\nend"
         )
         .is_ok());
         rejects(
@@ -4426,10 +4497,11 @@ mod tests {
             "println('x') println('y')",
             "println('x', 'y')",
         ] {
-            assert!(Parser::new(source).parse().is_err(), "{source}");
+            assert!(parse_body(source).is_err(), "{source}");
         }
-        let error = compile("\nprintln('x')\nprintln('y'").unwrap_err();
+        let error = compile("def main()\nprintln('x')\nprintln('y'").unwrap_err();
         assert_eq!((error.line, error.column), (3, 12));
-        assert_eq!(compile("").unwrap(), "fn main() {\n}\n");
+        assert!(Parser::new("").parse(false).unwrap().is_empty());
+        assert!(compile("").unwrap_err().message.contains("'main'"));
     }
 }

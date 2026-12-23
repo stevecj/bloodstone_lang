@@ -63,9 +63,11 @@ if it cannot be implemented without excessive performance impact.
 
 ## Crates, modules, and Rust interoperability
 
-This section is a provisional proposal for refinement, not a finalized
-specification. Syntax, artifact formats, and build conventions remain
-undecided.
+The declaration-only scope and executable entrypoint rules below are
+decided and implemented for the current single-file compiler. The rest of
+this section is a provisional proposal for refinement, not a finalized
+specification. Module syntax, artifact formats, and build conventions
+remain undecided.
 
 The goal is to follow Rust's crate and module patterns fairly directly.
 A Bloodstone module should be able to cross-compile to a Rust module in a
@@ -93,11 +95,43 @@ Initially, a build helper invoked from `build.rs` could generate Rust into
 `OUT_DIR`. A Bloodstone command could later provide a convenient front end
 to the same build process.
 
-The recommended starting rule is that library modules contain declarations
-and explicit initialization functions, rather than executing arbitrary
-top-level statements on import. Executable entry modules could retain
-today's script-like behavior. The exact initialization rules need a
-decision.
+### Declaration-only modules and entrypoints
+
+Module scope contains declarations only. Executable statements must be
+inside functions or methods, including in executable entry modules.
+Imports must not implicitly run arbitrary application code. Class member
+defaults remain declarative literal defaults even when allocating their
+storage requires generated runtime work.
+
+A pure-Bloodstone executable starts in a zero-argument function named
+`main` in its main module. The entrypoint returns `null`, with either no
+return annotation or an explicit `-> null`. Ordinary implicit-return rules
+apply; known non-null results are compile errors, and results of type
+`any` are checked at runtime. Command-line access, exit-status conventions,
+and fallible entrypoints remain future design work.
+
+The current CLI treats its single input file as the main module and
+requires this entrypoint for compilation and `--emit-rust`. Generated Rust
+performs internal runtime setup before calling Bloodstone's `main`.
+Existing script-style programs must move their executable statements into
+that function.
+
+In the planned module system, only the executable crate root's `main` is
+an entrypoint. A function named `main` in another module is ordinary code,
+and library roots do not require a `main`. A future `src/main.bls`
+convention could mirror Rust's `src/main.rs`; the current CLI accepts any
+`.bls` filename.
+
+For mixed projects, the build will select which language supplies the
+executable entrypoint. A handwritten Rust entrypoint will explicitly call
+exported Bloodstone functions rather than implicitly starting another
+entrypoint. Application initialization should use ordinary explicit
+function calls.
+
+Library/module build support and cross-module runtime initialization are
+not yet implemented. Runtime setup must eventually be idempotent and
+independent of a generated `main`; its ordering and interaction with
+explicit application initialization still need a design.
 
 ### Bloodstone interfaces
 

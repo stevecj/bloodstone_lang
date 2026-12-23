@@ -11,7 +11,9 @@ variables, functions, classes, and the built-in `println` function, plus
 string and numeric methods:
 
 ```ruby
-println('Hello world!')
+def main()
+  println('Hello world!')
+end
 ```
 
 Bloodstone is intended as an application language. Its future optimizing
@@ -43,11 +45,30 @@ of compiling it.
 
 ## Language
 
-Programs consist of class and function definitions, variable assignments,
-expressions, and `println` calls. Parentheses are required for function and
-method calls. Separate statements with newlines or semicolons. Whitespace and
-`#` comments are allowed between tokens, and strings may span multiple lines.
-Source files and string values must be valid UTF-8.
+Module scope permits only function, class, and mixin declarations.
+Executable statements, including variable assignments, expressions,
+conditionals, and `println` calls, must be inside functions or methods.
+Class member defaults are declarations, not executable assignments.
+
+An executable starts in the top-level `main` function of its main module.
+`main` takes no arguments and returns `null`; its return annotation may be
+omitted or written as `-> null`. Normal implicit-return rules apply, so a
+non-null final expression or an explicit non-null return is an error.
+Values of type `any` returned from `main` are checked at runtime.
+Command-line argument and exit-status APIs are not yet implemented.
+
+The current CLI treats its single input file as the main module and
+requires `main`, including with `--emit-rust`. The generated Rust
+entrypoint performs internal runtime setup and calls Bloodstone's `main`
+once.
+Libraries and multi-module builds are planned, not yet supported.
+
+Unless an example includes `def main`, it illustrates declarations or
+function-body fragments rather than a complete executable. Parentheses
+are required for function and method calls. Separate statements with
+newlines or semicolons. Whitespace and `#` comments are allowed between
+tokens, and strings may span multiple lines. Source files and string
+values must be valid UTF-8.
 
 Integer literals are decimal, optionally preceded by `-`. Single underscores
 between digits are ignored, as in `1_000`. An unsuffixed literal uses the
@@ -160,15 +181,16 @@ type exactly. For example, `i8` converts to `i16` or `f32`, but not to
 `u8`, and `i32` converts to `f64` but not `f32`. Only `any` or `null`
 accepts `null`.
 
-Reassignable variables, parameters, and return values default to `any`,
-which accepts any value. An immutable variable without an annotation
-instead takes the type of its initializer, or `any` if that type is not
-known. Known type conflicts are compile errors. When a value of type `any`
-is assigned or passed to a typed target, or returned from a typed function,
-its type is checked at runtime. Integer-to-integer conversions from `any`
-are allowed when the value fits the target range. Other numeric conversions
-are allowed only when the source and target types guarantee no precision
-loss for any source value, even if the actual value could be represented.
+Reassignable variables, parameters, and ordinary function return values
+default to `any`, which accepts any value. The executable entrypoint
+instead returns `null`. An immutable variable without an annotation takes
+the type of its initializer, or `any` if that type is not known. Known type
+conflicts are compile errors. When a value of type `any` is assigned or
+passed to a typed target, or returned from a typed function, its type is
+checked at runtime. Integer-to-integer conversions from `any` are allowed
+when the value fits the target range. Other numeric conversions are allowed
+only when the source and target types guarantee no precision loss for any
+source value, even if the actual value could be represented.
 
 Use `expression as type` to explicitly convert a numeric value to another
 numeric type. The cast checks its value at runtime and reports an error if
@@ -187,11 +209,15 @@ println((1 + 2) as f64)     # 3.0
 ```
 
 ```ruby
-var count: i16 = 1i16
 def identity(value: i16) -> i16
   value
 end
-count = identity(2i16)
+
+def main()
+  var count: i16 = 1i16
+  count = identity(2i16)
+  println(count)
+end
 ```
 
 Define functions with `def` and `end`. Parameters are positional and named.
@@ -208,7 +234,9 @@ def greeting(name, count)
   'Hello '.concat(name, ' ', count)
 end
 
-println(greeting('world', 2))
+def main()
+  println(greeting('world', 2))
+end
 ```
 
 Function parameters and variables are local to the function. Definitions
@@ -237,10 +265,12 @@ class Person
   end
 end
 
-person = Person.new('Ada')
-println(person.name)
-person.name = 'Grace'
-println(person.greeting())
+def main()
+  person = Person.new('Ada')
+  println(person.name)
+  person.name = 'Grace'
+  println(person.greeting())
+end
 ```
 
 `ClassName.new(...)` creates an instance and calls `init(...)` if it is

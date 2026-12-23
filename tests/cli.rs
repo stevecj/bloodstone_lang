@@ -48,12 +48,132 @@ fn run_program(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn enters_main_once_and_preserves_ordinary_method_names() {
+    let dir = TestDir::new();
+    let source = dir.path("entrypoint.bls");
+    fs::write(
+        &source,
+        r#"def helper()
+  println('helper')
+end
+class Example
+  metaclass
+    self.value = 'initialized'
+  end
+  def main(value)
+    value
+  end
+end
+def main() -> null
+  println(Example.value)
+  helper()
+  println(Example.new().main('ordinary method'))
+  return
+  println('unreachable')
+end
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        run_program(&dir.path("entrypoint")),
+        b"initialized\nhelper\nordinary method\n"
+    );
+    for program in ["def main\nend", "def main()\n  return null\nend"] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg(&source).output().unwrap();
+        assert_success(&output);
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert!(run_program(&dir.path("entrypoint")).is_empty());
+    }
+}
+
+#[test]
+fn checks_dynamic_entrypoint_returns_at_runtime() {
+    let dir = TestDir::new();
+    let source = dir.path("entrypoint_return.bls");
+    for (value, succeeds) in [("null", true), ("1", false)] {
+        fs::write(
+            &source,
+            format!("def identity(value)\n value\nend\ndef main()\n identity({value})\nend"),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("entrypoint_return"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), succeeds, "{output:?}");
+        if !succeeds {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("expected null, got i8"),
+                "{output:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_scripts_and_invalid_entrypoints_before_rustc() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_entrypoint.bls");
+    for (program, expected) in [
+        (
+            "println('outside')",
+            "executable statements must be inside a function",
+        ),
+        ("def helper()\nend", "requires a top-level 'main'"),
+        ("def main(value)\nend", "must take no arguments"),
+        ("def main() -> i8\n 0\nend", "must return null"),
+    ] {
+        fs::write(&source, program).unwrap();
+        for emit_rust in [false, true] {
+            let mut command = compiler();
+            if emit_rust {
+                command.arg("--emit-rust");
+            }
+            let output = command.env("PATH", &dir.0).arg(&source).output().unwrap();
+            assert!(!output.status.success(), "{program}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(expected),
+                "{program}: {output:?}"
+            );
+            assert!(!dir.path("invalid_entrypoint").exists());
+        }
+    }
+}
+
+#[test]
 fn defines_classes_with_declared_members_and_methods() {
     let dir = TestDir::new();
     let source = dir.path("classes.bls");
     fs::write(
         &source,
-        r#"class Person
+        r#"def main()
+  first = Person.new('Ada')
+  alias = first
+  second = Person.new('Grace')
+  println(first.describe())
+  println(first.local('local'))
+  println(first.explicit())
+  println(first.via_self())
+  println(first.call_helper())
+  println(first.call_global())
+  println('person='.concat(first))
+  println(first.note)
+  first.age = 42
+  println(alias.rename('Lovelace'))
+  println(first.name)
+  println(first.age)
+  println(second.name)
+  println(second.age)
+  println(Box.new().get())
+  println(Empty.new())
+end
+
+class Person
           var name = 'anonymous'
           var age = 0
   note = null
@@ -102,25 +222,6 @@ class Box
 end
 class Empty
 end
-first = Person.new('Ada')
-alias = first
-second = Person.new('Grace')
-println(first.describe())
-println(first.local('local'))
-println(first.explicit())
-println(first.via_self())
-println(first.call_helper())
-println(first.call_global())
-println('person='.concat(first))
-println(first.note)
-first.age = 42
-println(alias.rename('Lovelace'))
-println(first.name)
-println(first.age)
-println(second.name)
-println(second.age)
-println(Box.new().get())
-println(Empty.new())
 "#,
     )
     .unwrap();
@@ -143,7 +244,18 @@ fn class_references_and_member_assignment_evaluate_once() {
     let source = dir.path("object_references.bls");
     fs::write(
         &source,
-        r#"class Holder
+        r#"def main()
+  original = Holder.new(1.0f32)
+  wrapper = Holder.new(original)
+  println(wrapper.item.item)
+  receiver(wrapper).item = replacement()
+  println(wrapper.item)
+  println(original.item)
+  println(original.clear())
+  println(original.item)
+end
+
+class Holder
           var item = null
   def init(item)
     @item = item
@@ -160,14 +272,6 @@ def replacement()
   println('replacement')
   'changed'
 end
-original = Holder.new(1.0f32)
-wrapper = Holder.new(original)
-println(wrapper.item.item)
-receiver(wrapper).item = replacement()
-println(wrapper.item)
-println(original.item)
-println(original.clear())
-println(original.item)
 "#,
     )
     .unwrap();
@@ -184,9 +288,7 @@ fn class_and_method_names_do_not_collide_in_generated_rust() {
     let source = dir.path("class_names.bls");
     fs::write(
         &source,
-        "class A\n def B_c()\n  'first'\n end\nend\n\
-         class A_B\n def c()\n  'second'\n end\nend\n\
-         println(A.new().B_c())\nprintln(A_B.new().c())",
+        "def main()\n  println(A.new().B_c())\n  println(A_B.new().c())\nend\n\nclass A\n def B_c()\n  'first'\n end\nend\nclass A_B\n def c()\n  'second'\n end\nend\n",
     )
     .unwrap();
     assert_success(&compiler().arg(&source).output().unwrap());
@@ -199,7 +301,16 @@ fn inherits_members_methods_constructors_and_dynamic_dispatch() {
     let source = dir.path("inheritance.bls");
     fs::write(
         &source,
-        r#"class Child < Parent
+        r#"def main()
+  child = Child.new('Ada')
+  parent: Parent = child
+  println(parent.name)
+  println(child.label)
+  println(parent.greeting())
+  println(parent.identity().name)
+end
+
+class Child < Parent
   var label = 'child'
   def speak()
     'child'
@@ -220,12 +331,6 @@ class Parent
     self
   end
 end
-child = Child.new('Ada')
-parent: Parent = child
-println(parent.name)
-println(child.label)
-println(parent.greeting())
-println(parent.identity().name)
 "#,
     )
     .unwrap();
@@ -242,7 +347,14 @@ fn super_dispatch_starts_at_the_defining_methods_parent() {
     let source = dir.path("super.bls");
     fs::write(
         &source,
-        r#"class Root
+        r#"def main()
+  child = Child.new()
+  println(child.via_super())
+  println(child.via_inherited_super())
+  println(child.description())
+end
+
+class Root
   def message()
     'root'
   end
@@ -272,10 +384,6 @@ class Child < Parent
     super.via_super()
   end
 end
-child = Child.new()
-println(child.via_super())
-println(child.via_inherited_super())
-println(child.description())
 "#,
     )
     .unwrap();
@@ -292,7 +400,25 @@ fn defines_class_methods_and_per_class_and_hierarchy_members() {
     let source = dir.path("class_members.bls");
     fs::write(
         &source,
-        r#"class Base
+        r#"def main()
+  println(Base.id())
+  println(Child.id())
+  println(Base.label())
+  println(Child.label())
+  Base.increment()
+  Base.increment()
+  Child.increment()
+  println(Base.count)
+  println(Child.count)
+  Base.increment_shared()
+  Child.increment_shared()
+  println(Base.shared)
+  println(Child.shared)
+  println(Child.hierarchy_id())
+  println(Child.make())
+end
+
+class Base
   var value = 'instance'
   metaclass
     self.value = 'base class'
@@ -326,21 +452,6 @@ class Child < Base
     'child:'.concat(super.id())
   end
 end
-println(Base.id())
-println(Child.id())
-println(Base.label())
-println(Child.label())
-Base.increment()
-Base.increment()
-Child.increment()
-println(Base.count)
-println(Child.count)
-Base.increment_shared()
-Child.increment_shared()
-println(Base.shared)
-println(Child.shared)
-println(Child.hierarchy_id())
-println(Child.make())
 "#,
     )
     .unwrap();
@@ -357,7 +468,27 @@ fn includes_instance_and_class_side_mixins_in_ruby_order() {
     let source = dir.path("mixins.bls");
     fs::write(
         &source,
-        r#"mixin BaseMessage
+        r#"def main()
+  base = Base.new()
+  println(base.message())
+  println(base.increment())
+  println(base.increment())
+  println(base.count)
+  println(Base.new().count)
+  println(Child.new().message())
+  println(Ordered.new().message())
+  println(Own.new().message())
+  println(WithMixinInit.new('created').value)
+  println(Registry.increment())
+  println(RegistryChild.increment())
+  println(Registry.count)
+  println(RegistryChild.count)
+  println(Registry.class_message())
+  println(RegistryChild.class_message())
+  println(ChildWithSuper.new().ancestor())
+end
+
+mixin BaseMessage
   def message()
     'base'
   end
@@ -445,23 +576,6 @@ class ChildWithSuper < ParentWithMixin
     'child '.concat(super.ancestor())
   end
 end
-base = Base.new()
-println(base.message())
-println(base.increment())
-println(base.increment())
-println(base.count)
-println(Base.new().count)
-println(Child.new().message())
-println(Ordered.new().message())
-println(Own.new().message())
-println(WithMixinInit.new('created').value)
-println(Registry.increment())
-println(RegistryChild.increment())
-println(Registry.count)
-println(RegistryChild.count)
-println(Registry.class_message())
-println(RegistryChild.class_message())
-println(ChildWithSuper.new().ancestor())
 "#,
     )
     .unwrap();
@@ -478,7 +592,18 @@ fn initialize_is_an_ordinary_method_not_a_constructor() {
     let source = dir.path("initializers.bls");
     fs::write(
         &source,
-        r#"class Legacy
+        r#"def main()
+  legacy = Legacy.new()
+  println(legacy.value)
+  legacy.initialize('manual')
+  println(legacy.value)
+  current = Current.new('constructed')
+  println(current.value)
+  current.initialize('manual')
+  println(current.value)
+end
+
+class Legacy
           var value = 'default'
   def initialize(value)
     @value = value
@@ -493,14 +618,6 @@ class Current
     @value = value
   end
 end
-legacy = Legacy.new()
-println(legacy.value)
-legacy.initialize('manual')
-println(legacy.value)
-current = Current.new('constructed')
-println(current.value)
-current.initialize('manual')
-println(current.value)
 "#,
     )
     .unwrap();
@@ -516,113 +633,113 @@ fn rejects_invalid_class_definitions_and_constructors() {
     let dir = TestDir::new();
     let source = dir.path("invalid_class.bls");
     for (program, expected) in [
-        ("class bad\nend", "class names must start"),
-        ("class A\nend\nclass A\nend", "already defined"),
+        ("def main()\nend\n\nclass bad\nend\n", "class names must start"),
+        ("def main()\nend\n\nclass A\nend\nclass A\nend\n", "already defined"),
         (
-            "class A\n x = 1\n x = 2\nend",
+            "def main()\nend\n\nclass A\n x = 1\n x = 2\nend\n",
             "member 'x' is already defined",
         ),
         (
-            "class A\n def f()\n end\n def f()\n end\nend",
+            "def main()\nend\n\nclass A\n def f()\n end\n def f()\n end\nend\n",
             "method 'f' is already defined",
         ),
         (
-            "class A\n def f()\n @missing = 1\n end\nend",
+            "def main()\nend\n\nclass A\n def f()\n @missing = 1\n end\nend\n",
             "undefined member 'missing'",
         ),
         (
-            "class A\n def f()\n missing\n end\nend",
+            "def main()\nend\n\nclass A\n def f()\n missing\n end\nend\n",
             "undefined member 'missing'",
         ),
         (
-            "class A\n x = 1\n def f()\n self.x = 2\n end\nend",
+            "def main()\nend\n\nclass A\n x = 1\n def f()\n self.x = 2\n end\nend\n",
             "use '@x' to assign",
         ),
         (
-            "class A\n x = 1\n def f()\n @x = 2\n end\nend",
+            "def main()\nend\n\nclass A\n x = 1\n def f()\n @x = 2\n end\nend\n",
             "cannot assign to immutable member 'x'",
         ),
-        ("true = 1", "cannot assign to 'true'"),
-        ("false = 1", "cannot assign to 'false'"),
-        ("null = 1", "cannot assign to 'null'"),
-        ("var true = 1", "cannot declare variable 'true'"),
-        ("var null = 1", "cannot declare variable 'null'"),
-        ("def f(true)\nend", "invalid parameter name 'true'"),
-        ("def f(null)\nend", "invalid parameter name 'null'"),
-        ("def null()\nend", "cannot define function 'null'"),
-        ("if true\n  1", "expected 'end' to close conditional"),
-        ("if\n  1\nend", "expected a string, number"),
+        ("def main()\n  true = 1\n  return\nend\n", "cannot assign to 'true'"),
+        ("def main()\n  false = 1\n  return\nend\n", "cannot assign to 'false'"),
+        ("def main()\n  null = 1\n  return\nend\n", "cannot assign to 'null'"),
+        ("def main()\n  var true = 1\n  return\nend\n", "cannot declare variable 'true'"),
+        ("def main()\n  var null = 1\n  return\nend\n", "cannot declare variable 'null'"),
+        ("def main()\nend\n\ndef f(true)\nend\n", "invalid parameter name 'true'"),
+        ("def main()\nend\n\ndef f(null)\nend\n", "invalid parameter name 'null'"),
+        ("def main()\nend\n\ndef null()\nend\n", "cannot define function 'null'"),
+        ("def main()\n  if true\n    1", "expected 'end' to close conditional"),
+        ("def main()\n  if\n    1\n  end\n  return\nend\n", "expected a string, number"),
         (
-            "class A\n x = println('bad')\nend",
+            "def main()\nend\n\nclass A\n x = println('bad')\nend\n",
             "class member defaults must be literals",
         ),
         (
-            "class A\n metaclass\n  println('bad')\n end\nend",
+            "def main()\nend\n\nclass A\n metaclass\n  println('bad')\n end\nend\n",
             "expected '='",
         ),
         (
-            "class A\n metaclass\n  x = 1\n end\nend\nA.x = 2",
+            "def main()\n  A.x = 2\n  return\nend\n\nclass A\n metaclass\n  x = 1\n end\nend\n",
             "cannot assign to immutable class member 'x' of A",
         ),
         (
-            "class A\n include Missing\nend",
+            "def main()\nend\n\nclass A\n include Missing\nend\n",
             "undefined mixin 'Missing'",
         ),
         (
-            "mixin A\n include B\nend\nmixin B\n include A\nend",
+            "def main()\nend\n\nmixin A\n include B\nend\nmixin B\n include A\nend\n",
             "mixin inclusion cycle",
         ),
         (
-            "mixin State\n x = 1\nend\nclass A\n x = 2\n include State\nend",
+            "def main()\nend\n\nmixin State\n x = 1\nend\nclass A\n x = 2\n include State\nend\n",
             "conflicts with a member of class 'A'",
         ),
         (
-            "mixin MissingMember\n def read()\n  @missing\n end\nend\nclass A\n include MissingMember\nend",
+            "def main()\nend\n\nmixin MissingMember\n def read()\n  @missing\n end\nend\nclass A\n include MissingMember\nend\n",
             "undefined member 'missing' for mixin",
         ),
         (
-            "mixin MissingSuper\n def call()\n  super.missing()\n end\nend\nclass A\n include MissingSuper\nend",
+            "def main()\nend\n\nmixin MissingSuper\n def call()\n  super.missing()\n end\nend\nclass A\n include MissingSuper\nend\n",
             "undefined superclass method 'missing' after mixin",
         ),
         (
-            "mixin ParentMethod\n def call(value)\n end\nend\nmixin ChildMethod\n def call()\n  super.call()\n end\nend\nclass A\n include ParentMethod\n include ChildMethod\nend",
+            "def main()\nend\n\nmixin ParentMethod\n def call(value)\n end\nend\nmixin ChildMethod\n def call()\n  super.call()\n end\nend\nclass A\n include ParentMethod\n include ChildMethod\nend\n",
             "superclass method 'call' expects 1 argument(s), got 0",
         ),
-        ("class A\n println('bad')\nend", "expected '='"),
-        ("class A < B\nend", "undefined parent class 'B'"),
+        ("def main()\nend\n\nclass A\n println('bad')\nend\n", "expected '='"),
+        ("def main()\nend\n\nclass A < B\nend\n", "undefined parent class 'B'"),
         (
-            "class A < i32\nend",
+            "def main()\nend\n\nclass A < i32\nend\n",
             "cannot inherit from built-in type 'i32'",
         ),
-        ("class A < Missing\nend", "undefined parent class 'Missing'"),
+        ("def main()\nend\n\nclass A < Missing\nend\n", "undefined parent class 'Missing'"),
         (
-            "class A < B\nend\nclass B < A\nend",
+            "def main()\nend\n\nclass A < B\nend\nclass B < A\nend\n",
             "inheritance cycle involving class",
         ),
         (
-            "class A < B < C\nend",
+            "def main()\nend\n\nclass A < B < C\nend\n",
             "expected a newline or ';' after class header",
         ),
         (
-            "class A\nend\nA.new(1)",
+            "def main()\n  A.new(1)\n  return\nend\n\nclass A\nend\n",
             "expects 0 constructor argument(s), got 1",
         ),
         (
-            "class A\n def init(x)\n end\nend\nA.new()",
+            "def main()\n  A.new()\n  return\nend\n\nclass A\n def init(x)\n end\nend\n",
             "expects 1 constructor argument(s), got 0",
         ),
         (
-            "class A\n def initialize(x)\n end\nend\nA.new(1)",
+            "def main()\n  A.new(1)\n  return\nend\n\nclass A\n def initialize(x)\n end\nend\n",
             "expects 0 constructor argument(s), got 1",
         ),
-        ("Missing.new()", "undefined class 'Missing'"),
-        ("@name = 1", "only available inside methods"),
+        ("def main()\n  Missing.new()\n  return\nend\n", "undefined class 'Missing'"),
+        ("def main()\n  @name = 1\n  return\nend\n", "only available inside methods"),
         (
-            "class A\n def f()\n missing()\n end\nend",
+            "def main()\nend\n\nclass A\n def f()\n missing()\n end\nend\n",
             "undefined function or method 'missing'",
         ),
         (
-            "class A\n def f(x)\n end\n def g()\n f()\n end\nend",
+            "def main()\nend\n\nclass A\n def f(x)\n end\n def g()\n f()\n end\nend\n",
             "expects 1 argument(s), got 0",
         ),
     ] {
@@ -642,27 +759,27 @@ fn rejects_undeclared_members_and_invalid_methods_at_runtime() {
     let source = dir.path("class_error.bls");
     for (program, expected) in [
         (
-            "class A\n x = 1\nend\na = A.new()\nprintln(a.missing)",
+            "def main()\n  a = A.new()\n  println(a.missing)\nend\n\nclass A\n x = 1\nend\n",
             "undefined member 'missing' for A",
         ),
         (
-            "class A\n x = 1\nend\na = A.new()\na.x = 2",
+            "def main()\n  a = A.new()\n  a.x = 2\n  return\nend\n\nclass A\n x = 1\nend\n",
             "cannot assign to immutable member 'x'",
         ),
         (
-            "class A\n x = 1\nend\na = A.new()\na.missing = 2",
+            "def main()\n  a = A.new()\n  a.missing = 2\n  return\nend\n\nclass A\n x = 1\nend\n",
             "undefined member 'missing' for A",
         ),
         (
-            "class A\nend\nA.new().missing()",
+            "def main()\n  A.new().missing()\n  return\nend\n\nclass A\nend\n",
             "undefined method 'missing' for A",
         ),
         (
-            "class A\n def f(x)\n end\nend\nA.new().f()",
+            "def main()\n  A.new().f()\n  return\nend\n\nclass A\n def f(x)\n end\nend\n",
             "method 'f' expects 1 argument(s), got 0",
         ),
         (
-            "class A\n def to_s()\n 1\n end\nend\nprintln(A.new())",
+            "def main()\n  println(A.new())\nend\n\nclass A\n def to_s()\n 1\n end\nend\n",
             "to_s must return a string",
         ),
     ] {
@@ -680,7 +797,28 @@ fn defines_and_calls_generic_functions() {
     let source = dir.path("functions.bls");
     fs::write(
         &source,
-        r#"println(identity('forward'))
+        r#"def main()
+  println(identity('forward'))
+  outer = 'outside'
+  println(change(outer))
+  println(outer)
+  println(greet('world', '!'))
+  println(identity(42))
+  println(identity(1.0f32))
+  println(identity(-0.0))
+  println(assignment())
+  println(CamelCase('returned'))
+  println(wrap('nested'))
+  println(join('A', 2))
+  println(identity('a').concat('b', empty()))
+  println(join(side('left'), side('right')))
+  println('value: '.concat(identity(1.0)))
+  println(identity(7).to_s())
+  println(empty())
+  println(printing('side effect'))
+  println(println('nested print'))
+end
+
 def identity(value)
   value
 end
@@ -712,24 +850,6 @@ end
 def change(var value)
   value = 'inside'
 end
-outer = 'outside'
-println(change(outer))
-println(outer)
-println(greet('world', '!'))
-println(identity(42))
-println(identity(1.0f32))
-println(identity(-0.0))
-println(assignment())
-println(CamelCase('returned'))
-println(wrap('nested'))
-println(join('A', 2))
-println(identity('a').concat('b', empty()))
-println(join(side('left'), side('right')))
-println('value: '.concat(identity(1.0)))
-println(identity(7).to_s())
-println(empty())
-println(printing('side effect'))
-println(println('nested print'))
 "#,
     )
     .unwrap();
@@ -752,11 +872,11 @@ println(println('nested print'))
 fn nested_print_and_recursive_function_compile() {
     let dir = TestDir::new();
     let source = dir.path("nested_print.bls");
-    fs::write(&source, "println(println('inner'))").unwrap();
+    fs::write(&source, "def main()\n  println(println('inner'))\nend\n").unwrap();
     assert_success(&compiler().arg(&source).output().unwrap());
     assert_eq!(run_program(&dir.path("nested_print")), b"inner\n\n");
 
-    fs::write(&source, "def unused()\n 1\nend").unwrap();
+    fs::write(&source, "def main()\nend\n\ndef unused()\n 1\nend\n").unwrap();
     let output = compiler().arg(&source).output().unwrap();
     assert_success(&output);
     assert!(
@@ -765,7 +885,11 @@ fn nested_print_and_recursive_function_compile() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    fs::write(&source, "def repeat(value)\n repeat(value)\nend").unwrap();
+    fs::write(
+        &source,
+        "def main()\nend\n\ndef repeat(value)\n repeat(value)\nend\n",
+    )
+    .unwrap();
     assert_success(&compiler().arg(&source).output().unwrap());
 }
 
@@ -774,26 +898,47 @@ fn reports_invalid_function_definitions_and_calls() {
     let dir = TestDir::new();
     let source = dir.path("functions.bls");
     for (program, expected) in [
-        ("missing()", "undefined function 'missing'"),
-        ("def f(a)\n a\nend\nf()", "expects 1 argument(s), got 0"),
-        ("def f(a)\n a\nend\nf(1, 2)", "expects 1 argument(s), got 2"),
-        ("def f(a, a)\nend", "duplicate parameter 'a'"),
         (
-            "def f(value)\n value = 'changed'\nend",
+            "def main()\n  missing()\n  return\nend\n",
+            "undefined function 'missing'",
+        ),
+        (
+            "def main()\n  f()\n  return\nend\n\ndef f(a)\n a\nend\n",
+            "expects 1 argument(s), got 0",
+        ),
+        (
+            "def main()\n  f(1, 2)\n  return\nend\n\ndef f(a)\n a\nend\n",
+            "expects 1 argument(s), got 2",
+        ),
+        (
+            "def main()\nend\n\ndef f(a, a)\nend\n",
+            "duplicate parameter 'a'",
+        ),
+        (
+            "def main()\nend\n\ndef f(value)\n value = 'changed'\nend\n",
             "cannot reassign immutable variable 'value'",
         ),
-        ("def f()\nend\ndef f()\nend", "already defined"),
-        ("def f()\n 1", "expected 'end'"),
-        ("return 1", "only allowed inside a function"),
-        ("end", "unexpected 'end'"),
-        ("def f()\n def g()\n end\nend", "nested function"),
         (
-            "outer = 1\ndef f()\n outer\nend",
+            "def main()\nend\n\ndef f()\nend\ndef f()\nend\n",
+            "already defined",
+        ),
+        ("def main()\nend\n\ndef f()\n 1\n", "expected 'end'"),
+        (
+            "return 1",
+            "executable statements must be inside a function",
+        ),
+        ("end", "unexpected 'end'"),
+        (
+            "def main()\nend\n\ndef f()\n def g()\n end\nend\n",
+            "nested function",
+        ),
+        (
+            "def main()\n  outer = 1\n  return\nend\n\ndef f()\n outer\nend\n",
             "undefined variable 'outer'",
         ),
-        ("def f(a = 1)\n a\nend", "expected ')'"),
+        ("def main()\nend\n\ndef f(a = 1)\n a\nend\n", "expected ')'"),
         (
-            "def println(x)\n x\nend",
+            "def main()\nend\n\ndef println(x)\n x\nend\n",
             "cannot define function 'println'",
         ),
     ] {
@@ -813,11 +958,11 @@ fn reports_dynamic_method_errors_at_runtime() {
     let source = dir.path("runtime_error.bls");
     for (program, expected) in [
         (
-            "def f(x)\n x.concat('!')\nend\nf(1)",
+            "def main()\n  f(1)\n  return\nend\n\ndef f(x)\n x.concat('!')\nend\n",
             "undefined method 'concat' for integer",
         ),
         (
-            "def f(x)\n x.to_s()\nend\nf('x')",
+            "def main()\n  f('x')\n  return\nend\n\ndef f(x)\n x.to_s()\nend\n",
             "undefined method 'to_s' for string",
         ),
     ] {
@@ -836,13 +981,15 @@ fn compiles_and_runs_string_literals() {
     let source = dir.path("example.bls");
     fs::write(
         &source,
-        r##"println('Hello world!')
-println("quotes: \" \\ \n\t \u{1F600} \xC3\xA9")
-println('single: \' \\ \n')
-println("{} {danger} # and 😀")
-println("nul:\0end")
-println('multiple
+        r##"def main()
+  println('Hello world!')
+  println("quotes: \" \\ \n\t \u{1F600} \xC3\xA9")
+  println('single: \' \\ \n')
+  println("{} {danger} # and 😀")
+  println("nul:\0end")
+  println('multiple
 lines')
+end
 "##,
     )
     .unwrap();
@@ -860,14 +1007,14 @@ fn round_trips_control_characters_and_unicode_through_rust() {
     let source = dir.path("characters.bls");
     let mut value: String = (0..=127).map(char::from).collect();
     value.push_str("\u{85}\u{200d}\u{2028}\u{feff}é😀\u{10ffff}");
-    let mut program = String::from("println(\"");
+    let mut program = String::from("def main()\n  println(\"");
     for ch in value.chars() {
         if matches!(ch, '\\' | '"' | '#') {
             program.push('\\');
         }
         program.push(ch);
     }
-    program.push_str("\")");
+    program.push_str("\")\nend\n");
     fs::write(&source, program).unwrap();
     assert_success(&compiler().arg(&source).output().unwrap());
     value.push('\n');
@@ -880,25 +1027,27 @@ fn compiles_and_runs_integers_and_generic_variables() {
     let source = dir.path("values.bls");
     fs::write(
         &source,
-        r#"println(0)
-println(-0)
-println(000_012)
-println(9_223_372_036_854_775_807)
-println(-9_223_372_036_854_775_808)
-var value = 1_234
-saved = value
-value = "hello 😀"
-println(value)
-println(saved)
-var saved_again = value
-value = -2
-println(saved_again)
-println(value)
-match = 42
-_name9 = match
-println(_name9)
-println = "still callable"
-println(println)
+        r#"def main()
+  println(0)
+  println(-0)
+  println(000_012)
+  println(9_223_372_036_854_775_807)
+  println(-9_223_372_036_854_775_808)
+  var value = 1_234
+  saved = value
+  value = "hello 😀"
+  println(value)
+  println(saved)
+  var saved_again = value
+  value = -2
+  println(saved_again)
+  println(value)
+  match = 42
+  _name9 = match
+  println(_name9)
+  println = "still callable"
+  println(println)
+end
 "#,
     )
     .unwrap();
@@ -923,13 +1072,16 @@ fn immutable_bindings_require_var_for_reassignment() {
     let source = dir.path("binding_mutability.bls");
     fs::write(
         &source,
-        r#"var value = 1
-value = 'changed'
-println(value)
+        r#"def main()
+  var value = 1
+  value = 'changed'
+  println(value)
+  println(replace('original'))
+end
+
 def replace(var argument)
   argument = 2.5
 end
-println(replace('original'))
 "#,
     )
     .unwrap();
@@ -940,12 +1092,18 @@ println(replace('original'))
     );
 
     for (program, expected) in [
-        ("value = 1\nvalue = 2", "immutable variable 'value'"),
         (
-            "def replace(value)\n value = 2\nend",
+            "def main()\n  value = 1\n  value = 2\n  return\nend\n",
             "immutable variable 'value'",
         ),
-        ("var value = 1\nvar value = 2", "already defined"),
+        (
+            "def main()\nend\n\ndef replace(value)\n value = 2\nend\n",
+            "immutable variable 'value'",
+        ),
+        (
+            "def main()\n  var value = 1\n  var value = 2\n  return\nend\n",
+            "already defined",
+        ),
     ] {
         fs::write(&source, program).unwrap();
         let output = compiler().arg(&source).output().unwrap();
@@ -964,22 +1122,24 @@ fn selects_integer_types_and_executes_all_widths() {
     let source = dir.path("integer_types.bls");
     fs::write(
         &source,
-        r#"var value = 127
-println(value.to_s())
-value = 128
-println(value)
-value = -129s
-println(value)
-value = 255u
-println(value)
-value = 256u
-println(value)
-value = 18446744073709551615u
-println(value.to_s())
-println(-32768i16)
-println(-2147483648i32)
-println(-9223372036854775808i64)
-println('types: '.concat(-128i8, ',', 1i16, ',', 1i32, ',', 1i64, ',', 255u8, ',', 1u16, ',', 1u32, ',', 1u64))
+        r#"def main()
+  var value = 127
+  println(value.to_s())
+  value = 128
+  println(value)
+  value = -129s
+  println(value)
+  value = 255u
+  println(value)
+  value = 256u
+  println(value)
+  value = 18446744073709551615u
+  println(value.to_s())
+  println(-32768i16)
+  println(-2147483648i32)
+  println(-9223372036854775808i64)
+  println('types: '.concat(-128i8, ',', 1i16, ',', 1i32, ',', 1i64, ',', 255u8, ',', 1u16, ',', 1u32, ',', 1u64))
+end
 "#,
     )
     .unwrap();
@@ -1022,29 +1182,34 @@ fn compiles_and_runs_conditional_blocks() {
     let source = dir.path("conditionals.bls");
     fs::write(
         &source,
-        r#"if false
-  println('no')
-elif null
-  println('also no')
-elif 0
-  println('zero')
-else
-  println('wrong')
-end
+        r#"def main()
+  if false
+    println('no')
+  elif null
+    println('also no')
+  elif 0
+    println('zero')
+  else
+    println('wrong')
+  end
 
-if true
-  println('yes')
-else
-  println('no')
-end
+  if true
+    println('yes')
+  else
+    println('no')
+  end
 
-var value = 'before'
-if false
-  value = 'no'
-else
-  value = 'after'
+  var value = 'before'
+  if false
+    value = 'no'
+  else
+    value = 'after'
+  end
+  println(value)
+
+  println(choose(false))
+  println(choose('anything'))
 end
-println(value)
 
 def choose(value)
   if value
@@ -1053,8 +1218,6 @@ def choose(value)
     'fallback'
   end
 end
-println(choose(false))
-println(choose('anything'))
 "#,
     )
     .unwrap();
@@ -1072,7 +1235,49 @@ fn conditional_truthiness_preserves_effects_without_cloning_bindings() {
     let source = dir.path("truthiness.bls");
     fs::write(
         &source,
-        r#"def mark(value)
+        r#"def main()
+  var value = ''
+  if false
+    value = false
+  end
+  if value
+    println('empty string')
+  end
+  value = false
+  if value
+    println('wrong')
+  elif mark(null)
+    println('wrong')
+  elif mark(0)
+    println('zero')
+  elif mark(true)
+    println('wrong')
+  end
+  if mark(true)
+    println('true')
+  end
+  if 'prefix'.concat(mark(false))
+    println('concat')
+  end
+  if println('printed')
+    println('wrong')
+  end
+  item = Item.new()
+  if item.field
+    println('wrong')
+  else
+    println(item.check())
+  end
+  if 0.0
+    println('float')
+  end
+  if 'unique-condition-only'
+    println('literal')
+  end
+  return
+end
+
+def mark(value)
   println('evaluated')
   value
 end
@@ -1083,44 +1288,6 @@ class Item
       'self'
     end
   end
-end
-var value = ''
-if false
-  value = false
-end
-if value
-  println('empty string')
-end
-value = false
-if value
-  println('wrong')
-elif mark(null)
-  println('wrong')
-elif mark(0)
-  println('zero')
-elif mark(true)
-  println('wrong')
-end
-if mark(true)
-  println('true')
-end
-if 'prefix'.concat(mark(false))
-  println('concat')
-end
-if println('printed')
-  println('wrong')
-end
-item = Item.new()
-if item.field
-  println('wrong')
-else
-  println(item.check())
-end
-if 0.0
-  println('float')
-end
-if 'unique-condition-only'
-  println('literal')
 end
 "#,
     )
@@ -1155,7 +1322,7 @@ fn literal_only_conditionals_compile_without_warnings() {
     let source = dir.path("literal_conditions.bls");
     fs::write(
         &source,
-        "if null\n  println('wrong')\nelif ''\n  println('yes')\nend\n",
+        "def main()\n  if null\n    println('wrong')\n  elif ''\n    println('yes')\n  end\n  return\nend\n",
     )
     .unwrap();
     let output = compiler().arg(&source).output().unwrap();
@@ -1174,7 +1341,25 @@ fn typed_variables_functions_and_classes() {
     let source = dir.path("types.bls");
     fs::write(
         &source,
-        r#"def identity(value: i16) -> i16
+        r#"def main()
+  var number: i16 = 4i16
+  number = forward(5i16)
+  number = replace(number, 6i16)
+  box: Box = Box.new(number)
+  println(box.get())
+  var dynamic: any = 'hello'
+  dynamic = box
+  println(dynamic.get())
+  immutable: any = Box.new(7i16)
+  println(immutable.get())
+  var changing = 1
+  if false
+    changing = 'bad'
+  end
+  println(changing.to_s())
+end
+
+def identity(value: i16) -> i16
   value
 end
 def forward(value: any) -> i16
@@ -1193,21 +1378,6 @@ class Box
     @number
   end
 end
-var number: i16 = 4i16
-number = forward(5i16)
-number = replace(number, 6i16)
-box: Box = Box.new(number)
-println(box.get())
-var dynamic: any = 'hello'
-dynamic = box
-println(dynamic.get())
-immutable: any = Box.new(7i16)
-println(immutable.get())
-var changing = 1
-if false
-  changing = 'bad'
-end
-println(changing.to_s())
 "#,
     )
     .unwrap();
@@ -1226,23 +1396,23 @@ fn typed_conflicts_are_reported_before_rustc() {
     let dir = TestDir::new();
     let source = dir.path("type_errors.bls");
     for program in [
-        "x: i8 = 1i16",
-        "var x: i8 = 1\nx = 'bad'",
-        "x = 1i16\ndef f(x: i8)\nend\nf(x)",
-        "def f() -> bool\n  'bad'\nend",
-        "def f() -> bool\n  return null\nend",
-        "def f() -> bool\n  if true\n    true\n  else\n    1\n  end\nend",
-        "class A\nend\nx: A = null",
-        "class A\n var x: bool = false\nend\na = A.new()\na.x = 1",
-        "class A\n def init(x: bool)\n end\nend\nA.new(1)",
-        "class A\n def f(x: bool)\n end\nend\na = A.new()\na.f(1)",
-        "def f(x: i8)\n y: i8 = x.to_s()\nend",
-        "def f(x) -> bool\n y: i8 = x\nend",
-        "use_it(1i16)\ndef use_it(x: i8)\nend",
-        "value = get()\ndef get() -> i16\n 1\nend\ndef use_it(x: i8)\nend\nuse_it(value)",
-        "class A\nend\nclass B\nend\nvalue = A.new()\ndef use_it(x: B)\nend\nuse_it(value)",
-        "def f() -> Missing\n null\nend",
-        "x: Unknown = 1",
+        "def main()\n  x: i8 = 1i16\n  return\nend\n",
+        "def main()\n  var x: i8 = 1\n  x = 'bad'\n  return\nend\n",
+        "def main()\n  x = 1i16\n  f(x)\n  return\nend\n\ndef f(x: i8)\nend\n",
+        "def main()\nend\n\ndef f() -> bool\n  'bad'\nend\n",
+        "def main()\nend\n\ndef f() -> bool\n  return null\nend\n",
+        "def main()\nend\n\ndef f() -> bool\n  if true\n    true\n  else\n    1\n  end\nend\n",
+        "def main()\n  x: A = null\n  return\nend\n\nclass A\nend\n",
+        "def main()\n  a = A.new()\n  a.x = 1\n  return\nend\n\nclass A\n var x: bool = false\nend\n",
+        "def main()\n  A.new(1)\n  return\nend\n\nclass A\n def init(x: bool)\n end\nend\n",
+        "def main()\n  a = A.new()\n  a.f(1)\n  return\nend\n\nclass A\n def f(x: bool)\n end\nend\n",
+        "def main()\nend\n\ndef f(x: i8)\n y: i8 = x.to_s()\nend\n",
+        "def main()\nend\n\ndef f(x) -> bool\n y: i8 = x\nend\n",
+        "def main()\n  use_it(1i16)\n  return\nend\n\ndef use_it(x: i8)\nend\n",
+        "def main()\n  value = get()\n  use_it(value)\n  return\nend\n\ndef get() -> i16\n 1\nend\ndef use_it(x: i8)\nend\n",
+        "def main()\n  value = A.new()\n  use_it(value)\n  return\nend\n\nclass A\nend\nclass B\nend\ndef use_it(x: B)\nend\n",
+        "def main()\nend\n\ndef f() -> Missing\n null\nend\n",
+        "def main()\n  x: Unknown = 1\n  return\nend\n",
     ] {
         fs::write(&source, program).unwrap();
         let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
@@ -1261,34 +1431,38 @@ fn typed_literals_forward_references_and_diagnostic_locations() {
     let source = dir.path("type_literals.bls");
     fs::write(
         &source,
-        r#"println(identity(1i16))
+        r#"def main()
+  println(identity(1i16))
+  println(alternate(2))
+  a: i8 = 1i8
+  b: i16 = 1i16
+  c: i32 = 1i32
+  d: i64 = 1i64
+  e: u8 = 1u8
+  f: u16 = 1u16
+  g: u32 = 1u32
+  h: u64 = 1u64
+  i: f32 = 1f32
+  j: f64 = 1f64
+  k: bool = true
+  l: string = ''
+  m: null = null
+  return
+end
+
 def identity(value: i16) -> i16
   value
 end
 def alternate value: i8 -> i8
   value
 end
-println(alternate(2))
-a: i8 = 1i8
-b: i16 = 1i16
-c: i32 = 1i32
-d: i64 = 1i64
-e: u8 = 1u8
-f: u16 = 1u16
-g: u32 = 1u32
-h: u64 = 1u64
-i: f32 = 1f32
-j: f64 = 1f64
-k: bool = true
-l: string = ''
-m: null = null
 "#,
     )
     .unwrap();
     assert_success(&compiler().arg(&source).output().unwrap());
     assert_eq!(run_program(&dir.path("type_literals")), b"1\n2\n");
 
-    fs::write(&source, "\n\n  value: i8 = 1i16\n").unwrap();
+    fs::write(&source, "def main()\n\n  value: i8 = 1i16\nend\n").unwrap();
     let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr)
@@ -1301,25 +1475,25 @@ fn any_to_typed_boundaries_are_checked_at_runtime() {
     let source = dir.path("dynamic_types.bls");
     for (program, expected) in [
         (
-            "def f(x: i8)\n x\nend\ndef call(x)\n f(x)\nend\ncall('bad')",
+            "def main()\n  call('bad')\n  return\nend\n\ndef f(x: i8)\n x\nend\ndef call(x)\n f(x)\nend\n",
             "expected i8",
         ),
-        ("def f(x)\n y: i8 = x\nend\nf('bad')", "expected i8"),
-        ("def f(x) -> i8\n x\nend\nf('bad')", "expected i8"),
+        ("def main()\n  f('bad')\n  return\nend\n\ndef f(x)\n y: i8 = x\nend\n", "expected i8"),
+        ("def main()\n  f('bad')\n  return\nend\n\ndef f(x) -> i8\n x\nend\n", "expected i8"),
         (
-            "class A\n var x: i8 = 1\nend\ndef f(a, x)\n a.x = x\nend\nf(A.new(), 'bad')",
-            "expected i8",
-        ),
-        (
-            "def f(var x: i8, y)\n x = y\nend\nf(1, 'bad')",
+            "def main()\n  f(A.new(), 'bad')\n  return\nend\n\nclass A\n var x: i8 = 1\nend\ndef f(a, x)\n a.x = x\nend\n",
             "expected i8",
         ),
         (
-            "def f(x: i8)\n x\nend\ndef call(x)\n f(x)\nend\ncall(128i16)",
+            "def main()\n  f(1, 'bad')\n  return\nend\n\ndef f(var x: i8, y)\n x = y\nend\n",
+            "expected i8",
+        ),
+        (
+            "def main()\n  call(128i16)\n  return\nend\n\ndef f(x: i8)\n x\nend\ndef call(x)\n f(x)\nend\n",
             "expected i8, got i16",
         ),
         (
-            "class A\nend\nclass B\nend\ndef f(x)\n y: A = x\nend\nf(B.new())",
+            "def main()\n  f(B.new())\n  return\nend\n\nclass A\nend\nclass B\nend\ndef f(x)\n y: A = x\nend\n",
             "expected A",
         ),
     ] {
@@ -1338,7 +1512,26 @@ fn numeric_coercions_apply_at_typed_boundaries() {
     let source = dir.path("numeric_coercions.bls");
     fs::write(
         &source,
-        r#"class Box
+        r#"def main()
+  var number: i16 = 1i8
+  number = 255u8
+  println(number)
+  println(widen(255u8))
+  println(narrow(127i64))
+  println(narrow(-128i64))
+  println(as_float(narrow(127i64)))
+  println(update(0u8, 255i64))
+  box = Box.new()
+  println(box.number)
+  box.set(3i8)
+  println(box.get())
+  assign(box, 4i16)
+  println(box.number)
+  println(convert(123i32))
+  println(convert(1.5f32))
+end
+
+class Box
   var number: f32 = 2i8
   def set(value: i16)
     @number = value
@@ -1362,25 +1555,9 @@ end
 def as_float(value: f32) -> f32
   value
 end
-var number: i16 = 1i8
-number = 255u8
-println(number)
-println(widen(255u8))
-println(narrow(127i64))
-println(narrow(-128i64))
-println(as_float(narrow(127i64)))
-println(update(0u8, 255i64))
-box = Box.new()
-println(box.number)
-box.set(3i8)
-println(box.get())
-assign(box, 4i16)
-println(box.number)
 def convert(value) -> f64
   value
 end
-println(convert(123i32))
-println(convert(1.5f32))
 "#,
     )
     .unwrap();
@@ -1402,16 +1579,16 @@ fn numeric_coercions_reject_unsafe_static_types() {
     let dir = TestDir::new();
     let source = dir.path("static_numeric_errors.bls");
     for program in [
-        "x: i8 = 1i16",
-        "x: u8 = 1i8",
-        "x: i8 = 1u8",
-        "x: f32 = 1i32",
-        "x: f32 = 1u32",
-        "x: f64 = 1i64",
-        "x: f64 = 1u64",
-        "x: f32 = 1f64",
-        "x: i64 = 1f32",
-        "class A\n x: f32 = 1i32\nend",
+        "def main()\n  x: i8 = 1i16\n  return\nend\n",
+        "def main()\n  x: u8 = 1i8\n  return\nend\n",
+        "def main()\n  x: i8 = 1u8\n  return\nend\n",
+        "def main()\n  x: f32 = 1i32\n  return\nend\n",
+        "def main()\n  x: f32 = 1u32\n  return\nend\n",
+        "def main()\n  x: f64 = 1i64\n  return\nend\n",
+        "def main()\n  x: f64 = 1u64\n  return\nend\n",
+        "def main()\n  x: f32 = 1f64\n  return\nend\n",
+        "def main()\n  x: i64 = 1f32\n  return\nend\n",
+        "def main()\nend\n\nclass A\n x: f32 = 1i32\nend\n",
     ] {
         fs::write(&source, program).unwrap();
         let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
@@ -1435,7 +1612,7 @@ fn numeric_coercions_from_any_reject_range_and_precision_loss() {
         ("f32", "1f64", "f64"),
         ("i32", "1f32", "f32"),
     ] {
-        let program = format!("def convert(value) -> {target}\n value\nend\nconvert({value})");
+        let program = format!("def main()\n  convert({value})\n  return\nend\n\ndef convert(value) -> {target}\n value\nend\n");
         fs::write(&source, &program).unwrap();
         assert_success(&compiler().arg(&source).output().unwrap());
         let output = Command::new(dir.path("dynamic_numeric_errors"))
@@ -1453,31 +1630,47 @@ fn arithmetic_precedence_grouping_and_result_types() {
     let source = dir.path("arithmetic.bls");
     fs::write(
         &source,
-        r#"println(2 + 3 * 4)
-println((2 + 3) * 4)
-println((
-  1
-  + 2
-) * 3)
-println(20 - 6 - 3)
-println(2 ** 3 ** 2)
-println(-2 ** 2)
-println((-2) ** 2)
-println(2 ** -2)
-println(--3)
-println(+3)
-println(7 / 2)
-println(3f32 / 2i8)
-println(3i8 / 2f64)
-println(3f32 * 2f32)
-println(3f64 - 2f32)
-println(-7 // 3)
-println(7 // -3)
-println(-7 // -3)
-println(-7 % 3)
-println(7 % -3)
-println(-7 % -3)
-println((1 + 2).to_s())
+        r#"def main()
+  println(2 + 3 * 4)
+  println((2 + 3) * 4)
+  println((
+    1
+    + 2
+  ) * 3)
+  println(20 - 6 - 3)
+  println(2 ** 3 ** 2)
+  println(-2 ** 2)
+  println((-2) ** 2)
+  println(2 ** -2)
+  println(--3)
+  println(+3)
+  println(7 / 2)
+  println(3f32 / 2i8)
+  println(3i8 / 2f64)
+  println(3f32 * 2f32)
+  println(3f64 - 2f32)
+  println(-7 // 3)
+  println(7 // -3)
+  println(-7 // -3)
+  println(-7 % 3)
+  println(7 % -3)
+  println(-7 % -3)
+  println((1 + 2).to_s())
+  println(get_left() + get_right())
+  println(signed())
+  println(unsigned())
+  println(mixed())
+  println(f32_result())
+  println(f64_result())
+  println(power_result())
+  println(quotient_result())
+  println(add(1u8, 2i16))
+  println(add(2f32, 3i64))
+  println(127i8 + 1i16)
+  println(4294967295u32 + 1u64)
+  println(-128i8 % -1i8)
+end
+
 def get_left()
   println('left')
   2
@@ -1486,7 +1679,6 @@ def get_right()
   println('right')
   3
 end
-println(get_left() + get_right())
 def signed() -> i16
   1i8 + 2i16
 end
@@ -1508,21 +1700,9 @@ end
 def quotient_result() -> f64
   3i8 / 2i8
 end
-println(signed())
-println(unsigned())
-println(mixed())
-println(f32_result())
-println(f64_result())
-println(power_result())
-println(quotient_result())
 def add(a, b)
   a + b
 end
-println(add(1u8, 2i16))
-println(add(2f32, 3i64))
-println(127i8 + 1i16)
-println(4294967295u32 + 1u64)
-println(-128i8 % -1i8)
 "#,
     )
     .unwrap();
@@ -1544,20 +1724,20 @@ fn arithmetic_rejects_invalid_known_types() {
     let dir = TestDir::new();
     let source = dir.path("arithmetic_static_errors.bls");
     for program in [
-        "println('a' + 'b')",
-        "println(true * 2)",
-        "println(-false)",
-        "println(1.0 // 2)",
-        "println(1 % 2.0)",
-        "println(1i8 + 1u8)",
-        "println(1u16 - 1i8)",
-        "println(1i64 * 1u64)",
-        "println(1i8 / 1u8)",
-        "println(1i8 ** 1u8)",
-        "def f(x)\n x + 'bad'\nend",
-        "def f(x)\n x % 1f32\nend",
-        "value: i8 = 1i8 + 1i16",
-        "value: f32 = 1i8 ** 2i8",
+        "def main()\n  println('a' + 'b')\nend\n",
+        "def main()\n  println(true * 2)\nend\n",
+        "def main()\n  println(-false)\nend\n",
+        "def main()\n  println(1.0 // 2)\nend\n",
+        "def main()\n  println(1 % 2.0)\nend\n",
+        "def main()\n  println(1i8 + 1u8)\nend\n",
+        "def main()\n  println(1u16 - 1i8)\nend\n",
+        "def main()\n  println(1i64 * 1u64)\nend\n",
+        "def main()\n  println(1i8 / 1u8)\nend\n",
+        "def main()\n  println(1i8 ** 1u8)\nend\n",
+        "def main()\nend\n\ndef f(x)\n x + 'bad'\nend\n",
+        "def main()\nend\n\ndef f(x)\n x % 1f32\nend\n",
+        "def main()\n  value: i8 = 1i8 + 1i16\n  return\nend\n",
+        "def main()\n  value: f32 = 1i8 ** 2i8\n  return\nend\n",
     ] {
         fs::write(&source, program).unwrap();
         let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
@@ -1589,7 +1769,7 @@ fn arithmetic_checks_dynamic_types_overflow_and_zero_divisors() {
         ("power(-1, 0.5)", "exponentiation"),
     ] {
         let program = format!(
-            "def f(a,b)\n a+b\nend\ndef neg(a)\n -a\nend\ndef product(a,b)\n a*b\nend\ndef quotient(a,b)\n a/b\nend\ndef floor(a,b)\n a//b\nend\ndef modulo(a,b)\n a%b\nend\ndef power(a,b)\n a**b\nend\n{expression}"
+            "def main()\n  {expression}\n  return\nend\n\ndef f(a,b)\n a+b\nend\ndef neg(a)\n -a\nend\ndef product(a,b)\n a*b\nend\ndef quotient(a,b)\n a/b\nend\ndef floor(a,b)\n a//b\nend\ndef modulo(a,b)\n a%b\nend\ndef power(a,b)\n a**b\nend\n"
         );
         fs::write(&source, program).unwrap();
         assert_success(&compiler().arg(&source).output().unwrap());
@@ -1611,51 +1791,54 @@ fn explicit_numeric_casts_convert_and_compose() {
     let source = dir.path("numeric_casts.bls");
     fs::write(
         &source,
-        r#"i8 = 8
-println((i8) + 1)
-println(127i16 as i8)
-println(-128.9 as i8)
-println(255.9 as u8)
-println(-0.9 as u8)
-println(1.5 as f32)
-println(16777217i32 as f32)
-println(9007199254740993u64 as f64)
-println(-9223372036854775808.0 as i64)
-println(9223372036854774784.0 as i64)
-println(18446744073709549568.0 as u64)
-println(3.4028234663852886e38 as f32)
-println(1.5 + 2.6 as i8)
-println((1.5 + 2.6) as i8)
-println(2 ** 3 as i8)
-println(2 ** (3 as i8))
-println((3.75 as i8 as f64).to_s())
+        r#"def main()
+  i8 = 8
+  println((i8) + 1)
+  println(127i16 as i8)
+  println(-128.9 as i8)
+  println(255.9 as u8)
+  println(-0.9 as u8)
+  println(1.5 as f32)
+  println(16777217i32 as f32)
+  println(9007199254740993u64 as f64)
+  println(-9223372036854775808.0 as i64)
+  println(9223372036854774784.0 as i64)
+  println(18446744073709549568.0 as u64)
+  println(3.4028234663852886e38 as f32)
+  println(1.5 + 2.6 as i8)
+  println((1.5 + 2.6) as i8)
+  println(2 ** 3 as i8)
+  println(2 ** (3 as i8))
+  println((3.75 as i8 as f64).to_s())
+  println(convert(12.9))
+  println(effect() as i16)
+  a: i8 = 1u64 as i8
+  b: i16 = 1u64 as i16
+  c: i32 = 1u64 as i32
+  d: i64 = 1u64 as i64
+  e: u8 = 1i64 as u8
+  f: u16 = 1i64 as u16
+  g: u32 = 1i64 as u32
+  h: u64 = 1i64 as u64
+  i: f32 = 1i64 as f32
+  j: f64 = 1i64 as f64
+  consume(a, b, c, d, e, f, g, h, i, j)
+  println(1e308 * 1e308 as f64)
+  println(((1e308 * 1e308) as f32).to_s())
+  var infinity = 1e308 * 1e308
+  println((infinity - infinity) as f32)
+end
+
 def convert(value) -> i8
   value as i8
 end
-println(convert(12.9))
 def effect()
   println('once')
   12.9
 end
-println(effect() as i16)
 def consume(a, b, c, d, e, f, g, h, i, j)
   null
 end
-a: i8 = 1u64 as i8
-b: i16 = 1u64 as i16
-c: i32 = 1u64 as i32
-d: i64 = 1u64 as i64
-e: u8 = 1i64 as u8
-f: u16 = 1i64 as u16
-g: u32 = 1i64 as u32
-h: u64 = 1i64 as u64
-i: f32 = 1i64 as f32
-j: f64 = 1i64 as f64
-consume(a, b, c, d, e, f, g, h, i, j)
-println(1e308 * 1e308 as f64)
-println(((1e308 * 1e308) as f32).to_s())
-var infinity = 1e308 * 1e308
-println((infinity - infinity) as f32)
 "#,
     )
     .unwrap();
@@ -1677,14 +1860,14 @@ fn explicit_numeric_casts_reject_invalid_types() {
     let dir = TestDir::new();
     let source = dir.path("numeric_cast_type_errors.bls");
     for program in [
-        "println('hello' as i8)",
-        "println(true as i8)",
-        "println(null as i8)",
-        "println(1 as string)",
-        "println(1 as any)",
-        "println(1 as Missing)",
-        "class A\nend\nprintln(A.new() as i8)",
-        "println(1 as)",
+        "def main()\n  println('hello' as i8)\nend\n",
+        "def main()\n  println(true as i8)\nend\n",
+        "def main()\n  println(null as i8)\nend\n",
+        "def main()\n  println(1 as string)\nend\n",
+        "def main()\n  println(1 as any)\nend\n",
+        "def main()\n  println(1 as Missing)\nend\n",
+        "def main()\n  println(A.new() as i8)\nend\n\nclass A\nend\n",
+        "def main()\n  println(1 as)\nend\n",
     ] {
         fs::write(&source, program).unwrap();
         let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
@@ -1711,7 +1894,9 @@ fn explicit_numeric_casts_check_runtime_ranges() {
         ("((1e308 * 1e308) - (1e308 * 1e308)) as i64", "out of range"),
         ("convert('bad')", "expected numeric"),
     ] {
-        let program = format!("def convert(value)\n value as i8\nend\n{expression}");
+        let program = format!(
+            "def main()\n  {expression}\n  return\nend\n\ndef convert(value)\n value as i8\nend\n"
+        );
         fs::write(&source, program).unwrap();
         assert_success(&compiler().arg(&source).output().unwrap());
         let output = Command::new(dir.path("numeric_cast_range_errors"))
@@ -1732,7 +1917,7 @@ fn null_is_a_literal_and_nil_is_an_identifier() {
     let source = dir.path("null.bls");
     fs::write(
         &source,
-        "nil = 'ordinary identifier'\nprintln(nil)\nprintln(null)\n",
+        "def main()\n  nil = 'ordinary identifier'\n  println(nil)\n  println(null)\nend\n",
     )
     .unwrap();
     let output = compiler().arg(&source).output().unwrap();
@@ -1746,18 +1931,21 @@ fn compiles_and_runs_bool_literals() {
     let source = dir.path("booleans.bls");
     fs::write(
         &source,
-        r#"println(true)
-println(false)
-println(true.to_s())
-println(false.to_s())
-var enabled = true
-enabled = false
-println(enabled)
-println('values: '.concat(true, ',', false))
+        r#"def main()
+  println(true)
+  println(false)
+  println(true.to_s())
+  println(false.to_s())
+  var enabled = true
+  enabled = false
+  println(enabled)
+  println('values: '.concat(true, ',', false))
+  println(Switch.new().enabled)
+end
+
 class Switch
   var enabled = true
 end
-println(Switch.new().enabled)
 "#,
     )
     .unwrap();
@@ -1781,38 +1969,41 @@ fn compiles_and_runs_floats_and_grouped_method_calls() {
     let source = dir.path("floats.bls");
     fs::write(
         &source,
-        r#"println(1.)
-println(-0.0)
-println(12.5)
-println(1e3)
-println(1E-2)
-println(1e20)
-println(1f32)
-println(1__2.3__4_)
-println(1.2e__3_f64)
-println(16_777_217f32)
-println(16_777_217f64)
-println(1e-9999)
-println(1e-9999f32)
-println(-1e-9999)
-println((1).to_s())
-println(1i8.to_s())
-println(1.0.to_s())
-println(1f32.to_s())
-println(1..to_s())
-var value = 1.0
-saved = value
-value = -3.25f32
-println(value.to_s())
-println('values: '.concat(saved, ',', value, ',', 2))
-value = 'changed'
-println(saved)
-value = 7
-println(value.to_s())
-value = 2.5
-println(value.to_s())
-var unused = 3.4028235e38f32
-unused = 1.7976931348623157e308
+        r#"def main()
+  println(1.)
+  println(-0.0)
+  println(12.5)
+  println(1e3)
+  println(1E-2)
+  println(1e20)
+  println(1f32)
+  println(1__2.3__4_)
+  println(1.2e__3_f64)
+  println(16_777_217f32)
+  println(16_777_217f64)
+  println(1e-9999)
+  println(1e-9999f32)
+  println(-1e-9999)
+  println((1).to_s())
+  println(1i8.to_s())
+  println(1.0.to_s())
+  println(1f32.to_s())
+  println(1..to_s())
+  var value = 1.0
+  saved = value
+  value = -3.25f32
+  println(value.to_s())
+  println('values: '.concat(saved, ',', value, ',', 2))
+  value = 'changed'
+  println(saved)
+  value = 7
+  println(value.to_s())
+  value = 2.5
+  println(value.to_s())
+  var unused = 3.4028235e38f32
+  unused = 1.7976931348623157e308
+  return
+end
 "#,
     )
     .unwrap();
@@ -1845,20 +2036,29 @@ fn rejects_invalid_floats_before_rustc() {
     let dir = TestDir::new();
     let source = dir.path("invalid_float.bls");
     for (program, expected) in [
-        ("println(1.to_s())", "use parentheses"),
+        ("def main()\n  println(1.to_s())\nend\n", "use parentheses"),
         (
-            "println(1e+_)",
+            "def main()\n  println(1e+_)\nend\n",
             "expected digits in floating-point exponent",
         ),
-        ("println(1e9999)", "outside the range of f64"),
-        ("println(1e39f32)", "outside the range of f32"),
-        ("println(1.0f16)", "unsupported floating-point suffix"),
+        (
+            "def main()\n  println(1e9999)\nend\n",
+            "outside the range of f64",
+        ),
+        (
+            "def main()\n  println(1e39f32)\nend\n",
+            "outside the range of f32",
+        ),
+        (
+            "def main()\n  println(1.0f16)\nend\n",
+            "unsupported floating-point suffix",
+        ),
     ] {
         fs::write(&source, program).unwrap();
         let output = compiler().arg(&source).output().unwrap();
         assert!(!output.status.success(), "{program}");
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains("invalid_float.bls:1:"), "{stderr}");
+        assert!(stderr.contains("invalid_float.bls:2:"), "{stderr}");
         assert!(stderr.contains(expected), "{stderr}");
         assert!(!dir.path("invalid_float").exists());
     }
@@ -1870,29 +2070,32 @@ fn compiles_and_runs_string_and_integer_methods() {
     let source = dir.path("methods.bls");
     fs::write(
         &source,
-        r#"        var original = 'hello'
-alias = original
-var result = original.concat(', ', '世界', ' ', 42, -5, '!')
-println(result)
-println(original)
-println(alias)
-println('empty'.concat())
-println(''.concat('', 0, ''))
-println('x'.concat('y'.concat('z', 1), (-2).to_s(),))
-println('x'.concat(
-    "\n", # control characters and a UTF-8 argument
-    '😀', "\0", 9_223_372_036_854_775_807
-))
-println('chain'.concat().concat(7))
-println((123).to_s().concat('!', 0))
-println((-9_223_372_036_854_775_808).to_s())
-original = original.concat(original)
-println(original)
-println(alias)
-saved = result
-result = 99
-println(saved.concat(result))
-'discarded'.concat(' value')
+        r#"def main()
+          var original = 'hello'
+  alias = original
+  var result = original.concat(', ', '世界', ' ', 42, -5, '!')
+  println(result)
+  println(original)
+  println(alias)
+  println('empty'.concat())
+  println(''.concat('', 0, ''))
+  println('x'.concat('y'.concat('z', 1), (-2).to_s(),))
+  println('x'.concat(
+      "\n", # control characters and a UTF-8 argument
+      '😀', "\0", 9_223_372_036_854_775_807
+  ))
+  println('chain'.concat().concat(7))
+  println((123).to_s().concat('!', 0))
+  println((-9_223_372_036_854_775_808).to_s())
+  original = original.concat(original)
+  println(original)
+  println(alias)
+  saved = result
+  result = 99
+  println(saved.concat(result))
+  'discarded'.concat(' value')
+  return
+end
 "#,
     )
     .unwrap();
@@ -1918,16 +2121,19 @@ fn reports_invalid_method_calls_before_rustc() {
     let source = dir.path("methods.bls");
     for (program, expected) in [
         (
-            "println((1).concat('x'))",
+            "def main()\n  println((1).concat('x'))\nend\n",
             "undefined method 'concat' for integer",
         ),
         (
-            "println('x'.missing())",
+            "def main()\n  println('x'.missing())\nend\n",
             "undefined method 'missing' for string",
         ),
-        ("println((1).to_s(1))", "takes no arguments"),
         (
-            "println('x'.concat(unknown))",
+            "def main()\n  println((1).to_s(1))\nend\n",
+            "takes no arguments",
+        ),
+        (
+            "def main()\n  println('x'.concat(unknown))\nend\n",
             "undefined variable 'unknown'",
         ),
     ] {
@@ -1935,7 +2141,7 @@ fn reports_invalid_method_calls_before_rustc() {
         let output = compiler().arg(&source).output().unwrap();
         assert!(!output.status.success(), "{program}");
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains("methods.bls:1:"), "{stderr}");
+        assert!(stderr.contains("methods.bls:2:"), "{stderr}");
         assert!(stderr.contains(expected), "{stderr}");
         assert!(!dir.path("methods").exists());
     }
@@ -1946,20 +2152,38 @@ fn rejects_invalid_numbers_and_undefined_variables_before_rustc() {
     let dir = TestDir::new();
     let source = dir.path("invalid.bls");
     for (program, expected) in [
-        ("println(1__2)", "underscores must appear singly"),
-        ("println(9223372036854775808)", "64-bit signed range"),
-        ("println(-9223372036854775809)", "64-bit signed range"),
-        ("println(18446744073709551616u)", "64-bit unsigned range"),
-        ("println(128i8)", "range of i8"),
-        ("println(-0u)", "cannot be negative"),
-        ("println(1i128)", "unsupported integer suffix"),
-        ("x = missing", "undefined variable 'missing'"),
+        (
+            "def main()\n  println(1__2)\nend\n",
+            "underscores must appear singly",
+        ),
+        (
+            "def main()\n  println(9223372036854775808)\nend\n",
+            "64-bit signed range",
+        ),
+        (
+            "def main()\n  println(-9223372036854775809)\nend\n",
+            "64-bit signed range",
+        ),
+        (
+            "def main()\n  println(18446744073709551616u)\nend\n",
+            "64-bit unsigned range",
+        ),
+        ("def main()\n  println(128i8)\nend\n", "range of i8"),
+        ("def main()\n  println(-0u)\nend\n", "cannot be negative"),
+        (
+            "def main()\n  println(1i128)\nend\n",
+            "unsupported integer suffix",
+        ),
+        (
+            "def main()\n  x = missing\n  return\nend\n",
+            "undefined variable 'missing'",
+        ),
     ] {
         fs::write(&source, program).unwrap();
         let output = compiler().arg(&source).output().unwrap();
         assert!(!output.status.success(), "{program}");
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains("invalid.bls:1:"), "{stderr}");
+        assert!(stderr.contains("invalid.bls:2:"), "{stderr}");
         assert!(stderr.contains(expected), "{stderr}");
         assert!(!dir.path("invalid").exists());
     }
@@ -1974,10 +2198,10 @@ fn emits_rust_and_accepts_explicit_output() {
 
     let generated = compiler().arg("--emit-rust").arg(&source).output().unwrap();
     assert_success(&generated);
-    assert_eq!(
-        String::from_utf8(generated.stdout).unwrap(),
-        "fn main() {\n    println!(\"{}\", String::from(\"Hello world!\"));\n}\n"
-    );
+    let generated = String::from_utf8(generated.stdout).unwrap();
+    assert!(generated.contains("fn _bloodstone_function_main() -> BloodstoneValue"));
+    assert!(generated.contains("println!(\"{}\", String::from(\"Hello world!\"));"));
+    assert!(generated.ends_with("fn main() {\n    let _ = _bloodstone_function_main();\n}\n"));
     assert!(!dir.path("example").exists());
     let output = compiler()
         .arg("-o")
@@ -1993,7 +2217,7 @@ fn emits_rust_and_accepts_explicit_output() {
 fn reports_source_and_command_line_errors() {
     let dir = TestDir::new();
     let source = dir.path("broken.bls");
-    fs::write(&source, "\nprintln(\"\\xff\")").unwrap();
+    fs::write(&source, "def main()\n  println(\"\\xff\")\nend\n").unwrap();
     let output = compiler().arg(&source).output().unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -2001,7 +2225,7 @@ fn reports_source_and_command_line_errors() {
     assert!(stderr.contains("not valid UTF-8"), "{stderr}");
     assert!(!dir.path("broken").exists());
 
-    fs::write(&source, "println('safe')").unwrap();
+    fs::write(&source, "def main()\n  println('safe')\nend\n").unwrap();
     let output = compiler()
         .arg("-o")
         .arg(&source)
@@ -2009,7 +2233,10 @@ fn reports_source_and_command_line_errors() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert_eq!(fs::read_to_string(&source).unwrap(), "println('safe')");
+    assert_eq!(
+        fs::read_to_string(&source).unwrap(),
+        "def main()\n  println('safe')\nend\n"
+    );
 
     #[cfg(unix)]
     {
@@ -2022,7 +2249,10 @@ fn reports_source_and_command_line_errors() {
             .output()
             .unwrap();
         assert!(!output.status.success());
-        assert_eq!(fs::read_to_string(&source).unwrap(), "println('safe')");
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            "def main()\n  println('safe')\nend\n"
+        );
     }
 
     fs::write(&source, [0xff]).unwrap();
@@ -2030,7 +2260,7 @@ fn reports_source_and_command_line_errors() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot read"));
 
-    fs::write(&source, "println('safe')").unwrap();
+    fs::write(&source, "def main()\n  println('safe')\nend\n").unwrap();
     let output = compiler()
         .env("PATH", &dir.0)
         .arg(&source)

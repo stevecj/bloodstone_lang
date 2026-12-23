@@ -1,2 +1,4 @@
-ver = 1
-println('Hello from hello_ver, version '.concat(ver))
+def main()
+  ver = 1
+  println('Hello from hello_ver, version '.concat(ver))
+end
