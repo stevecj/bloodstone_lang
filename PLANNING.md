@@ -86,6 +86,12 @@ Bloodstone paths should follow Rust's `crate`, `self`, `super`, and
 dependency-name concepts, with comparable visibility rules. A crate may
 contain handwritten Rust modules, generated Bloodstone modules, or both.
 
+Imports should use Rust-like `::` paths with `import` as the keyword.
+Standard-library paths should have a reserved `std::` root, while project
+paths should start at an explicit `crate::` root, with `self` and `super`
+available for relative paths. This keeps standard-library and project
+names unambiguous without relying on precedence or a leading-colon escape.
+
 A Bloodstone module should generate Rust module contents instead of
 necessarily generating a complete executable. A Rust crate root can
 include those contents alongside handwritten modules. An all-Bloodstone
