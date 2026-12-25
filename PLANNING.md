@@ -29,6 +29,23 @@ documented.
 Prefer immutable native and standard-library types. A mutable type's name
 should make its mutability obvious. The default string type is immutable.
 
+Use `_mut` as the suffix for native types with mutable counterparts. The
+unsuffixed type does not allow its member values to be replaced; the `_mut`
+type allows the replacements that make sense for that type, though some
+members may remain non-replaceable. This is shallow immutability: it does
+not determine whether referenced values can be mutated, and it is
+independent of whether a variable can be rebound. For programmer-defined
+classes, recommend the corresponding `Mut` suffix, such as `Point` and
+`PointMut`.
+
+Use `array` and `array_mut` for fixed-size collections, and `vect` and
+`vect_mut` for variable-size collections. In either pair, the unsuffixed
+type does not allow replacing elements; the `_mut` type allows element
+replacement. The fixed-size array's number of slots cannot change, while
+the vector's size may change through type-appropriate operations on its
+mutable form. Mutating a value stored in an element is separate from
+replacing that element.
+
 Variables will optionally have type definitions. Assigning a value to a
 typeless variable will automatically wrap it if it is not already wrapped;
 assigning a wrapped value to a typed variable will automatically unwrap it.
