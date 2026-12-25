@@ -94,9 +94,25 @@ warning where the possibility of a cycle cannot be excluded.
 
 ## Operators and member access
 
-Operators on programmer-defined types will be backed by methods. Their
-specification will be inspired by Ruby and/or Python, but remains
-undecided.
+Classes will have a virtual member named `$` for accessing their special
+namespace. It will be accessible as `Class.$` or as `$` within the class
+definition. Special methods will otherwise behave like ordinary methods:
+`self` and `super` retain their usual meaning, and unqualified member
+references resolve to ordinary members. Special members must always be
+accessed through `$`.
+
+Inheritance will treat `$` as part of a method's name. Special methods
+override only special methods, and ordinary methods override only ordinary
+methods. A parent special method must therefore be referenced explicitly
+through `$`, for example `super.$.to_s()`.
+
+A method may be registered in the special namespace by an alias such as
+`$.to_s = to_s`. Such namespace bindings are intended to be compile-time
+declarations, not runtime assignments.
+
+Operators on programmer-defined types will be backed by methods in the
+special namespace. The method names used for operator behavior and the
+details of their specification remain undecided.
 
 Methods may be allowed to override member reads and/or writes, similar to
 Ruby, though the syntax could differ. This is tentative: it may be omitted
