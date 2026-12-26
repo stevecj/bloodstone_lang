@@ -79,7 +79,8 @@ their values. A closure uses the `$context` in which it is created as its
 default `$context` argument. A closure retains a reference to `self` if
 `$context`, `self`, or `super` is referred to within the closure, and does
 not retain `self` otherwise. Explicitly passing `$context` overrides the
-default for that call.
+default for that call. Within a closure, member access must use `self` or
+an `@` prefix; an `@` access counts as a reference to `self`.
 
 ## Date and time
 

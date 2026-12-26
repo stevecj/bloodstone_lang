@@ -1762,6 +1762,12 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
                 output.push_str("    BloodstoneValue::Null\n");
             }
         }
+        Statement::Discard(value) => {
+            output.push_str(&format!("    let _ = {};\n", value.bloodstone_rust()));
+            if is_last {
+                output.push_str("    BloodstoneValue::Null\n");
+            }
+        }
         Statement::Expression(value) => {
             if is_last {
                 output.push_str(&format!("    {}\n", value.bloodstone_rust()));
@@ -1877,6 +1883,7 @@ pub(crate) enum Statement {
         annotation: Option<String>,
     },
     Print(Expression),
+    Discard(Expression),
     Expression(Expression),
     Return(Option<Expression>),
     Function {
@@ -2511,7 +2518,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse(mut self, executable: bool) -> Result<Vec<Statement>, Error> {
-        let mut statements = self.block(false)?;
+        let mut statements = self.block(false, false)?;
         if executable {
             let entrypoint = statements.iter_mut().find(
                 |statement| matches!(statement, Statement::Function { name, .. } if name == "main"),
@@ -2997,7 +3004,7 @@ impl<'a> Parser<'a> {
         Ok(statements)
     }
 
-    fn block(&mut self, in_function: bool) -> Result<Vec<Statement>, Error> {
+    fn block(&mut self, in_function: bool, braced: bool) -> Result<Vec<Statement>, Error> {
         let mut statements = Vec::new();
         loop {
             self.skip_space();
@@ -3007,13 +3014,21 @@ impl<'a> Parser<'a> {
             }
             if self.peek().is_none() {
                 return if in_function {
-                    Err(self.error("expected 'end' to close function"))
+                    Err(self.error(if braced {
+                        "expected '}' to close function"
+                    } else {
+                        "expected 'end' to close function"
+                    }))
                 } else {
                     Ok(statements)
                 };
             }
+            if braced && self.peek() == Some('}') {
+                self.advance();
+                return Ok(statements);
+            }
             if self.at_keyword("end") {
-                if !in_function {
+                if !in_function || braced {
                     return Err(self.error("unexpected 'end'"));
                 }
                 for _ in 0..3 {
@@ -3024,7 +3039,9 @@ impl<'a> Parser<'a> {
 
             statements.push(self.statement()?);
             self.skip_inline_space();
-            if !matches!(self.peek(), None | Some('\n' | ';')) {
+            if !matches!(self.peek(), None | Some('\n' | ';'))
+                && !(braced && self.peek() == Some('}'))
+            {
                 return Err(self.error("expected a newline or ';' after the statement"));
             }
         }
@@ -3176,12 +3193,20 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
             self.skip_inline_space();
-            let value = if matches!(self.peek(), None | Some('\n' | ';')) {
+            let value = if matches!(self.peek(), None | Some('\n' | ';' | '}')) {
                 None
             } else {
                 Some(self.expression()?)
             };
             return Ok(Statement::Return(value));
+        }
+        if self.source[self.offset..].starts_with("$_") {
+            self.advance();
+            self.advance();
+            self.skip_inline_space();
+            self.expect('=')?;
+            self.skip_space();
+            return Ok(Statement::Discard(self.expression()?));
         }
         if self.at_keyword("var") {
             for _ in 0..3 {
@@ -3861,7 +3886,7 @@ impl<'a> Parser<'a> {
         let has_parameters = if parenthesized {
             self.peek() != Some(')')
         } else {
-            !matches!(self.peek(), None | Some('\n' | ';' | '-'))
+            !matches!(self.peek(), None | Some('\n' | ';' | '-' | '{'))
         };
         if has_parameters {
             loop {
@@ -4014,7 +4039,10 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        if !matches!(self.peek(), Some('\n' | ';')) {
+        let braced = self.peek() == Some('{');
+        if braced {
+            self.advance();
+        } else if !matches!(self.peek(), Some('\n' | ';')) {
             return Err(self.error("expected a newline or ';' after function header"));
         }
         let count = parameters.len();
@@ -4026,7 +4054,7 @@ impl<'a> Parser<'a> {
             std::mem::replace(&mut self.mutable_variables, mutable_parameters);
         let outer_method_kind = self.current_method_kind.replace(method_kind);
         self.in_function = true;
-        let body = self.block(true)?;
+        let body = self.block(true, braced)?;
         self.in_function = false;
         self.current_method_kind = outer_method_kind;
         self.variables = outer_variables;

@@ -285,6 +285,10 @@ value, or `return` can be used explicitly.
 A bare `return`, an empty body, or a final `println` returns `null`, which
 prints as an empty line.
 
+Function and method bodies may alternatively use braces, including on one
+line, as in `def twice(x){ x * 2 }`. Assigning to `$_` evaluates the
+right-hand side and discards its value; `$_` cannot be read as a variable.
+
 ```ruby
 def greeting(name, count)
   'Hello '.concat(name, ' ', count)

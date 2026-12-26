@@ -3322,6 +3322,47 @@ fn emits_rust_and_accepts_explicit_output() {
 }
 
 #[test]
+fn braced_function_bodies_compile_and_run() {
+    let dir = TestDir::new();
+    let source = dir.path("braced.bls");
+    fs::write(
+        &source,
+        r#"def twice(x: i8) -> i8{ x * 2i8 }
+def lookup() -> map_fixed<string, i8>{ return {'x' => 5i8} }
+class Example
+  def value(){ 3i8 }
+end
+def main(){
+  println(twice(2i8))
+  println(Example.new().value())
+  println(lookup()['x'])
+}
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(run_program(&dir.path("braced")), b"4\n3\n5\n");
+
+    fs::write(&source, "def main(){ return\n").unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expected '}' to close function"));
+}
+
+#[test]
+fn discard_assignment_evaluates_its_value() {
+    let dir = TestDir::new();
+    let source = dir.path("discard.bls");
+    fs::write(
+        &source,
+        "def discarded() -> null { $_ = 42 }\ndef main()\n  $_ = println('evaluated')\n  println(discarded())\nend\n",
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(run_program(&dir.path("discard")), b"evaluated\n\n");
+}
+
+#[test]
 fn reports_source_and_command_line_errors() {
     let dir = TestDir::new();
     let source = dir.path("broken.bls");

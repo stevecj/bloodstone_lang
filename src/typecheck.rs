@@ -859,6 +859,10 @@ impl Checker {
                     self.expression(value, variables, class)?;
                     "null".into()
                 }
+                Statement::Discard(value) => {
+                    self.expression(value, variables, class)?;
+                    "null".into()
+                }
                 Statement::Expression(value) => self.expression(value, variables, class)?,
                 Statement::Return(value) => {
                     let actual = if let Some(value) = value {
