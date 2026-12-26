@@ -184,6 +184,7 @@ pub(super) fn evaluate(expression: &Expression) -> Result<Expression, String> {
         | Expression::Integer(_)
         | Expression::Float(_)
         | Expression::Bool(_)
+        | Expression::FunctionValue(_)
         | Expression::Null => Ok(expression.clone()),
         Expression::Array(values) => values
             .iter()

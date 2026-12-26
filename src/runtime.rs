@@ -19,6 +19,261 @@ enum BloodstoneValue {
     ClassRef(&'static str),
     Object(std::rc::Rc<std::cell::RefCell<BloodstoneObject>>),
     Keyword(&'static str, Box<BloodstoneValue>),
+    Function(std::rc::Rc<BloodstoneFunction>),
+    Context(std::rc::Rc<BloodstoneContext>),
+    Super(std::rc::Rc<BloodstoneContext>),
+}
+
+#[derive(Clone)]
+struct BloodstoneContext {
+    receiver: BloodstoneValue,
+    origin: Option<(&'static str, &'static str)>,
+    scope: Option<(&'static str, bool)>,
+}
+
+struct BloodstoneFunction {
+    target: BloodstoneFunctionTarget,
+    context: std::rc::Rc<BloodstoneContext>,
+}
+
+enum BloodstoneFunctionTarget {
+    Native(fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue),
+}
+
+#[allow(dead_code)]
+fn _bloodstone_method_value(
+    call: fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue,
+    context: std::rc::Rc<BloodstoneContext>,
+) -> BloodstoneValue {
+    BloodstoneValue::Function(std::rc::Rc::new(BloodstoneFunction {
+        target: BloodstoneFunctionTarget::Native(call),
+        context,
+    }))
+}
+
+fn _bloodstone_empty_context() -> std::rc::Rc<BloodstoneContext> {
+    std::rc::Rc::new(BloodstoneContext {
+        receiver: BloodstoneValue::Null,
+        origin: None,
+        scope: None,
+    })
+}
+
+fn _bloodstone_receiver_context(receiver: BloodstoneValue) -> std::rc::Rc<BloodstoneContext> {
+    std::rc::Rc::new(BloodstoneContext {
+        receiver,
+        origin: None,
+        scope: None,
+    })
+}
+
+fn _bloodstone_builtin_print(
+    _context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    if arguments
+        .iter()
+        .any(|value| matches!(value, BloodstoneValue::Keyword(..)))
+    {
+        eprintln!("bloodstone: println does not accept keyword arguments");
+        std::process::exit(1);
+    }
+    _bloodstone_arity("println", 1, arguments.len());
+    println!(
+        "{}",
+        arguments.into_iter().next().expect("arity checked").text()
+    );
+    BloodstoneValue::Null
+}
+
+macro_rules! bloodstone_builtin_method {
+    ($function:ident, $name:literal, $pattern:pat, $expected:literal) => {
+        fn $function(
+            context: std::rc::Rc<BloodstoneContext>,
+            arguments: Vec<BloodstoneValue>,
+        ) -> BloodstoneValue {
+            if matches!(&context.receiver, $pattern) {
+                _bloodstone_invoke(context.receiver.clone(), $name, arguments)
+            } else {
+                eprintln!(
+                    "bloodstone: expected {}, got {}",
+                    $expected,
+                    context.receiver.kind()
+                );
+                std::process::exit(1);
+            }
+        }
+    };
+}
+
+fn _bloodstone_builtin_concat(
+    context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    if arguments
+        .iter()
+        .any(|value| matches!(value, BloodstoneValue::Keyword(..)))
+    {
+        eprintln!("bloodstone: method 'concat' does not accept keyword arguments");
+        std::process::exit(1);
+    }
+    match &context.receiver {
+        BloodstoneValue::String(value) => {
+            BloodstoneValue::String(BloodstoneValue::String(value.clone()).concat(arguments))
+        }
+        other => {
+            eprintln!("bloodstone: expected string, got {}", other.kind());
+            std::process::exit(1);
+        }
+    }
+}
+
+bloodstone_builtin_method!(
+    _bloodstone_builtin_length,
+    "length",
+    BloodstoneValue::Array(_) | BloodstoneValue::Map(_),
+    "array or map"
+);
+bloodstone_builtin_method!(
+    _bloodstone_builtin_insert,
+    "insert",
+    BloodstoneValue::Map(_),
+    "map"
+);
+bloodstone_builtin_method!(
+    _bloodstone_builtin_remove,
+    "remove",
+    BloodstoneValue::Map(_),
+    "map"
+);
+bloodstone_builtin_method!(
+    _bloodstone_builtin_new,
+    "new",
+    BloodstoneValue::ClassRef(_),
+    "class"
+);
+
+fn _bloodstone_builtin_special(
+    context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+    name: &str,
+) -> BloodstoneValue {
+    if arguments
+        .iter()
+        .any(|value| matches!(value, BloodstoneValue::Keyword(..)))
+    {
+        eprintln!("bloodstone: method '{name}' does not accept keyword arguments");
+        std::process::exit(1);
+    }
+    _bloodstone_arity(name, 0, arguments.len());
+    let text = match &context.receiver {
+        BloodstoneValue::Object(object) => format!("#<{}>", object.borrow().class),
+        BloodstoneValue::ClassRef(class) => format!("#<Class:{class}>"),
+        value if name == "$str" => value.clone().text(),
+        value => value.clone().repr(),
+    };
+    BloodstoneValue::String(text)
+}
+
+fn _bloodstone_builtin_str(
+    context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    _bloodstone_builtin_special(context, arguments, "$str")
+}
+
+fn _bloodstone_builtin_repr(
+    context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    _bloodstone_builtin_special(context, arguments, "$repr")
+}
+
+fn _bloodstone_call_bound(
+    call: fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue,
+    mut context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    let mut remaining = Vec::new();
+    for argument in arguments {
+        match argument {
+            BloodstoneValue::Keyword("$context", value) => match *value {
+                BloodstoneValue::Context(value) => {
+                    context = std::rc::Rc::new(BloodstoneContext {
+                        receiver: value.receiver.clone(),
+                        origin: value.origin,
+                        scope: context.scope,
+                    });
+                }
+                other => {
+                    eprintln!("bloodstone: expected context, got {}", other.kind());
+                    std::process::exit(1);
+                }
+            },
+            value => remaining.push(value),
+        }
+    }
+    call(context, remaining)
+}
+
+fn _bloodstone_apply(
+    function: BloodstoneValue,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    match function {
+        BloodstoneValue::Function(function) => match &function.target {
+            BloodstoneFunctionTarget::Native(call) => {
+                _bloodstone_call_bound(*call, function.context.clone(), arguments)
+            }
+        },
+        other => {
+            eprintln!("bloodstone: {} is not callable", other.kind());
+            std::process::exit(1);
+        }
+    }
+}
+
+fn _bloodstone_context(
+    receiver: BloodstoneValue,
+    owner: &'static str,
+    kind: &'static str,
+) -> std::rc::Rc<BloodstoneContext> {
+    let scope = match &receiver {
+        BloodstoneValue::Object(object) => Some((object.borrow().class, false)),
+        BloodstoneValue::ClassRef(class) => Some((*class, true)),
+        _ => None,
+    };
+    let scope = scope.map(|(class, class_side)| {
+        let class = if kind == "mixin" {
+            _bloodstone_mixin_scope(class, class_side, owner)
+        } else {
+            owner
+        };
+        (class, class_side)
+    });
+    std::rc::Rc::new(BloodstoneContext {
+        receiver,
+        origin: Some((owner, kind)),
+        scope,
+    })
+}
+
+#[allow(dead_code)]
+fn _bloodstone_unbound_context(
+    class: &'static str,
+    owner: &'static str,
+    kind: &'static str,
+) -> std::rc::Rc<BloodstoneContext> {
+    let class = if kind == "mixin" {
+        _bloodstone_mixin_scope(class, false, owner)
+    } else {
+        owner
+    };
+    std::rc::Rc::new(BloodstoneContext {
+        receiver: BloodstoneValue::Null,
+        origin: None,
+        scope: Some((class, false)),
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,6 +424,7 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
         | ("f64", BloodstoneValue::F64(_)) => true,
         (name, BloodstoneValue::Object(object)) => _bloodstone_is_a(object.borrow().class, name),
         ("class", BloodstoneValue::ClassRef(_)) => true,
+        ("func", BloodstoneValue::Function(_)) => true,
         _ => false,
     };
     if matches {
@@ -624,6 +880,9 @@ impl BloodstoneValue {
             Self::ClassRef(_) => "class",
             Self::Object(object) => object.borrow().class,
             Self::Keyword(..) => unreachable!("keyword arguments are bound before use"),
+            Self::Function(_) => "func",
+            Self::Context(_) => "context",
+            Self::Super(_) => "super",
         }
     }
 
@@ -637,6 +896,9 @@ impl BloodstoneValue {
             Self::F32(_) | Self::F64(_) => "float",
             Self::ClassRef(_) => "class",
             Self::Object(value) => value.borrow().class,
+            Self::Function(_) => "func",
+            Self::Context(_) => "context",
+            Self::Super(_) => "super",
             _ => "integer",
         }
     }
@@ -689,6 +951,9 @@ impl BloodstoneValue {
                 }
             },
             Self::Keyword(..) => unreachable!("keyword arguments are bound before use"),
+            Self::Function(_) => "#<func>".into(),
+            Self::Context(_) => "#<context>".into(),
+            Self::Super(_) => "#<super>".into(),
         }
     }
 
@@ -740,6 +1005,9 @@ impl BloodstoneValue {
                 }
             },
             Self::Keyword(..) => unreachable!("keyword arguments are bound before use"),
+            Self::Function(_) => "#<func>".into(),
+            Self::Context(_) => "#<context>".into(),
+            Self::Super(_) => "#<super>".into(),
         }
     }
 
@@ -760,6 +1028,15 @@ impl BloodstoneValue {
 
     fn get_field(self, name: &str) -> Self {
         match self {
+            Self::Context(context) => match name {
+                "self" => context.receiver.clone(),
+                "super" if context.origin.is_some() => Self::Super(context),
+                "super" => Self::Null,
+                _ => {
+                    eprintln!("bloodstone: undefined context member '{name}'");
+                    std::process::exit(1);
+                }
+            },
             Self::ClassRef(class) => _bloodstone_get_class_field(class, name),
             Self::Object(object) => {
                 let object = object.borrow();
@@ -768,12 +1045,20 @@ impl BloodstoneValue {
                     .get(name)
                     .map(|field| field.value.clone())
                     .unwrap_or_else(|| {
-                        eprintln!("bloodstone: undefined member '{name}' for {}", object.class);
+                        eprintln!(
+                            "bloodstone: undefined member '{}' for {}",
+                            _bloodstone_display_method_name(name),
+                            object.class
+                        );
                         std::process::exit(1);
                     })
             }
             other => {
-                eprintln!("bloodstone: undefined member '{name}' for {}", other.kind());
+                eprintln!(
+                    "bloodstone: undefined member '{}' for {}",
+                    _bloodstone_display_method_name(name),
+                    other.kind()
+                );
                 std::process::exit(1);
             }
         }
@@ -781,6 +1066,10 @@ impl BloodstoneValue {
 
     fn set_field(self, name: &str, value: Self) -> Self {
         match self {
+            Self::Context(_) => {
+                eprintln!("bloodstone: context members are immutable");
+                std::process::exit(1);
+            }
             Self::ClassRef(class) => _bloodstone_set_class_field(class, name, value),
             Self::Object(object) => {
                 let mut object = object.borrow_mut();

@@ -122,6 +122,7 @@ fn literal_type(expression: &Expression) -> &'static str {
         Expression::Integer(value) => value.integer_type.suffix(),
         Expression::Float(value) => value.suffix,
         Expression::Bool(_) => "bool",
+        Expression::FunctionValue(_) => "func",
         Expression::Null | Expression::BuiltinPrint(_) => "null",
         _ => "any",
     }
@@ -205,6 +206,7 @@ impl Checker {
                 | "f32"
                 | "f64"
                 | "class"
+                | "func"
         ) || self.classes.contains_key(name)
         {
             Ok(())
@@ -304,9 +306,18 @@ impl Checker {
                 variadic: spec.variadic,
             })
             .collect();
-        let supplied = arguments.iter().map(|argument| match argument {
-            Expression::Keyword(name, value) => (Some(name.as_str()), value.as_ref()),
-            value => (None, value),
+        for argument in arguments {
+            if let Expression::Keyword(name, value) = argument {
+                if name == "$context" {
+                    let actual = self.expression(value, variables, class)?;
+                    self.compatible("context", &actual)?;
+                }
+            }
+        }
+        let supplied = arguments.iter().filter_map(|argument| match argument {
+            Expression::Keyword(name, _) if name == "$context" => None,
+            Expression::Keyword(name, value) => Some((Some(name.as_str()), value.as_ref())),
+            value => Some((None, value)),
         });
         if let Ok(bound) = arguments::bind(&specs, supplied) {
             for ((spec, expected), argument) in signature.parameters.iter().zip(bound.values) {
@@ -474,6 +485,47 @@ impl Checker {
             Expression::SelfRef => class.unwrap_or("any").to_owned(),
             Expression::ClassSelfRef => "class".into(),
             Expression::ClassRef(_) => "class".into(),
+            Expression::FunctionValue(_) => "func".into(),
+            Expression::ImplicitValue(owner, name, kind) => {
+                if *kind == MethodKind::Mixin {
+                    return Ok("any".into());
+                }
+                let info = self.classes.get(owner);
+                let ty = if matches!(kind, MethodKind::Class | MethodKind::Hierarchy) {
+                    info.and_then(|info| {
+                        info.class_fields
+                            .get(name)
+                            .or_else(|| info.hierarchy_fields.get(name))
+                            .cloned()
+                            .or_else(|| {
+                                (info.methods.contains_key(name)
+                                    || info.class_methods.contains_key(name)
+                                    || info.hierarchy_methods.contains_key(name))
+                                .then(|| "func".into())
+                            })
+                    })
+                } else {
+                    info.and_then(|info| {
+                        info.fields
+                            .get(name)
+                            .cloned()
+                            .or_else(|| info.methods.contains_key(name).then(|| "func".into()))
+                    })
+                };
+                ty.or_else(|| self.functions.contains_key(name).then(|| "func".into()))
+                    .unwrap_or_else(|| "any".into())
+            }
+            Expression::ContextValue => "context".into(),
+            Expression::Invoke(function, arguments) => {
+                let callable = self.expression(function, variables, class)?;
+                if callable != "func" && callable != "any" {
+                    return Err(self.error(format!("{callable} is not callable")));
+                }
+                for argument in arguments {
+                    self.expression(argument, variables, class)?;
+                }
+                "any".into()
+            }
             Expression::Construct(name, arguments) => {
                 if let Some(info) = self.classes.get(name) {
                     if let Some(init) = info.methods.get("init") {
@@ -495,11 +547,14 @@ impl Checker {
                 }
             }
             Expression::ImplicitCall(name, arguments) => {
+                let field = class
+                    .and_then(|class| self.classes.get(class))
+                    .is_some_and(|info| info.fields.contains_key(name));
                 let signature = class
                     .and_then(|name| self.classes.get(name))
                     .and_then(|info| info.methods.get(name))
                     .or_else(|| self.functions.get(name));
-                if class.is_some_and(|class| self.varying_method(class, name, false)) {
+                if field || class.is_some_and(|class| self.varying_method(class, name, false)) {
                     for argument in arguments {
                         self.expression(argument, variables, class)?;
                     }
@@ -512,6 +567,12 @@ impl Checker {
                 }
             }
             Expression::ImplicitClassCall(name, arguments) => {
+                let field = class
+                    .and_then(|class| self.classes.get(class))
+                    .is_some_and(|info| {
+                        info.class_fields.contains_key(name)
+                            || info.hierarchy_fields.contains_key(name)
+                    });
                 let signature = class
                     .and_then(|name| self.classes.get(name))
                     .and_then(|info| {
@@ -520,7 +581,7 @@ impl Checker {
                             .or_else(|| info.hierarchy_methods.get(name))
                     })
                     .or_else(|| self.functions.get(name));
-                if class.is_some_and(|class| self.varying_method(class, name, true)) {
+                if field || class.is_some_and(|class| self.varying_method(class, name, true)) {
                     for argument in arguments {
                         self.expression(argument, variables, class)?;
                     }
@@ -533,7 +594,7 @@ impl Checker {
                 }
             }
             Expression::SuperMethod(class, kind, name, arguments) => {
-                if *kind == MethodKind::Mixin {
+                if matches!(kind, MethodKind::Mixin | MethodKind::Function) {
                     for argument in arguments {
                         self.expression(argument, variables, None)?;
                     }
@@ -576,15 +637,25 @@ impl Checker {
                         info.class_fields
                             .get(name)
                             .or_else(|| info.hierarchy_fields.get(name))
+                            .cloned()
+                            .or_else(|| {
+                                (info.methods.contains_key(name)
+                                    || info.class_methods.contains_key(name)
+                                    || info.hierarchy_methods.contains_key(name))
+                                .then(|| "func".into())
+                            })
                     })
-                    .cloned()
                     .unwrap_or_else(|| "any".into())
                 } else {
                     let receiver = self.expression(receiver, variables, class)?;
                     self.classes
                         .get(&receiver)
-                        .and_then(|info| info.fields.get(name))
-                        .cloned()
+                        .and_then(|info| {
+                            info.fields
+                                .get(name)
+                                .cloned()
+                                .or_else(|| info.methods.contains_key(name).then(|| "func".into()))
+                        })
                         .unwrap_or_else(|| "any".into())
                 }
             }
@@ -632,7 +703,19 @@ impl Checker {
                 } else {
                     for argument in arguments {
                         self.expression(argument, variables, class)?;
+                        if let Expression::Keyword(name, value) = argument {
+                            if name == "$context" {
+                                let actual = self.expression(value, variables, class)?;
+                                self.compatible("context", &actual)?;
+                            }
+                        }
                     }
+                    let arguments: Vec<_> = arguments
+                        .iter()
+                        .filter(|argument| {
+                            !matches!(argument, Expression::Keyword(name, _) if name == "$context")
+                        })
+                        .collect();
                     if matches!(name.as_str(), "$str" | "$repr") {
                         if !arguments.is_empty() {
                             return Err(self.error(format!(
@@ -663,11 +746,11 @@ impl Checker {
                                 }
                                 self.compatible(
                                     key,
-                                    &self.expression(&arguments[0], variables, class)?,
+                                    &self.expression(arguments[0], variables, class)?,
                                 )?;
                                 self.compatible(
                                     value,
-                                    &self.expression(&arguments[1], variables, class)?,
+                                    &self.expression(arguments[1], variables, class)?,
                                 )?;
                                 "any".into()
                             }
@@ -680,7 +763,7 @@ impl Checker {
                                 }
                                 self.compatible(
                                     key,
-                                    &self.expression(&arguments[0], variables, class)?,
+                                    &self.expression(arguments[0], variables, class)?,
                                 )?;
                                 "any".into()
                             }
@@ -803,6 +886,9 @@ impl Checker {
                         _ => None,
                     };
                     let receiver_type = self.expression(receiver, variables, class)?;
+                    if receiver_type == "context" {
+                        return Err(self.error("context members are immutable"));
+                    }
                     let actual = self.expression(value, variables, class)?;
                     let expected = if let Some(class_name) = class_side.as_deref() {
                         self.classes.get(class_name).and_then(|info| {

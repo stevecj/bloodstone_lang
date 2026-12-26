@@ -175,9 +175,10 @@ Types are optional: write `name: type = value` for a variable or member,
 `argument: type` for a parameter, and `-> type` after a function's
 parameters for its return value. Supported types are `any`, `null`, `bool`,
 `string`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`,
-`f64`, `array<type>`, the map types described below, and programmer-defined
-class names. Numeric values convert automatically when the target can
-represent every value of the known source type exactly. For example, `i8`
+`f64`, `func`, `array<type>`, the map types described below, and
+programmer-defined class names. Numeric values convert automatically when
+the target can represent every value of the known source type exactly. For
+example, `i8`
 converts to `i16` or `f32`, but not to `u8`. `i32` converts to `f64` but
 not to `f32`. Only `any` or `null` accepts `null`.
 
@@ -309,10 +310,11 @@ methods, and constructors. An annotation such as
 parameter. Parameters after `*name`, or after a solitary `*`, are
 keyword-only and must have defaults.
 
-Defaults must be compile-time constants: literals, arrays and maps of
-constants, numeric operations, and numeric casts. Collection defaults
-are freshly constructed for each call. Argument unpacking at the call
-site and nested function definitions are not yet supported.
+Defaults must be compile-time constants: literals, function references,
+arrays and maps of constants, numeric operations, and numeric casts.
+Collection defaults are freshly constructed for each call. Argument
+unpacking at the call site and nested function definitions are not yet
+supported.
 
 ```ruby
 def show(label, *items: string, suffix = '!')
@@ -327,13 +329,41 @@ def main()
 end
 ```
 
+Functions are values of type `func`. They can be stored, passed, returned,
+and called through variables or other expressions. Built-ins such as
+`println` and methods such as `concat` can also be saved as function
+values. Calling a non-function is an error. The callable is evaluated
+before its arguments; arguments are evaluated in source order.
+
+```ruby
+def add_one(value)
+  value + 1
+end
+
+def apply(operation: func, value)
+  operation(value)
+end
+
+def main()
+  increment: func = add_one
+  println(apply(increment, 4))
+end
+```
+
+Every function receives an implicit `$context`. Its immutable `self` and
+`super` members are also available as the `self` and `super` keywords.
+An unbound function receives `null` for both. Calling a function with
+`$context = value` explicitly forwards an existing context for that call,
+overriding its default. Other identifiers beginning with `$` are reserved.
+There is currently no public constructor for contexts.
+
 Classes use `class` and `end`. Assignments in the class body declare
 immutable per-instance members and defaults. Prefix declarations with `var`
 to allow reassignment. Defaults must be string, numeric, boolean, or `null`
-literals, or arrays containing only such literals. These declarations are
-processed at compile time. The only other permitted class-body statements
-are method definitions, `include`
-directives, and `metaclass` blocks.
+literals, function references, or arrays of these values. These
+declarations are processed at compile time. The only other permitted
+class-body statements are method definitions, `include` directives, and
+`metaclass` blocks.
 
 ```ruby
 class Person
@@ -378,6 +408,37 @@ top-level function. `super.method()` starts method lookup at the parent of
 the class where the executing method was defined, while keeping the same
 receiver.
 
+Methods are function-valued members. Accessing `instance.method` returns
+a function bound to that instance, preserving the method's `super` lookup
+origin. Accessing an instance method as `ClassName.method` returns it
+unbound. Class-side method values are bound to their receiving class.
+Explicitly forwarding another `$context` changes both `self` and `super`
+for that invocation. Implicit member references are validated where the
+method is defined and use the forwarded receiver when called.
+
+```ruby
+class Runner
+  name = 'runner'
+  def run(callback: func)
+    callback($context = $context)
+  end
+end
+
+def describe()
+  self.name
+end
+
+def main()
+  runner = Runner.new()
+  bound_run = runner.run
+  println(bound_run(describe))
+end
+```
+
+Instance fields can also contain functions; reading one returns the stored
+value without automatically rebinding it. Saving a bound method in an
+instance that it references can create a reference cycle.
+
 Class-side methods and members are declared in a `metaclass` block or with
 `def class.name(...)` in the class body. In a `metaclass` block, bare
 method definitions are class-side methods, and `self.name = value` declares
@@ -411,6 +472,10 @@ same literal defaults and `var` mutability rules as class fields.
 Instance-side mixin fields are initialized for each new object; class-side
 mixin fields have separate storage for each class. A mixin field name that
 conflicts with a member already defined on the target class is an error.
+An instance field cannot share a name with an instance method. Different
+kinds of class-object members cannot share a name, including inherited
+names. Method overrides and mixin method precedence still apply. The
+constructor name `new` is reserved on the class object.
 
 Class definitions and their members are fixed; nested class definitions
 are not supported.

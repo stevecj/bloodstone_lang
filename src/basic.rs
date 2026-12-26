@@ -45,6 +45,7 @@ pub fn compile(source: &str) -> Result<String, Error> {
                 name,
                 body,
                 parameter_types,
+                parameter_specs,
                 return_type,
                 method_kind,
                 ..
@@ -57,6 +58,12 @@ pub fn compile(source: &str) -> Result<String, Error> {
                     body,
                     *method_kind,
                 );
+                emit_function_thunk(
+                    &mut output,
+                    &format!("_bloodstone_function_{name}"),
+                    name,
+                    parameter_specs,
+                );
             }
             Statement::Class(class) => {
                 for method in &class.methods {
@@ -64,6 +71,7 @@ pub fn compile(source: &str) -> Result<String, Error> {
                         name,
                         body,
                         parameter_types,
+                        parameter_specs,
                         return_type,
                         method_kind,
                         ..
@@ -77,6 +85,12 @@ pub fn compile(source: &str) -> Result<String, Error> {
                             body,
                             *method_kind,
                         );
+                        emit_function_thunk(
+                            &mut output,
+                            &method_rust_name(&class.name, *method_kind, name),
+                            name,
+                            parameter_specs,
+                        );
                     }
                 }
                 emit_constructor(&mut output, class, &classes, &mixins);
@@ -87,6 +101,7 @@ pub fn compile(source: &str) -> Result<String, Error> {
                         name,
                         body,
                         parameter_types,
+                        parameter_specs,
                         return_type,
                         ..
                     } = method
@@ -98,6 +113,12 @@ pub fn compile(source: &str) -> Result<String, Error> {
                             return_type.as_deref(),
                             body,
                             MethodKind::Mixin,
+                        );
+                        emit_function_thunk(
+                            &mut output,
+                            &method_rust_name(&mixin.name, MethodKind::Mixin, name),
+                            name,
+                            parameter_specs,
                         );
                     }
                 }
@@ -112,7 +133,7 @@ pub fn compile(source: &str) -> Result<String, Error> {
     {
         output.push_str("    _bloodstone_init_class_fields();\n");
     }
-    output.push_str("    let _ = _bloodstone_function_main();\n");
+    output.push_str("    let _ = _bloodstone_function_main(_bloodstone_empty_context());\n");
     output.push_str("}\n");
     Ok(output)
 }
@@ -136,6 +157,16 @@ fn method_rust_name(class: &str, kind: MethodKind, method: &str) -> String {
     )
 }
 
+fn context_kind(kind: MethodKind) -> &'static str {
+    match kind {
+        MethodKind::Function => "function",
+        MethodKind::Instance => "instance",
+        MethodKind::Class => "class",
+        MethodKind::Hierarchy => "hierarchy",
+        MethodKind::Mixin => "mixin",
+    }
+}
+
 fn accepts_arity(required: usize, variadic: bool, actual: usize) -> bool {
     actual == required || (variadic && actual > required)
 }
@@ -143,6 +174,7 @@ fn accepts_arity(required: usize, variadic: bool, actual: usize) -> bool {
 fn argument_names(arguments: &[Expression]) -> Vec<Option<String>> {
     arguments
         .iter()
+        .filter(|argument| !matches!(argument, Expression::Keyword(name, _) if name == "$context"))
         .map(|argument| match argument {
             Expression::Keyword(name, _) => Some(name.clone()),
             _ => None,
@@ -272,20 +304,14 @@ fn emit_function(
     parameter_types: &[Option<String>],
     return_type: Option<&str>,
     body: &[Statement],
-    method_kind: MethodKind,
+    _method_kind: MethodKind,
 ) {
     output.push_str(&format!(
         "#[allow(dead_code, non_snake_case, unreachable_code)]\nfn {name}("
     ));
-    if matches!(method_kind, MethodKind::Instance | MethodKind::Mixin) {
-        output.push_str("_bloodstone_self: BloodstoneValue");
-    } else if matches!(method_kind, MethodKind::Class | MethodKind::Hierarchy) {
-        output.push_str("_bloodstone_class_self: BloodstoneValue");
-    }
+    output.push_str("_bloodstone_context: std::rc::Rc<BloodstoneContext>");
     for (index, annotation) in parameter_types.iter().enumerate() {
-        if method_kind != MethodKind::Function || index > 0 {
-            output.push_str(", ");
-        }
+        output.push_str(", ");
         if annotation.as_deref().is_none_or(|ty| ty == "any")
             && body
                 .iter()
@@ -297,6 +323,8 @@ fn emit_function(
         }
     }
     output.push_str(") -> BloodstoneValue {\n");
+    output.push_str("    let _bloodstone_self = _bloodstone_context.receiver.clone();\n");
+    output.push_str("    let _bloodstone_class_self = _bloodstone_self.clone();\n");
     for (index, annotation) in parameter_types.iter().enumerate() {
         if let Some(annotation) = annotation.as_deref().filter(|ty| *ty != "any") {
             let mutable = if body
@@ -327,6 +355,16 @@ fn emit_function(
         ));
     }
     output.push_str("}\n");
+}
+
+fn emit_function_thunk(output: &mut String, function: &str, name: &str, specs: &[ParameterSpec]) {
+    output.push_str(&format!(
+        "#[allow(dead_code, unused_variables, non_snake_case)]\nfn {function}_thunk(_bloodstone_context: std::rc::Rc<BloodstoneContext>, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {{\n    let name = {name:?};\n"
+    ));
+    emit_argument_setup(output, specs);
+    output.push_str(&format!("    {function}(_bloodstone_context"));
+    emit_call_arguments(output, specs, true);
+    output.push_str(")\n}\n");
 }
 
 fn class_map(statements: &[Statement]) -> HashMap<String, &Class> {
@@ -367,6 +405,7 @@ fn is_builtin_type(name: &str) -> bool {
             | "f32"
             | "f64"
             | "class"
+            | "func"
     )
 }
 
@@ -737,12 +776,222 @@ fn emit_constructor(
     output.push_str("    instance\n}\n");
 }
 
+fn emit_member_lookup(
+    output: &mut String,
+    statements: &[Statement],
+    classes: &HashMap<String, &Class>,
+    mixins: &HashMap<String, &Mixin>,
+) {
+    output.push_str(
+        r#"
+#[allow(dead_code)]
+fn _bloodstone_get_member(receiver: BloodstoneValue, name: &str) -> BloodstoneValue {
+    if let BloodstoneValue::Super(context) = &receiver {
+        return _bloodstone_context_super_member(context.clone(), name);
+    }
+    if let BloodstoneValue::Object(object) = &receiver {
+        let object = object.borrow();
+        if let Some(field) = object.fields.get(name) {
+            return field.value.clone();
+        }
+        let class = object.class;
+        drop(object);
+        match (class, name) {
+"#,
+    );
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        let mut names = HashSet::new();
+        for entry in instance_method_chain(classes, mixins, class_name) {
+            if let Some(name) = method_name(entry.method) {
+                if names.insert(name) {
+                    output.push_str(&format!(
+                        "            ({class_name:?}, {name:?}) => return BloodstoneValue::Function(std::rc::Rc::new(BloodstoneFunction {{ target: BloodstoneFunctionTarget::Native({}_thunk), context: _bloodstone_context(receiver, {:?}, {:?}) }})),\n",
+                        method_rust_name(entry.owner, entry.kind, name),
+                        entry.owner,
+                        context_kind(entry.kind)
+                    ));
+                }
+            }
+        }
+    }
+    output.push_str(
+        r#"            _ => {}
+        }
+    }
+    if let BloodstoneValue::ClassRef(class) = &receiver {
+        if _bloodstone_class_field_slot(class, name).is_some() {
+            return _bloodstone_get_class_field(class, name);
+        }
+        match (*class, name) {
+"#,
+    );
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        let mut names = HashSet::new();
+        for entry in instance_method_chain(classes, mixins, class_name) {
+            if let Some(name) = method_name(entry.method) {
+                if names.insert(name) {
+                    output.push_str(&format!(
+                        "            ({class_name:?}, {name:?}) => return BloodstoneValue::Function(std::rc::Rc::new(BloodstoneFunction {{ target: BloodstoneFunctionTarget::Native({}_thunk), context: _bloodstone_unbound_context({class_name:?}, {:?}, {:?}) }})),\n",
+                        method_rust_name(entry.owner, entry.kind, name),
+                        entry.owner,
+                        context_kind(entry.kind)
+                    ));
+                }
+            }
+        }
+        for entry in class_side_method_chain(classes, mixins, class_name) {
+            if let Some(name) = method_name(entry.method) {
+                if names.insert(name) {
+                    output.push_str(&format!(
+                        "            ({class_name:?}, {name:?}) => return BloodstoneValue::Function(std::rc::Rc::new(BloodstoneFunction {{ target: BloodstoneFunctionTarget::Native({}_thunk), context: _bloodstone_context(receiver, {:?}, {:?}) }})),\n",
+                        method_rust_name(entry.owner, entry.kind, name),
+                        entry.owner,
+                        context_kind(entry.kind)
+                    ));
+                }
+            }
+        }
+    }
+    output.push_str(r#"            _ => {}
+        }
+    }
+    let call: Option<fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue> = match (&receiver, name) {
+        (BloodstoneValue::String(_), "concat") => Some(_bloodstone_builtin_concat),
+        (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "length") => Some(_bloodstone_builtin_length),
+        (BloodstoneValue::Map(_), "insert") => Some(_bloodstone_builtin_insert),
+        (BloodstoneValue::Map(_), "remove") => Some(_bloodstone_builtin_remove),
+        (BloodstoneValue::ClassRef(_), "new") => Some(_bloodstone_builtin_new),
+        (_, "$str") => Some(_bloodstone_builtin_str),
+        (_, "$repr") => Some(_bloodstone_builtin_repr),
+        _ => None,
+    };
+    if let Some(call) = call {
+        return BloodstoneValue::Function(std::rc::Rc::new(BloodstoneFunction {
+            target: BloodstoneFunctionTarget::Native(call), context: _bloodstone_receiver_context(receiver)
+        }));
+    }
+    receiver.get_field(name)
+}
+"#);
+    output.push_str(
+        "#[allow(dead_code)]\nfn _bloodstone_implicit_value(receiver: BloodstoneValue, owner: &str, class_side: bool, name: &str) -> BloodstoneValue {\n    match (owner, class_side, name) {\n",
+    );
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        for name in statements
+            .iter()
+            .filter_map(|statement| match statement {
+                Statement::Function { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .chain(std::iter::once("println"))
+        {
+            let instance_member = find_class_field(classes, class_name, name).is_some()
+                || find_class_method(classes, mixins, class_name, name).is_some();
+            let class_member = find_class_member(classes, class_name, name).is_some()
+                || find_hierarchy_member(classes, class_name, name).is_some()
+                || find_class_method(classes, mixins, class_name, name).is_some()
+                || find_class_side_method(classes, mixins, class_name, name).is_some();
+            for (class_side, exists) in [(false, instance_member), (true, class_member)] {
+                if !exists {
+                    output.push_str(&format!(
+                        "        ({class_name:?}, {class_side}, {name:?}) => _bloodstone_function_value({name:?}),\n"
+                    ));
+                }
+            }
+        }
+    }
+    output.push_str(r#"        _ => _bloodstone_get_member(receiver, name),
+    }
+}
+#[allow(dead_code)]
+fn _bloodstone_implicit_mixin_value(context: std::rc::Rc<BloodstoneContext>, name: &str) -> BloodstoneValue {
+    match context.scope {
+        Some((class, class_side)) => _bloodstone_implicit_value(context.receiver.clone(), class, class_side, name),
+        None => _bloodstone_get_member(context.receiver.clone(), name),
+    }
+}
+"#);
+    output.push_str("#[allow(dead_code)]\nfn _bloodstone_mixin_scope(class: &'static str, class_side: bool, mixin: &str) -> &'static str {\n    match (class, class_side, mixin) {\n");
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        for class_side in [false, true] {
+            let mut seen = HashSet::new();
+            for owner in class_chain(classes, class_name) {
+                let includes = if class_side {
+                    &owner.class_includes
+                } else {
+                    &owner.includes
+                };
+                for mixin in included_mixins(mixins, includes, &mut seen) {
+                    output.push_str(&format!(
+                        "        ({class_name:?}, {class_side}, {:?}) => {:?},\n",
+                        mixin.name, owner.name
+                    ));
+                }
+            }
+        }
+    }
+    output.push_str("        _ => class,\n    }\n}\n");
+    output.push_str("#[allow(dead_code)]\nfn _bloodstone_declared_member(class: &str, class_side: bool, name: &str) -> bool {\n    match (class, class_side, name) {\n");
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        for class_side in [false, true] {
+            let mut names = HashSet::new();
+            for owner in class_chain(classes, class_name) {
+                if class_side {
+                    names.extend(owner.class_fields.iter().map(|field| field.name.as_str()));
+                    names.extend(
+                        owner
+                            .hierarchy_fields
+                            .iter()
+                            .map(|field| field.name.as_str()),
+                    );
+                } else {
+                    names.extend(owner.fields.iter().map(|field| field.name.as_str()));
+                }
+            }
+            let methods: Vec<_> = if class_side {
+                class_side_method_chain(classes, mixins, class_name)
+                    .into_iter()
+                    .chain(instance_method_chain(classes, mixins, class_name))
+                    .collect()
+            } else {
+                instance_method_chain(classes, mixins, class_name)
+            };
+            names.extend(methods.iter().filter_map(|entry| method_name(entry.method)));
+            if class_side {
+                names.insert("new");
+            }
+            for name in names {
+                output.push_str(&format!(
+                    "        ({class_name:?}, {class_side}, {name:?}) => true,\n"
+                ));
+            }
+        }
+    }
+    output.push_str("        _ => false,\n    }\n}\n");
+}
+
 fn emit_dispatch(
     output: &mut String,
     statements: &[Statement],
     classes: &HashMap<String, &Class>,
     mixins: &HashMap<String, &Mixin>,
 ) {
+    emit_member_lookup(output, statements, classes, mixins);
     output.push_str("fn _bloodstone_is_a(actual: &str, expected: &str) -> bool {\n    match (actual, expected) {\n");
     for (name, _) in statements.iter().filter_map(|statement| match statement {
         Statement::Class(class) => Some((class.name.as_str(), class)),
@@ -753,19 +1002,21 @@ fn emit_dispatch(
         }
     }
     output.push_str("        _ => false,\n    }\n}\n");
+    output.push_str("#[allow(dead_code)]\nfn _bloodstone_function_value(name: &str) -> BloodstoneValue {\n    let call: fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue = match name {\n        \"println\" => _bloodstone_builtin_print,\n");
+    for statement in statements {
+        if let Statement::Function { name, .. } = statement {
+            output.push_str(&format!(
+                "        {name:?} => _bloodstone_function_{name}_thunk,\n"
+            ));
+        }
+    }
+    output.push_str("        _ => {\n            eprintln!(\"bloodstone: undefined function or member '{name}'\");\n            std::process::exit(1);\n        }\n    };\n    BloodstoneValue::Function(std::rc::Rc::new(BloodstoneFunction { target: BloodstoneFunctionTarget::Native(call), context: _bloodstone_empty_context() }))\n}\n");
     output.push_str("#[allow(dead_code, unused_variables)]\nfn _bloodstone_call_function(name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {\n    match name {\n");
     for statement in statements {
-        if let Statement::Function {
-            name,
-            parameter_specs,
-            ..
-        } = statement
-        {
-            output.push_str(&format!("        {name:?} => {{\n"));
-            emit_argument_setup(output, parameter_specs);
-            output.push_str(&format!("            _bloodstone_function_{name}("));
-            emit_call_arguments(output, parameter_specs, false);
-            output.push_str(")\n        }\n");
+        if let Statement::Function { name, .. } = statement {
+            output.push_str(&format!(
+                "        {name:?} => _bloodstone_call_bound(_bloodstone_function_{name}_thunk, _bloodstone_empty_context(), arguments),\n"
+            ));
         }
     }
     output.push_str("        _ => unreachable!(\"function checked at compile time\"),\n    }\n}\n");
@@ -804,12 +1055,33 @@ fn _bloodstone_min_arity(name: &str, expected: usize, actual: usize) {
         std::process::exit(1);
     }
 }
+#[allow(dead_code)]
+fn _bloodstone_context_super_member(context: std::rc::Rc<BloodstoneContext>, name: &str) -> BloodstoneValue {
+    match context.origin {
+        Some((owner, "instance")) => _bloodstone_super_member(context.receiver.clone(), owner, name),
+        Some((owner, "mixin")) => _bloodstone_mixin_super_member(context.receiver.clone(), owner, name),
+        Some((owner, kind @ ("class" | "hierarchy"))) => _bloodstone_super_class_member(context.receiver.clone(), owner, kind, name),
+        _ => {
+            eprintln!("bloodstone: super is not bound");
+            std::process::exit(1);
+        }
+    }
+}
 fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    if let BloodstoneValue::Super(context) = receiver {
+        return _bloodstone_apply(_bloodstone_context_super_member(context, name), arguments);
+    }
     if matches!(&receiver, BloodstoneValue::ClassRef(_)) {
         return _bloodstone_invoke_class(receiver, name, arguments);
     }
     if let BloodstoneValue::Object(object) = &receiver {
-        let class = object.borrow().class;
+        let object = object.borrow();
+        let field = object.fields.get(name).map(|field| field.value.clone());
+        let class = object.class;
+        drop(object);
+        if let Some(field) = field {
+            return _bloodstone_apply(field, arguments);
+        }
         match (class, name) {
 "#);
     for class_name in statements.iter().filter_map(|statement| match statement {
@@ -826,20 +1098,14 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
         }
         for name in method_names {
             if let Some(entry) = find_class_method(classes, mixins, class_name, name) {
-                let Statement::Function {
-                    parameter_specs, ..
-                } = entry.method
-                else {
-                    unreachable!();
-                };
                 output.push_str(&format!("            ({class_name:?}, {name:?}) => {{\n"));
-                emit_argument_setup(output, parameter_specs);
                 output.push_str(&format!(
-                    "                return {}(receiver",
-                    method_rust_name(entry.owner, entry.kind, name)
+                    "                return _bloodstone_call_bound({}_thunk, _bloodstone_context(receiver, {:?}, {:?}), arguments);\n",
+                    method_rust_name(entry.owner, entry.kind, name),
+                    entry.owner,
+                    context_kind(entry.kind)
                 ));
-                emit_call_arguments(output, parameter_specs, true);
-                output.push_str(");\n            }\n");
+                output.push_str("            }\n");
             }
         }
     }
@@ -909,8 +1175,27 @@ fn _bloodstone_invoke_class(receiver: BloodstoneValue, name: &str, arguments: Ve
         BloodstoneValue::ClassRef(class) => *class,
         _ => unreachable!("class method receiver must be a class reference"),
     };
+    if _bloodstone_class_field_slot(class, name).is_some() {
+        return _bloodstone_apply(_bloodstone_get_class_field(class, name), arguments);
+    }
     match (class, name) {
 "#);
+    for class_name in statements.iter().filter_map(|statement| match statement {
+        Statement::Class(class) => Some(class.name.as_str()),
+        _ => None,
+    }) {
+        let mut names = HashSet::new();
+        for entry in instance_method_chain(classes, mixins, class_name) {
+            if let Some(name) = method_name(entry.method) {
+                if names.insert(name) {
+                    output.push_str(&format!(
+                        "        ({class_name:?}, {name:?}) => return _bloodstone_call_bound({}_thunk, _bloodstone_empty_context(), arguments),\n",
+                        method_rust_name(entry.owner, entry.kind, name),
+                    ));
+                }
+            }
+        }
+    }
     for class_name in statements.iter().filter_map(|statement| match statement {
         Statement::Class(class) => Some(class.name.as_str()),
         _ => None,
@@ -925,20 +1210,14 @@ fn _bloodstone_invoke_class(receiver: BloodstoneValue, name: &str, arguments: Ve
         }
         for name in method_names {
             if let Some(entry) = find_class_side_method(classes, mixins, class_name, name) {
-                let Statement::Function {
-                    parameter_specs, ..
-                } = entry.method
-                else {
-                    unreachable!();
-                };
                 output.push_str(&format!("        ({class_name:?}, {name:?}) => {{\n"));
-                emit_argument_setup(output, parameter_specs);
                 output.push_str(&format!(
-                    "            return {}(receiver",
-                    method_rust_name(entry.owner, entry.kind, name)
+                    "            return _bloodstone_call_bound({}_thunk, _bloodstone_context(receiver, {:?}, {:?}), arguments);\n",
+                    method_rust_name(entry.owner, entry.kind, name),
+                    entry.owner,
+                    context_kind(entry.kind)
                 ));
-                emit_call_arguments(output, parameter_specs, true);
-                output.push_str(");\n        }\n");
+                output.push_str("        }\n");
             }
         }
     }
@@ -968,7 +1247,7 @@ fn _bloodstone_invoke_class(receiver: BloodstoneValue, name: &str, arguments: Ve
     );
     output.push_str(r#"
 #[allow(dead_code, unused_variables)]
-fn _bloodstone_super_invoke(receiver: BloodstoneValue, defined_class: &str, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+fn _bloodstone_super_member(receiver: BloodstoneValue, defined_class: &str, name: &str) -> BloodstoneValue {
     match (defined_class, name) {
 "#);
     for class in statements.iter().filter_map(|statement| match statement {
@@ -986,20 +1265,14 @@ fn _bloodstone_super_invoke(receiver: BloodstoneValue, defined_class: &str, name
             }
             for name in method_names {
                 if let Some(entry) = find_class_method(classes, mixins, parent, name) {
-                    let Statement::Function {
-                        parameter_specs, ..
-                    } = entry.method
-                    else {
-                        unreachable!();
-                    };
                     output.push_str(&format!("        ({:?}, {name:?}) => {{\n", class.name));
-                    emit_argument_setup(output, parameter_specs);
                     output.push_str(&format!(
-                        "            {}(receiver",
-                        method_rust_name(entry.owner, entry.kind, name)
+                        "            _bloodstone_method_value({}_thunk, _bloodstone_context(receiver, {:?}, {:?}))\n",
+                        method_rust_name(entry.owner, entry.kind, name),
+                        entry.owner,
+                        context_kind(entry.kind)
                     ));
-                    emit_call_arguments(output, parameter_specs, true);
-                    output.push_str(")\n        }\n");
+                    output.push_str("        }\n");
                 }
             }
         }
@@ -1018,7 +1291,7 @@ fn _bloodstone_super_invoke(receiver: BloodstoneValue, defined_class: &str, name
     );
     output.push_str(r#"
 #[allow(dead_code, unused_variables)]
-fn _bloodstone_super_class_invoke(receiver: BloodstoneValue, defined_class: &str, kind: &str, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+fn _bloodstone_super_class_member(receiver: BloodstoneValue, defined_class: &str, kind: &str, name: &str) -> BloodstoneValue {
     match (defined_class, kind, name) {
 "#);
     for class in statements.iter().filter_map(|statement| match statement {
@@ -1050,12 +1323,6 @@ fn _bloodstone_super_class_invoke(receiver: BloodstoneValue, defined_class: &str
                         .iter()
                         .find(|entry| method_name(entry.method) == Some(name))
                     {
-                        let Statement::Function {
-                            parameter_specs, ..
-                        } = entry.method
-                        else {
-                            unreachable!();
-                        };
                         let kind_name = match kind {
                             MethodKind::Class => "class",
                             MethodKind::Hierarchy => "hierarchy",
@@ -1065,13 +1332,13 @@ fn _bloodstone_super_class_invoke(receiver: BloodstoneValue, defined_class: &str
                             "        ({:?}, {kind_name:?}, {name:?}) => {{\n",
                             class.name
                         ));
-                        emit_argument_setup(output, parameter_specs);
                         output.push_str(&format!(
-                            "            {}(receiver",
-                            method_rust_name(entry.owner, entry.kind, name)
+                            "            _bloodstone_method_value({}_thunk, _bloodstone_context(receiver, {:?}, {:?}))\n",
+                            method_rust_name(entry.owner, entry.kind, name),
+                            entry.owner,
+                            context_kind(entry.kind)
                         ));
-                        emit_call_arguments(output, parameter_specs, true);
-                        output.push_str(")\n        }\n");
+                        output.push_str("        }\n");
                     }
                 }
             }
@@ -1091,11 +1358,14 @@ fn _bloodstone_super_class_invoke(receiver: BloodstoneValue, defined_class: &str
     );
     output.push_str(r#"
 #[allow(dead_code, unused_variables)]
-fn _bloodstone_mixin_super_invoke(receiver: BloodstoneValue, mixin: &str, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+fn _bloodstone_mixin_super_member(receiver: BloodstoneValue, mixin: &str, name: &str) -> BloodstoneValue {
     let (class, scope) = match &receiver {
         BloodstoneValue::Object(object) => (object.borrow().class, "instance"),
         BloodstoneValue::ClassRef(class) => (*class, "class"),
-        _ => unreachable!("mixin method receiver must be an object or class"),
+        _ => {
+            eprintln!("bloodstone: super is not bound to an object or class");
+            std::process::exit(1);
+        },
     };
     match (class, scope, mixin, name) {
 "#);
@@ -1133,23 +1403,17 @@ fn _bloodstone_mixin_super_invoke(receiver: BloodstoneValue, mixin: &str, name: 
                     else {
                         continue;
                     };
-                    let Statement::Function {
-                        parameter_specs, ..
-                    } = entry.method
-                    else {
-                        unreachable!();
-                    };
                     output.push_str(&format!(
                         "        ({class_name:?}, {scope:?}, {:?}, {name:?}) => {{\n",
                         current.owner
                     ));
-                    emit_argument_setup(output, parameter_specs);
                     output.push_str(&format!(
-                        "            {}(receiver",
-                        method_rust_name(entry.owner, entry.kind, name)
+                        "            _bloodstone_method_value({}_thunk, _bloodstone_context(receiver, {:?}, {:?}))\n",
+                        method_rust_name(entry.owner, entry.kind, name),
+                        entry.owner,
+                        context_kind(entry.kind)
                     ));
-                    emit_call_arguments(output, parameter_specs, true);
-                    output.push_str(")\n        }\n");
+                    output.push_str("        }\n");
                 }
             }
         }
@@ -1328,18 +1592,40 @@ fn _bloodstone_set_class_field(class: &str, name: &str, value: BloodstoneValue) 
     }
 }
 "#);
-    output.push_str(r#"
+    output.push_str(
+        r#"
 #[allow(dead_code, unused_variables)]
-fn _bloodstone_implicit_call(receiver: BloodstoneValue, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+fn _bloodstone_implicit_defined_call_value(context: std::rc::Rc<BloodstoneContext>, name: &str) -> BloodstoneValue {
+    if let Some((class, class_side)) = context.scope {
+        if _bloodstone_declared_member(class, class_side, name) {
+            return _bloodstone_get_member(context.receiver.clone(), name);
+        }
+    }
+    _bloodstone_implicit_call_value(context.receiver.clone(), name)
+}
+#[allow(dead_code, unused_variables)]
+fn _bloodstone_implicit_call_value(receiver: BloodstoneValue, name: &str) -> BloodstoneValue {
     if matches!(&receiver, BloodstoneValue::ClassRef(_)) {
-        return _bloodstone_implicit_class_call(receiver, name, arguments);
+        return _bloodstone_implicit_class_call_value(receiver, name);
     }
     let class = match &receiver {
-        BloodstoneValue::Object(object) => object.borrow().class,
-        _ => unreachable!("method receiver must be an object"),
+        BloodstoneValue::Object(object) => {
+            let object = object.borrow();
+            let field = object.fields.get(name).map(|field| field.value.clone());
+            let class = object.class;
+            drop(object);
+            if let Some(field) = field {
+                return field;
+            }
+            class
+        },
+        _ => {
+            return _bloodstone_function_value(name);
+        },
     };
     match (class, name) {
-"#);
+"#,
+    );
     for class_name in statements.iter().filter_map(|statement| match statement {
         Statement::Class(class) => Some(class.name.as_str()),
         _ => None,
@@ -1353,22 +1639,15 @@ fn _bloodstone_implicit_call(receiver: BloodstoneValue, name: &str, arguments: V
             }
         }
         for name in method_names {
-            output.push_str(&format!("        ({class_name:?}, {name:?}) => return _bloodstone_invoke(receiver, name, arguments),\n"));
+            output.push_str(&format!("        ({class_name:?}, {name:?}) => return _bloodstone_get_member(receiver, name),\n"));
         }
     }
-    output.push_str("        _ => {}\n    }\n    match name {\n");
+    output.push_str("        _ => {}\n    }\n    match name {\n        \"println\" => _bloodstone_function_value(\"println\"),\n");
     for statement in statements {
-        if let Statement::Function {
-            name,
-            parameter_specs,
-            ..
-        } = statement
-        {
-            output.push_str(&format!("        {name:?} => {{\n"));
-            emit_argument_setup(output, parameter_specs);
-            output.push_str(&format!("            _bloodstone_function_{name}("));
-            emit_call_arguments(output, parameter_specs, false);
-            output.push_str(")\n        }\n");
+        if let Statement::Function { name, .. } = statement {
+            output.push_str(&format!(
+                "        {name:?} => _bloodstone_function_value({name:?}),\n"
+            ));
         }
     }
     output.push_str(
@@ -1380,20 +1659,32 @@ fn _bloodstone_implicit_call(receiver: BloodstoneValue, name: &str, arguments: V
 }
 "#,
     );
-    output.push_str(r#"
+    output.push_str(
+        r#"
 #[allow(dead_code, unused_variables)]
-fn _bloodstone_implicit_class_call(receiver: BloodstoneValue, name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+fn _bloodstone_implicit_class_call_value(receiver: BloodstoneValue, name: &str) -> BloodstoneValue {
     let class = match &receiver {
         BloodstoneValue::ClassRef(class) => *class,
-        _ => unreachable!("class method receiver must be a class reference"),
+        _ => return _bloodstone_implicit_call_value(receiver, name),
     };
+    if _bloodstone_class_field_slot(class, name).is_some() {
+        return _bloodstone_get_class_field(class, name);
+    }
     match (class, name) {
-"#);
+"#,
+    );
     for class_name in statements.iter().filter_map(|statement| match statement {
         Statement::Class(class) => Some(class.name.as_str()),
         _ => None,
     }) {
         let mut method_names = Vec::new();
+        for entry in instance_method_chain(classes, mixins, class_name) {
+            if let Some(name) = method_name(entry.method) {
+                if !method_names.contains(&name) {
+                    method_names.push(name);
+                }
+            }
+        }
         for entry in class_side_method_chain(classes, mixins, class_name) {
             if let Some(name) = method_name(entry.method) {
                 if !method_names.contains(&name) {
@@ -1402,27 +1693,22 @@ fn _bloodstone_implicit_class_call(receiver: BloodstoneValue, name: &str, argume
             }
         }
         for name in method_names {
-            if find_class_side_method(classes, mixins, class_name, name).is_some() {
-                output.push_str(&format!(
-                    "        ({class_name:?}, {name:?}) => return _bloodstone_invoke_class(receiver, name, arguments),\n"
-                ));
-            }
+            output.push_str(&format!(
+                "        ({class_name:?}, {name:?}) => return _bloodstone_get_member(receiver, name),\n"
+            ));
         }
     }
-    output.push_str("        _ => {}\n    }\n    match name {\n");
+    output.push_str("        _ => {}\n    }\n    match name {\n        \"println\" => _bloodstone_function_value(\"println\"),\n");
     for statement in statements {
         if let Statement::Function {
             name,
-            parameter_specs,
             method_kind: MethodKind::Function,
             ..
         } = statement
         {
-            output.push_str(&format!("        {name:?} => {{\n"));
-            emit_argument_setup(output, parameter_specs);
-            output.push_str(&format!("            _bloodstone_function_{name}("));
-            emit_call_arguments(output, parameter_specs, false);
-            output.push_str(")\n        }\n");
+            output.push_str(&format!(
+                "        {name:?} => _bloodstone_function_value({name:?}),\n"
+            ));
         }
     }
     output.push_str(
@@ -1778,6 +2064,10 @@ pub(crate) enum Expression {
     Variable(Variable),
     Concat(Box<Expression>, Vec<Expression>),
     Call(String, Vec<Expression>),
+    FunctionValue(String),
+    ImplicitValue(String, String, MethodKind),
+    Invoke(Box<Expression>, Vec<Expression>),
+    ContextValue,
     BuiltinPrint(Box<Expression>),
     Null,
     SelfRef,
@@ -1814,9 +2104,14 @@ impl Expression {
         match self {
             Self::Variable(..)
             | Self::Call(..)
+            | Self::FunctionValue(..)
+            | Self::ImplicitValue(..)
+            | Self::Invoke(..)
+            | Self::ContextValue
             | Self::BuiltinPrint(..)
             | Self::Null
             | Self::SelfRef
+            | Self::SuperRef(..)
             | Self::ClassSelfRef
             | Self::ClassRef(..)
             | Self::ImplicitClassCall(..)
@@ -1849,6 +2144,10 @@ impl Expression {
             Self::Float(_) => ValueType::Float,
             Self::Bool(_) => ValueType::Bool,
             Self::Call(..)
+            | Self::FunctionValue(..)
+            | Self::ImplicitValue(..)
+            | Self::Invoke(..)
+            | Self::ContextValue
             | Self::BuiltinPrint(..)
             | Self::Null
             | Self::SelfRef
@@ -1931,31 +2230,34 @@ impl Expression {
                 value.bloodstone_rust()
             ),
             Self::Variable(variable) => format!("_bloodstone_{}.clone()", variable.id),
+            Self::FunctionValue(name) => format!("_bloodstone_function_value({name:?})"),
+            Self::ImplicitValue(owner, name, kind) => {
+                if *kind == MethodKind::Mixin {
+                    format!(
+                        "_bloodstone_implicit_mixin_value(_bloodstone_context.clone(), {name:?})"
+                    )
+                } else {
+                    format!(
+                        "_bloodstone_implicit_value(_bloodstone_context.receiver.clone(), {owner:?}, {}, {name:?})",
+                        matches!(kind, MethodKind::Class | MethodKind::Hierarchy)
+                    )
+                }
+            }
+            Self::Invoke(function, arguments) => format!(
+                "_bloodstone_apply({}, vec![{}])",
+                function.bloodstone_rust(),
+                Self::arguments_rust(arguments)
+            ),
+            Self::ContextValue => "BloodstoneValue::Context(_bloodstone_context.clone())".into(),
             Self::Null => "BloodstoneValue::Null".into(),
             Self::SelfRef => "_bloodstone_self.clone()".into(),
             Self::ClassSelfRef => "_bloodstone_class_self.clone()".into(),
-            Self::SuperRef(..) => unreachable!("super must be used for a method call"),
-            Self::SuperMethod(class, kind, name, arguments) => {
+            Self::SuperRef(..) => "if _bloodstone_context.origin.is_some() { BloodstoneValue::Super(_bloodstone_context.clone()) } else { BloodstoneValue::Null }".into(),
+            Self::SuperMethod(_, _, name, arguments) => {
                 let arguments = Self::arguments_rust(arguments);
-                let call = match kind {
-                    MethodKind::Instance => format!(
-                        "_bloodstone_super_invoke(_bloodstone_self.clone(), {class:?}, {name:?}, vec![{arguments}])"
-                    ),
-                    MethodKind::Class | MethodKind::Hierarchy => {
-                        let kind = if *kind == MethodKind::Class {
-                            "class"
-                        } else {
-                            "hierarchy"
-                        };
-                        format!(
-                            "_bloodstone_super_class_invoke(_bloodstone_class_self.clone(), {class:?}, {kind:?}, {name:?}, vec![{arguments}])"
-                        )
-                    }
-                    MethodKind::Mixin => format!(
-                        "_bloodstone_mixin_super_invoke(_bloodstone_self.clone(), {class:?}, {name:?}, vec![{arguments}])"
-                    ),
-                    MethodKind::Function => unreachable!("functions do not have super"),
-                };
+                let call = format!(
+                    "_bloodstone_apply(_bloodstone_context_super_member(_bloodstone_context.clone(), {name:?}), vec![{arguments}])"
+                );
                 if matches!(name.as_str(), "$str" | "$repr") {
                     format!("_bloodstone_check_special_result({name:?}, {call})")
                 } else {
@@ -1965,7 +2267,7 @@ impl Expression {
             Self::ImplicitClassCall(name, arguments) => {
                 let arguments = Self::arguments_rust(arguments);
                 format!(
-                    "_bloodstone_implicit_class_call(_bloodstone_class_self.clone(), {name:?}, vec![{arguments}])"
+                    "_bloodstone_apply(_bloodstone_implicit_defined_call_value(_bloodstone_context.clone(), {name:?}), vec![{arguments}])"
                 )
             }
             Self::ClassRef(name) => format!("BloodstoneValue::ClassRef({name:?})"),
@@ -1973,11 +2275,13 @@ impl Expression {
                 let arguments = Self::arguments_rust(arguments);
                 format!("_bloodstone_construct_{name}(vec![{arguments}])")
             }
-            Self::Member(receiver, name, _) => format!("({}).get_field({name:?})", receiver.rust()),
+            Self::Member(receiver, name, _) => {
+                format!("_bloodstone_get_member({}, {name:?})", receiver.bloodstone_rust())
+            }
             Self::Method(receiver, name, arguments) => {
                 let arguments = Self::arguments_rust(arguments);
                 let call = format!(
-                    "_bloodstone_invoke({}, {name:?}, vec![{arguments}])",
+                    "_bloodstone_apply(_bloodstone_get_member({}, {name:?}), vec![{arguments}])",
                     receiver.bloodstone_rust()
                 );
                 if matches!(name.as_str(), "$str" | "$repr") {
@@ -1988,7 +2292,7 @@ impl Expression {
             }
             Self::ImplicitCall(name, arguments) => {
                 let arguments = Self::arguments_rust(arguments);
-                format!("_bloodstone_implicit_call(_bloodstone_self.clone(), {name:?}, vec![{arguments}])")
+                format!("_bloodstone_apply(_bloodstone_implicit_defined_call_value(_bloodstone_context.clone(), {name:?}), vec![{arguments}])")
             }
             Self::Call(name, arguments) => {
                 let arguments = Self::arguments_rust(arguments);
@@ -2041,6 +2345,8 @@ struct Parser<'a> {
     variables: HashMap<String, Variable>,
     mutable_variables: HashSet<String>,
     functions: HashMap<String, Vec<ParameterSpec>>,
+    function_values: Vec<(String, usize, usize)>,
+    implicit_values: Vec<(String, String, MethodKind, usize, usize)>,
     calls: Vec<(String, Vec<Option<String>>, usize, usize)>,
     in_function: bool,
     current_method_kind: Option<MethodKind>,
@@ -2049,6 +2355,7 @@ struct Parser<'a> {
     member_uses: Vec<(String, String, usize, usize)>,
     member_writes: Vec<(String, String, usize, usize)>,
     mixin_member_uses: Vec<(String, String, usize, usize)>,
+    mixin_implicit_values: Vec<(String, String, usize, usize)>,
     mixin_member_writes: Vec<(String, String, usize, usize)>,
     mixin_super_calls: Vec<ScopedCall>,
     class_member_uses: Vec<(String, String, usize, usize)>,
@@ -2093,6 +2400,7 @@ fn is_literal(expression: &Expression) -> bool {
         | Expression::Integer(_)
         | Expression::Float(_)
         | Expression::Bool(_)
+        | Expression::FunctionValue(_)
         | Expression::Null => true,
         _ => false,
     }
@@ -2108,6 +2416,8 @@ impl<'a> Parser<'a> {
             variables: HashMap::new(),
             mutable_variables: HashSet::new(),
             functions: HashMap::new(),
+            function_values: Vec::new(),
+            implicit_values: Vec::new(),
             calls: Vec::new(),
             in_function: false,
             current_method_kind: None,
@@ -2116,6 +2426,7 @@ impl<'a> Parser<'a> {
             member_uses: Vec::new(),
             member_writes: Vec::new(),
             mixin_member_uses: Vec::new(),
+            mixin_implicit_values: Vec::new(),
             mixin_member_writes: Vec::new(),
             mixin_super_calls: Vec::new(),
             class_member_uses: Vec::new(),
@@ -2302,11 +2613,94 @@ impl<'a> Parser<'a> {
         }
         let classes = class_map(&statements);
         let mixins = mixin_map(&statements);
+        for class in classes.values() {
+            if find_class_method(&classes, &mixins, &class.name, "new").is_some()
+                || find_class_side_method(&classes, &mixins, &class.name, "new").is_some()
+                || find_class_member(&classes, &class.name, "new").is_some()
+                || find_hierarchy_member(&classes, &class.name, "new").is_some()
+            {
+                return Err(Error {
+                    line: class.position.0,
+                    column: class.position.1,
+                    message: format!(
+                        "member 'new' conflicts with constructor of '{}'",
+                        class.name
+                    ),
+                });
+            }
+            for owner in class_chain(&classes, &class.name) {
+                for field in &owner.fields {
+                    if find_class_method(&classes, &mixins, &class.name, &field.name).is_some() {
+                        return Err(Error {
+                            line: field.position.0,
+                            column: field.position.1,
+                            message: format!(
+                                "member '{}' conflicts with a method of '{}'",
+                                field.name, class.name
+                            ),
+                        });
+                    }
+                }
+                for field in &owner.class_fields {
+                    if find_hierarchy_member(&classes, &class.name, &field.name).is_some() {
+                        return Err(Error {
+                            line: field.position.0,
+                            column: field.position.1,
+                            message: format!(
+                                "class member '{}' conflicts with a hierarchy member of '{}'",
+                                field.name, class.name
+                            ),
+                        });
+                    }
+                }
+            }
+            let class_side_chain = class_side_method_chain(&classes, &mixins, &class.name);
+            for entry in instance_method_chain(&classes, &mixins, &class.name) {
+                if let Some(name) = method_name(entry.method) {
+                    if find_class_side_method(&classes, &mixins, &class.name, name).is_some()
+                        || find_class_member(&classes, &class.name, name).is_some()
+                        || find_hierarchy_member(&classes, &class.name, name).is_some()
+                    {
+                        return Err(Error {
+                            line: class.position.0,
+                            column: class.position.1,
+                            message: format!(
+                                "instance method '{name}' conflicts with a class member of '{}'",
+                                class.name
+                            ),
+                        });
+                    }
+                }
+            }
+            for entry in &class_side_chain {
+                if let Some(name) = method_name(entry.method) {
+                    if find_class_member(&classes, &class.name, name).is_some()
+                        || find_hierarchy_member(&classes, &class.name, name).is_some()
+                        || (entry.kind == MethodKind::Hierarchy
+                            && class_side_chain.iter().any(|other| {
+                                other.kind != MethodKind::Hierarchy
+                                    && method_name(other.method) == Some(name)
+                            }))
+                    {
+                        return Err(Error {
+                            line: class.position.0,
+                            column: class.position.1,
+                            message: format!(
+                                "class method '{name}' conflicts with a class member of '{}'",
+                                class.name
+                            ),
+                        });
+                    }
+                }
+            }
+        }
         for (class, name, line, column) in &self.member_uses {
             let definition = classes
                 .get(class.as_str())
                 .expect("method belongs to a class");
-            if find_class_field(&classes, &definition.name, name).is_none() {
+            if find_class_field(&classes, &definition.name, name).is_none()
+                && find_class_method(&classes, &mixins, &definition.name, name).is_none()
+            {
                 return Err(Error {
                     line: *line,
                     column: *column,
@@ -2331,11 +2725,32 @@ impl<'a> Parser<'a> {
         for (class, name, line, column) in &self.class_member_uses {
             if find_class_member(&classes, class, name).is_none()
                 && find_hierarchy_member(&classes, class, name).is_none()
+                && find_class_method(&classes, &mixins, class, name).is_none()
+                && find_class_side_method(&classes, &mixins, class, name).is_none()
+                && name != "new"
             {
                 return Err(Error {
                     line: *line,
                     column: *column,
                     message: format!("undefined class member '{name}' for {class}"),
+                });
+            }
+        }
+        for (class, name, kind, line, column) in &self.implicit_values {
+            let member = if matches!(kind, MethodKind::Class | MethodKind::Hierarchy) {
+                find_class_member(&classes, class, name).is_some()
+                    || find_hierarchy_member(&classes, class, name).is_some()
+                    || find_class_method(&classes, &mixins, class, name).is_some()
+                    || find_class_side_method(&classes, &mixins, class, name).is_some()
+            } else {
+                find_class_field(&classes, class, name).is_some()
+                    || find_class_method(&classes, &mixins, class, name).is_some()
+            };
+            if !member && name != "println" && !self.functions.contains_key(name) {
+                return Err(Error {
+                    line: *line,
+                    column: *column,
+                    message: format!("undefined member '{name}' for {class}"),
                 });
             }
         }
@@ -2357,6 +2772,34 @@ impl<'a> Parser<'a> {
             ] {
                 let mut seen = HashSet::new();
                 for mixin in included_mixins(&mixins, includes, &mut seen) {
+                    for (owner, name, line, column) in &self.mixin_implicit_values {
+                        if owner != &mixin.name
+                            || name == "println"
+                            || self.functions.contains_key(name)
+                        {
+                            continue;
+                        }
+                        let member_exists = if class_side {
+                            find_class_member(&classes, &class.name, name).is_some()
+                                || find_hierarchy_member(&classes, &class.name, name).is_some()
+                                || find_class_method(&classes, &mixins, &class.name, name).is_some()
+                                || find_class_side_method(&classes, &mixins, &class.name, name)
+                                    .is_some()
+                        } else {
+                            find_class_field(&classes, &class.name, name).is_some()
+                                || find_class_method(&classes, &mixins, &class.name, name).is_some()
+                        };
+                        if !member_exists {
+                            return Err(Error {
+                                line: *line,
+                                column: *column,
+                                message: format!(
+                                    "undefined member '{name}' for mixin '{}' included in class '{}'",
+                                    mixin.name, class.name
+                                ),
+                            });
+                        }
+                    }
                     for (owner, name, line, column) in &self.mixin_member_uses {
                         if owner != &mixin.name {
                             continue;
@@ -2364,8 +2807,12 @@ impl<'a> Parser<'a> {
                         let member_exists = if class_side {
                             find_class_member(&classes, &class.name, name).is_some()
                                 || find_hierarchy_member(&classes, &class.name, name).is_some()
+                                || find_class_method(&classes, &mixins, &class.name, name).is_some()
+                                || find_class_side_method(&classes, &mixins, &class.name, name)
+                                    .is_some()
                         } else {
                             find_class_field(&classes, &class.name, name).is_some()
+                                || find_class_method(&classes, &mixins, &class.name, name).is_some()
                         };
                         if !member_exists {
                             return Err(Error {
@@ -2485,6 +2932,9 @@ impl<'a> Parser<'a> {
             let definition = classes
                 .get(class.as_str())
                 .expect("method belongs to a class");
+            if find_class_field(&classes, &definition.name, name).is_some() {
+                continue;
+            }
             let specs = find_class_method(&classes, &mixins, &definition.name, name)
                 .and_then(|entry| match entry.method {
                     Statement::Function {
@@ -2533,6 +2983,15 @@ impl<'a> Parser<'a> {
                     message,
                 }
             })?;
+        }
+        for (name, line, column) in &self.function_values {
+            if name != "println" && !self.functions.contains_key(name) {
+                return Err(Error {
+                    line: *line,
+                    column: *column,
+                    message: format!("undefined variable '{name}'"),
+                });
+            }
         }
         typecheck::check(&mut statements, &self.statement_positions)?;
         Ok(statements)
@@ -3736,7 +4195,20 @@ impl<'a> Parser<'a> {
         let mut saw_keyword = false;
         while self.peek() != Some(')') {
             let position = (self.offset, self.line, self.column);
-            let name = if matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
+            let name = if self.source[self.offset..].starts_with("$context") {
+                for _ in 0..8 {
+                    self.advance();
+                }
+                self.skip_inline_space();
+                if self.peek() == Some('=') {
+                    self.advance();
+                    self.skip_space();
+                    Some("$context".to_owned())
+                } else {
+                    (self.offset, self.line, self.column) = position;
+                    None
+                }
+            } else if matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
                 let name = self.identifier()?.to_owned();
                 self.skip_inline_space();
                 if self.peek() == Some('=') && !self.source[self.offset..].starts_with("=>") {
@@ -3778,6 +4250,11 @@ impl<'a> Parser<'a> {
         let mut receiver = self.primary()?;
         loop {
             self.skip_expression_space();
+            if self.peek() == Some('(') {
+                self.advance();
+                receiver = Expression::Invoke(Box::new(receiver), self.call_arguments()?);
+                continue;
+            }
             if self.peek() == Some('[') {
                 self.advance();
                 self.grouping_depth += 1;
@@ -3793,9 +4270,6 @@ impl<'a> Parser<'a> {
                 if matches!(receiver, Expression::ClassRef(_)) {
                     return Err(self.error("class names can only be used with .new()"));
                 }
-                if matches!(receiver, Expression::SuperRef(..)) {
-                    return Err(self.error("super must be followed by a parent method call"));
-                }
                 return Ok(receiver);
             }
             self.advance();
@@ -3809,7 +4283,8 @@ impl<'a> Parser<'a> {
                 let method = self.identifier()?.to_owned();
                 self.skip_inline_space();
                 if self.peek() != Some('(') {
-                    return Err(self.error("special method access requires a call"));
+                    receiver = Expression::Member(Box::new(receiver), format!("${method}"), false);
+                    continue;
                 }
                 self.advance();
                 let arguments = self.call_arguments()?;
@@ -3835,11 +4310,11 @@ impl<'a> Parser<'a> {
             if self.peek() != Some('(') {
                 let class_receiver =
                     matches!(receiver, Expression::ClassRef(_) | Expression::ClassSelfRef);
-                if receiver.value_type() != ValueType::Dynamic && !class_receiver {
+                if receiver.value_type() != ValueType::Dynamic
+                    && !(receiver.value_type() == ValueType::String && method == "concat")
+                    && !class_receiver
+                {
                     return Err(self.error("member access requires an instance"));
-                }
-                if matches!(receiver, Expression::SuperRef(..)) {
-                    return Err(self.error("super must be followed by a parent method call"));
                 }
                 let class_member = match &receiver {
                     Expression::ClassRef(class) => Some(class.clone()),
@@ -3867,6 +4342,16 @@ impl<'a> Parser<'a> {
 
             if let Expression::ClassRef(name) = receiver {
                 if method == "new" {
+                    if arguments.iter().any(
+                        |argument| matches!(argument, Expression::Keyword(name, _) if name == "$context"),
+                    ) {
+                        receiver = Expression::Method(
+                            Box::new(Expression::ClassRef(name)),
+                            method.to_owned(),
+                            arguments,
+                        );
+                        continue;
+                    }
                     self.constructors.push((
                         name.clone(),
                         argument_names(&arguments),
@@ -3902,13 +4387,18 @@ impl<'a> Parser<'a> {
             }
             receiver = match (receiver.value_type(), method) {
                 (ValueType::String, "concat") => {
-                    if arguments
-                        .iter()
-                        .any(|arg| matches!(arg, Expression::Keyword(..)))
-                    {
+                    if arguments.iter().any(
+                        |arg| matches!(arg, Expression::Keyword(name, _) if name != "$context"),
+                    ) {
                         return Err(self.error("method 'concat' does not accept keyword arguments"));
                     }
-                    Expression::Concat(Box::new(receiver), arguments)
+                    if arguments.iter().any(
+                        |arg| matches!(arg, Expression::Keyword(name, _) if name == "$context"),
+                    ) {
+                        Expression::Method(Box::new(receiver), method.to_owned(), arguments)
+                    } else {
+                        Expression::Concat(Box::new(receiver), arguments)
+                    }
                 }
                 (ValueType::Dynamic, _) => {
                     Expression::Method(Box::new(receiver), method.to_owned(), arguments)
@@ -3926,6 +4416,18 @@ impl<'a> Parser<'a> {
 
     fn primary(&mut self) -> Result<Expression, Error> {
         match self.peek() {
+            Some('$') if self.source[self.offset..].starts_with("$context") => {
+                for _ in 0..8 {
+                    self.advance();
+                }
+                if matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+                    return Err(self.error("invalid reserved identifier"));
+                }
+                if !self.in_function {
+                    return Err(self.error("'$context' is only available inside functions"));
+                }
+                Ok(Expression::ContextValue)
+            }
             Some('\'' | '"') => Ok(Expression::String(self.string()?)),
             Some('-' | '0'..='9') => self.number(),
             Some('[') => {
@@ -4044,11 +4546,7 @@ impl<'a> Parser<'a> {
                             Some(MethodKind::Instance | MethodKind::Mixin) => {
                                 Ok(Expression::SelfRef)
                             }
-                            _ => Err(Error {
-                                line,
-                                column,
-                                message: "'self' is only available inside methods".into(),
-                            }),
+                            _ => Ok(Expression::SelfRef),
                         };
                     }
                     return Err(Error {
@@ -4070,6 +4568,9 @@ impl<'a> Parser<'a> {
                             return Ok(Expression::SuperRef(class, kind));
                         }
                     }
+                    if self.in_function {
+                        return Ok(Expression::SuperRef(String::new(), MethodKind::Function));
+                    }
                     return Err(Error {
                         line,
                         column,
@@ -4079,7 +4580,37 @@ impl<'a> Parser<'a> {
                 if self.peek() == Some('(') {
                     self.advance();
                     let mut arguments = self.call_arguments()?;
+                    if let Some(variable) = self.variables.get(name) {
+                        return Ok(Expression::Invoke(
+                            Box::new(Expression::Variable(*variable)),
+                            arguments,
+                        ));
+                    }
                     if name == "println" {
+                        if self.current_mixin.is_some() && self.in_function {
+                            return Ok(Expression::ImplicitCall(name.to_owned(), arguments));
+                        }
+                        if self.current_class.is_some() && self.in_function {
+                            if matches!(
+                                self.current_method_kind,
+                                Some(MethodKind::Class | MethodKind::Hierarchy)
+                            ) {
+                                return Ok(Expression::ImplicitClassCall(
+                                    name.to_owned(),
+                                    arguments,
+                                ));
+                            }
+                            return Ok(Expression::ImplicitCall(name.to_owned(), arguments));
+                        }
+                        if arguments.len() == 2
+                            && !matches!(arguments[0], Expression::Keyword(..))
+                            && matches!(&arguments[1], Expression::Keyword(name, _) if name == "$context")
+                        {
+                            return Ok(Expression::Invoke(
+                                Box::new(Expression::FunctionValue(name.to_owned())),
+                                arguments,
+                            ));
+                        }
                         if arguments.len() != 1 || matches!(arguments[0], Expression::Keyword(..)) {
                             return Err(Error {
                                 line,
@@ -4123,47 +4654,37 @@ impl<'a> Parser<'a> {
                 if matches!(name.chars().next(), Some('A'..='Z')) && self.peek() == Some('.') {
                     return Ok(Expression::ClassRef(name.to_owned()));
                 }
+                if let Some(mixin) = self.current_mixin.clone().filter(|_| self.in_function) {
+                    self.mixin_implicit_values
+                        .push((mixin.clone(), name.to_owned(), line, column));
+                    return Ok(Expression::ImplicitValue(
+                        mixin,
+                        name.to_owned(),
+                        MethodKind::Mixin,
+                    ));
+                }
                 if let Some(class) = self.current_class.clone().filter(|_| self.in_function) {
                     if matches!(
                         self.current_method_kind,
                         Some(MethodKind::Class | MethodKind::Hierarchy)
                     ) {
-                        self.class_member_uses
-                            .push((class, name.to_owned(), line, column));
-                        return Ok(Expression::Member(
-                            Box::new(Expression::ClassSelfRef),
+                        let kind = self.current_method_kind.expect("inside method");
+                        self.implicit_values.push((
+                            class.clone(),
                             name.to_owned(),
-                            false,
+                            kind,
+                            line,
+                            column,
                         ));
+                        return Ok(Expression::ImplicitValue(class, name.to_owned(), kind));
                     }
-                    if self.current_method_kind == Some(MethodKind::Mixin) {
-                        if let Some(mixin) = &self.current_mixin {
-                            self.mixin_member_uses.push((
-                                mixin.clone(),
-                                name.to_owned(),
-                                line,
-                                column,
-                            ));
-                            return Ok(Expression::Member(
-                                Box::new(Expression::SelfRef),
-                                name.to_owned(),
-                                false,
-                            ));
-                        }
-                    }
-                    self.member_uses
-                        .push((class, name.to_owned(), line, column));
-                    return Ok(Expression::Member(
-                        Box::new(Expression::SelfRef),
-                        name.to_owned(),
-                        false,
-                    ));
+                    let kind = self.current_method_kind.expect("inside method");
+                    self.implicit_values
+                        .push((class.clone(), name.to_owned(), kind, line, column));
+                    return Ok(Expression::ImplicitValue(class, name.to_owned(), kind));
                 }
-                Err(Error {
-                    line,
-                    column,
-                    message: format!("undefined variable '{name}'"),
-                })
+                self.function_values.push((name.to_owned(), line, column));
+                Ok(Expression::FunctionValue(name.to_owned()))
             }
             _ => {
                 Err(self.error("expected a string, number, variable, or parenthesized expression"))
@@ -4864,7 +5385,6 @@ mod tests {
                 "println('x'.concat(missing))",
                 "undefined variable 'missing'",
             ),
-            ("println('x'.concat)", "member access requires an instance"),
             (
                 "println('x'.concat(,1))",
                 "expected a string, number, variable, or parenthesized expression",
@@ -4881,21 +5401,12 @@ mod tests {
     }
 
     #[test]
-    fn self_and_super_are_method_only_keywords() {
-        for (source, message) in [
-            ("println(self)", "'self' is only available inside methods"),
-            ("println(super)", "'super' is only available inside methods"),
-            (
-                "class A\n def f()\n super.f()\n end\nend",
-                "undefined superclass method 'f'",
-            ),
-            (
-                "class A\n def f()\n super\n end\nend",
-                "super must be followed by a parent method call",
-            ),
-        ] {
-            rejects(source, message);
-        }
+    fn self_and_super_are_context_values() {
+        assert!(parse_body("println(self)\nprintln(super)").is_ok());
+        rejects(
+            "class A\n def f()\n super.f()\n end\nend",
+            "undefined superclass method 'f'",
+        );
     }
 
     #[test]

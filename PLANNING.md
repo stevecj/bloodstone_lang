@@ -50,6 +50,10 @@ Variables will optionally have type definitions. Assigning a value to a
 typeless variable will automatically wrap it if it is not already wrapped;
 assigning a wrapped value to a typed variable will automatically unwrap it.
 
+Consider a way to construct function contexts explicitly, particularly for
+unit tests. The syntax, validation, and interaction with `super` remain to
+be designed. Context members are currently immutable.
+
 ## Date and time
 
 Date and time functionality will be exposed under `std::time`, keeping

@@ -48,6 +48,467 @@ fn run_program(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn first_class_functions_and_context_forwarding() {
+    let dir = TestDir::new();
+    let source = dir.path("functions_as_values.bls");
+    fs::write(
+        &source,
+        r#"
+class Runner
+  value = 10
+  def run(callback: func)
+    callback($context = $context)
+  end
+end
+def apply(callback: func, value)
+  callback(value)
+end
+def use_shadowed_print(println: func)
+  println(6)
+end
+def main()
+  f: func = add_one
+  println(f(3))
+  println(apply(add_one, 4))
+  println(use_shadowed_print(add_one))
+  functions = [add_one]
+  println(functions[0](5))
+  println(self)
+  println($context.self)
+  println(super)
+  println($context.super)
+  println(Runner.new().run(read_value))
+end
+def add_one(value)
+  value + 1
+end
+def read_value()
+  self.value
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("functions_as_values")),
+        b"4\n5\n7\n6\n\n\n\n\n10\n"
+    );
+}
+
+#[test]
+fn methods_are_first_class_members() {
+    let dir = TestDir::new();
+    let source = dir.path("method_values.bls");
+    fs::write(
+        &source,
+        r#"
+class Base
+  name = 'base'
+  def label()
+    name
+  end
+  def constant()
+    42
+  end
+end
+class Child < Base
+  def label()
+    super.label().concat(' child')
+  end
+  def inherited_label()
+    super.label
+  end
+end
+class Runner
+  name = 'runner'
+  var callback = null
+  def set(value)
+    @callback = value
+  end
+  def run()
+    callback($context = $context)
+  end
+end
+def main()
+  child = Child.new()
+  saved: func = child.label
+  println(saved())
+  inherited = child.inherited_label()
+  println(inherited())
+  unbound: func = Base.label
+  runner = Runner.new()
+  runner.set(unbound)
+  println(runner.run())
+  constant = Base.constant
+  println(constant())
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("method_values")),
+        b"base child\nbase\nrunner\n42\n"
+    );
+}
+
+#[test]
+fn function_members_and_builtin_functions_are_values() {
+    let dir = TestDir::new();
+    let source = dir.path("function_members.bls");
+    fs::write(
+        &source,
+        r#"
+class Holder
+  operation: func = increment
+  def run(value)
+    operation(value)
+  end
+  def get_operation()
+    increment
+  end
+end
+class Counter
+  var value = 0
+  var operation = null
+  def install()
+    @operation = self.advance
+  end
+  def advance()
+    @value = value + 1
+  end
+  def run()
+    operation()
+  end
+end
+def apply(value, operation = increment)
+  operation(value)
+end
+def main()
+  maker = Holder.new
+  holder = maker()
+  println(holder.run(3))
+  selected = holder.get_operation()
+  println(selected(5))
+  println(apply(4))
+  print = println
+  print('built-in')
+  concatenate = 'yes'.concat
+  println(concatenate('!'))
+  representation = (3).$.repr
+  println(representation())
+  counter = Counter.new()
+  counter.install()
+  println(counter.run())
+  println(counter.operation())
+end
+def increment(value)
+  value + 1
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("function_members")),
+        b"4\n6\n5\nbuilt-in\nyes!\n3i8\n1\n2\n"
+    );
+}
+
+#[test]
+fn unified_members_reject_ambiguous_names() {
+    let dir = TestDir::new();
+    let source = dir.path("member_conflicts.bls");
+    for program in [
+        "class A\n value = 1\n def value()\n end\nend",
+        "class A\n def value()\n end\nend\nclass B < A\n value = 1\nend",
+        "class A\n def value()\n end\n def class.value()\n end\nend",
+        "class A\n def class.value()\n end\nend\nclass B < A\n def value()\n end\nend",
+        "class A\n metaclass\n value = 1\n def value()\n end\n end\nend",
+        "class A\n def new()\n end\nend",
+    ] {
+        fs::write(&source, format!("{program}\ndef main()\nend\n")).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{program}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("conflict"),
+            "{program}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn forwarded_context_controls_self_and_super() {
+    let dir = TestDir::new();
+    let source = dir.path("forwarded_context.bls");
+    fs::write(
+        &source,
+        r#"
+class Parent
+  def label()
+    'parent'
+  end
+end
+class Child < Parent
+  value = 'child'
+  def run(callback: func)
+    callback($context = $context)
+  end
+end
+def callback()
+  self.value.concat(':', super.label(), ':', $context.super.label())
+end
+def main()
+  println(Child.new().run(callback))
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("forwarded_context")),
+        b"child:parent:parent\n"
+    );
+}
+
+#[test]
+fn function_lookup_precedes_arguments_and_uses_definition_scope() {
+    let dir = TestDir::new();
+    let source = dir.path("function_lookup.bls");
+    fs::write(
+        &source,
+        r#"
+mixin Selector
+  def select()
+    action
+  end
+end
+class WithMember
+  include Selector
+  def action()
+    'member'
+  end
+end
+class WithoutMember
+  include Selector
+end
+class Derived < WithoutMember
+  def action()
+    'derived'
+  end
+end
+class Receiver
+  def action()
+    'receiver'
+  end
+  def forward(callback)
+    callback($context = $context)
+  end
+end
+class Holder
+  var operation: func = first
+  metaclass
+    self.operation: func = first
+    def class_run()
+      operation(7)
+    end
+  end
+  def change()
+    @operation = second
+    9
+  end
+  def run()
+    operation(change())
+  end
+end
+def action()
+  'global'
+end
+def first(value)
+  'first:'.concat(value)
+end
+def second(value)
+  'second:'.concat(value)
+end
+def main()
+  receiver = Receiver.new()
+  member_selector = WithMember.new().select
+  global_selector = WithoutMember.new().select
+  inherited_selector = Derived.new().select
+  chosen_member = receiver.forward(member_selector)
+  chosen_global = receiver.forward(global_selector)
+  chosen_inherited = receiver.forward(inherited_selector)
+  println(chosen_member())
+  println(chosen_global())
+  println(chosen_inherited())
+  println(Holder.class_run())
+  println(Holder.new().run())
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("function_lookup")),
+        b"receiver\nglobal\nglobal\nfirst:7\nfirst:9\n"
+    );
+}
+
+#[test]
+fn missing_super_member_is_checked_before_arguments() {
+    let dir = TestDir::new();
+    let source = dir.path("missing_super.bls");
+    fs::write(
+        &source,
+        r#"
+class Parent
+end
+class Child < Parent
+  def run(callback)
+    callback($context = $context)
+  end
+end
+def mark()
+  println('argument evaluated')
+end
+def callback()
+  $context.super.missing(mark())
+end
+def main()
+  Child.new().run(callback)
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = Command::new(dir.path("missing_super")).output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("undefined superclass method"));
+}
+
+#[test]
+fn rebound_implicit_method_calls_remain_member_calls() {
+    let dir = TestDir::new();
+    let source = dir.path("rebound_member.bls");
+    fs::write(
+        &source,
+        r#"
+class Original
+  def label()
+    'original'
+  end
+  def callback()
+    label()
+  end
+end
+class Receiver
+  def run(callback)
+    callback($context = $context)
+  end
+end
+def label()
+  'global'
+end
+def main()
+  saved = Original.new().callback
+  println(Receiver.new().run(saved))
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = Command::new(dir.path("rebound_member")).output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("undefined member 'label'"));
+}
+
+#[test]
+fn contexts_are_immutable_and_dollar_names_are_reserved() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_context.bls");
+    for (body, expected) in [
+        ("$context.self = null", "context members are immutable"),
+        ("$context.super = null", "context members are immutable"),
+        ("$custom = 1", "expected"),
+    ] {
+        fs::write(&source, format!("def main()\n  {body}\nend\n")).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{body}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{body}: {output:?}"
+        );
+    }
+
+    fs::write(
+        &source,
+        "def call(callback)\n callback($context = 1)\nend\ndef main()\n call(println)\nend\n",
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = Command::new(dir.path("invalid_context")).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expected context"));
+}
+
+#[test]
+fn builtin_function_contexts_do_not_redispatch() {
+    let dir = TestDir::new();
+    let source = dir.path("builtin_context.bls");
+    fs::write(
+        &source,
+        r#"
+class Receiver
+  def concat(value)
+    println('wrong method')
+  end
+  def run()
+    println('forwarded', $context = $context)
+    println((3).$.str($context = $context))
+    'string'.concat('!', $context = $context)
+  end
+end
+def main()
+  Receiver.new().run()
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = Command::new(dir.path("builtin_context")).output().unwrap();
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"forwarded\n#<Receiver>\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expected string"));
+}
+
+#[test]
+fn bare_calls_prefer_members_over_builtin_print() {
+    let dir = TestDir::new();
+    let source = dir.path("print_member.bls");
+    fs::write(
+        &source,
+        r#"
+class Printer
+  def println(value)
+    'member:'.concat(value)
+  end
+  def run()
+    println('ok')
+  end
+end
+def main()
+  println(Printer.new().run())
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(run_program(&dir.path("print_member")), b"member:ok\n");
+}
+
+#[test]
 fn keyword_arguments_and_defaults_across_dispatch() {
     let dir = TestDir::new();
     let source = dir.path("keywords.bls");
@@ -277,7 +738,7 @@ class Base
   def report(*items: i16)
     items
   end
-  def class.report(*items)
+  def class.class_report(*items)
     items
   end
   def class.class.hierarchy_report(*items)
@@ -289,8 +750,8 @@ class Child < Base
   def from_parent()
     super.report(3i8)
   end
-  def class.from_parent()
-    super.report('class')
+  def class.class_from_parent()
+    super.class_report('class')
   end
   def class.class.from_hierarchy()
     super.hierarchy_report('hierarchy')
@@ -298,7 +759,7 @@ class Child < Base
   def fallback()
     collect('implicit', 9i8)
   end
-  def class.fallback()
+  def class.class_fallback()
     collect('class implicit', 10i8)
   end
 end
@@ -311,10 +772,10 @@ def main()
   println(child.total)
   println(child.report())
   println(child.from_parent())
-  println(Child.from_parent())
+  println(Child.class_from_parent())
   println(Child.from_hierarchy())
   println(child.fallback())
-  println(Child.fallback())
+  println(Child.class_fallback())
 end
 "#,
     )
@@ -1328,7 +1789,7 @@ fn rejects_undeclared_members_and_invalid_methods_at_runtime() {
         ),
         (
             "def main()\n  A.new().missing()\n  return\nend\n\nclass A\nend\n",
-            "undefined method 'missing' for A",
+            "undefined member 'missing' for A",
         ),
         (
             "def main()\n  A.new().f()\n  return\nend\n\nclass A\n def f(x)\n end\nend\n",
@@ -1514,11 +1975,11 @@ fn reports_dynamic_method_errors_at_runtime() {
     for (program, expected) in [
         (
             "def main()\n  f(1)\n  return\nend\n\ndef f(x)\n x.concat('!')\nend\n",
-            "undefined method 'concat' for integer",
+            "undefined member 'concat' for integer",
         ),
         (
             "def main()\n  f('x')\n  return\nend\n\ndef f(x)\n x.$.unknown()\nend\n",
-            "undefined method '$.unknown' for string",
+            "undefined member '$.unknown' for string",
         ),
     ] {
         fs::write(&source, program).unwrap();
@@ -1600,8 +2061,9 @@ fn compiles_and_runs_integers_and_generic_variables() {
   match = 42
   _name9 = match
   println(_name9)
+  print = println
   println = "still callable"
-  println(println)
+  print(println)
 end
 "#,
     )
@@ -2843,9 +3305,11 @@ fn emits_rust_and_accepts_explicit_output() {
     let generated = compiler().arg("--emit-rust").arg(&source).output().unwrap();
     assert_success(&generated);
     let generated = String::from_utf8(generated.stdout).unwrap();
-    assert!(generated.contains("fn _bloodstone_function_main() -> BloodstoneValue"));
+    assert!(generated.contains("fn _bloodstone_function_main(_bloodstone_context:"));
     assert!(generated.contains("println!(\"{}\", String::from(\"Hello world!\"));"));
-    assert!(generated.ends_with("fn main() {\n    let _ = _bloodstone_function_main();\n}\n"));
+    assert!(generated.ends_with(
+        "fn main() {\n    let _ = _bloodstone_function_main(_bloodstone_empty_context());\n}\n"
+    ));
     assert!(!dir.path("example").exists());
     let output = compiler()
         .arg("-o")
