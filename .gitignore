@@ -2,3 +2,26 @@
 /examples/hello
 /examples/hello_123
 /examples/hello_ver
+
+# Vim and Neovim
+*.sw[a-p]
+*.un~
+.netrwhist
+
+# Emacs
+*~
+\#*\#
+.\#*
+
+# VS Code, Visual Studio, JetBrains IDEs, Zed, and Fleet
+.vscode/
+.vs/
+.idea/
+.zed/
+.fleet/
+*.iml
+*.suo
+*.user
+
+# Sublime Text
+*.sublime-workspace
