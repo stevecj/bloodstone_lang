@@ -54,6 +54,33 @@ Consider a way to construct function contexts explicitly, particularly for
 unit tests. The syntax, validation, and interaction with `super` remain to
 be designed. Context members are currently immutable.
 
+## Functions and closures
+
+Allow a `def` inside a function or method to create a closure. A function
+definition returns the function it defines. A named definition also binds
+that function to its name; `def $_` creates an anonymous function without
+binding it. Assignment to `$_` evaluates the right-hand side and discards
+the result without creating a binding.
+
+Function bodies can use either `end` or braces. An opening brace may
+immediately follow the closing parenthesis of the parameter list:
+
+```ruby
+double = def $_(x){ x * 2 }
+```
+
+Both body forms use the same function and closure semantics. The brace form
+also applies to named functions and methods. An arrow syntax for anonymous
+functions remains a possible future addition.
+
+Closures capture lexical bindings. Captured `var` bindings are shared with
+the enclosing function and other closures, while immutable bindings retain
+their values. A closure uses the `$context` in which it is created as its
+default `$context` argument. A closure retains a reference to `self` if
+`$context`, `self`, or `super` is referred to within the closure, and does
+not retain `self` otherwise. Explicitly passing `$context` overrides the
+default for that call.
+
 ## Date and time
 
 Date and time functionality will be exposed under `std::time`, keeping
