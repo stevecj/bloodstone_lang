@@ -277,9 +277,8 @@ Define functions with `def` and `end`. Parameters are positional and named.
 They are immutable by default. Prefix a parameter with `var`
 to allow rebinding it within the function body, as in
 `def replace(var value)`. This only rebinds the local parameter, not the
-caller's variable. Calls must provide exactly the declared number of
-arguments unless the final parameter is variadic. The last expression or
-assignment supplies the return value, or `return` can be used explicitly.
+caller's variable. The last expression or assignment supplies the return
+value, or `return` can be used explicitly.
 A bare `return`, an empty body, or a final `println` returns `null`, which
 prints as an empty line.
 
@@ -296,25 +295,35 @@ end
 Function parameters and variables are local to the function. Definitions
 are top-level, cannot be redefined, and can be called before or after their
 definition. Zero-argument definitions may omit the parentheses; positional
-parameters may also be written without them. A final `*name` parameter
-collects any remaining positional arguments into an array, including an
-empty array when none remain. It can follow required parameters, and works
-in functions, methods, and constructors. An annotation such as
+parameters may also be written without them. Arguments may be passed by
+position or by name, as in `greeting(count = 2, name = 'world')`.
+Positional arguments must precede keyword arguments. Parameters may have
+defaults; a required positional parameter cannot follow one with a
+default.
+
+A `*name` parameter collects any remaining positional arguments into an
+array, including an empty array when none remain. It works in functions,
+methods, and constructors. An annotation such as
 `*items: i16` applies to each collected argument; inside the function,
 `items` has type `array<i16>`. Use `var *items` to allow rebinding the
-parameter. No parameters may follow a variadic parameter. Argument
-unpacking at the call site, default and keyword parameters, and nested
-function definitions are not yet supported.
+parameter. Parameters after `*name`, or after a solitary `*`, are
+keyword-only and must have defaults.
+
+Defaults must be compile-time constants: literals, arrays and maps of
+constants, numeric operations, and numeric casts. Collection defaults
+are freshly constructed for each call. Argument unpacking at the call
+site and nested function definitions are not yet supported.
 
 ```ruby
-def show(label, *items: string)
+def show(label, *items: string, suffix = '!')
   println(label)
   println(items)
+  println(suffix)
 end
 
 def main()
   show('colors', 'red', 'blue')
-  show('empty')
+  show(label = 'empty', suffix = '.')
 end
 ```
 

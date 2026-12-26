@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use super::{numeric, typecheck};
+use super::{arguments, numeric, typecheck};
+
+#[path = "constants.rs"]
+mod constants;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Error {
@@ -27,6 +30,9 @@ pub fn compile(source: &str) -> Result<String, Error> {
     let classes = class_map(&statements);
     let mixins = mixin_map(&statements);
     let mut output = String::new();
+    output.push_str("#[allow(dead_code)]\nmod arguments {\n");
+    output.push_str(include_str!("arguments.rs"));
+    output.push_str("\n}\n");
     output.push_str("mod numeric {\n");
     output.push_str(include_str!("numeric.rs"));
     output.push_str("\n}\n");
@@ -134,38 +140,100 @@ fn accepts_arity(required: usize, variadic: bool, actual: usize) -> bool {
     actual == required || (variadic && actual > required)
 }
 
-fn emit_argument_setup(output: &mut String, parameters: usize, variadic: bool) {
-    let required = parameters - usize::from(variadic);
-    if variadic {
-        output.push_str(&format!(
-            "            _bloodstone_min_arity(name, {required}, arguments.len());\n"
-        ));
-    } else {
-        output.push_str(&format!(
-            "            _bloodstone_arity(name, {required}, arguments.len());\n"
-        ));
-    }
-    if parameters > 0 {
-        let mutable = if required > 0 { "mut " } else { "" };
-        output.push_str(&format!(
-            "            let {mutable}arguments = arguments.into_iter();\n"
-        ));
-    }
+fn argument_names(arguments: &[Expression]) -> Vec<Option<String>> {
+    arguments
+        .iter()
+        .map(|argument| match argument {
+            Expression::Keyword(name, _) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
-fn emit_call_arguments(output: &mut String, parameters: usize, variadic: bool, receiver: bool) {
-    let required = parameters - usize::from(variadic);
-    for index in 0..required {
+fn validate_arguments(specs: &[ParameterSpec], names: &[Option<String>]) -> Result<(), String> {
+    let parameters: Vec<_> = specs
+        .iter()
+        .map(|spec| arguments::Parameter {
+            name: &spec.name,
+            keyword_only: spec.keyword_only,
+            has_default: spec.default.is_some(),
+            variadic: spec.variadic,
+        })
+        .collect();
+    arguments::bind(&parameters, names.iter().map(|name| (name.as_deref(), ()))).map(|_| ())
+}
+
+fn check_call(
+    specs: &[ParameterSpec],
+    names: &[Option<String>],
+    subject: &str,
+    argument_kind: &str,
+) -> Result<(), String> {
+    if specs
+        .iter()
+        .all(|spec| spec.default.is_none() && !spec.keyword_only)
+        && names.iter().all(Option::is_none)
+    {
+        let variadic = specs.iter().any(|spec| spec.variadic);
+        let expected = specs.len() - usize::from(variadic);
+        if !accepts_arity(expected, variadic, names.len()) {
+            return Err(format!(
+                "{subject} expects {}{expected} {argument_kind}argument(s), got {}",
+                if variadic { "at least " } else { "" },
+                names.len()
+            ));
+        }
+    }
+    validate_arguments(specs, names).map_err(|error| format!("{subject}: {error}"))
+}
+
+fn emit_argument_setup(output: &mut String, specs: &[ParameterSpec]) {
+    if specs
+        .iter()
+        .all(|spec| spec.default.is_none() && !spec.keyword_only)
+    {
+        let variadic = specs.iter().any(|spec| spec.variadic);
+        let required = specs.len() - usize::from(variadic);
+        let arity = if variadic {
+            "_bloodstone_min_arity"
+        } else {
+            "_bloodstone_arity"
+        };
+        output.push_str(&format!(
+            "            if !arguments.iter().any(|value| matches!(value, BloodstoneValue::Keyword(..))) {{ {arity}(name, {required}, arguments.len()); }}\n"
+        ));
+    }
+    let specs_rust = specs
+        .iter()
+        .map(|spec| format!(
+            "arguments::Parameter {{ name: {:?}, keyword_only: {}, has_default: {}, variadic: {} }}",
+            spec.name, spec.keyword_only, spec.default.is_some(), spec.variadic
+        ))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mutable = if specs.is_empty() { "" } else { "mut " };
+    output.push_str(&format!(
+        "            let {mutable}_bloodstone_bound = arguments::bind(&[{specs_rust}], arguments.into_iter().map(|value| match value {{ BloodstoneValue::Keyword(name, value) => (Some(name), *value), value => (None, value) }})).unwrap_or_else(|error| {{ eprintln!(\"bloodstone: {{name}}: {{error}}\"); std::process::exit(1) }});\n"
+    ));
+}
+
+fn emit_call_arguments(output: &mut String, specs: &[ParameterSpec], receiver: bool) {
+    for (index, spec) in specs.iter().enumerate() {
         if receiver || index > 0 {
             output.push_str(", ");
         }
-        output.push_str("arguments.next().expect(\"arity checked\")");
-    }
-    if variadic {
-        if receiver || required > 0 {
-            output.push_str(", ");
+        if spec.variadic {
+            output.push_str("BloodstoneValue::Array(std::mem::take(&mut _bloodstone_bound.rest))");
+        } else if let Some(default) = &spec.default {
+            output.push_str(&format!(
+                "_bloodstone_bound.values[{index}].take().unwrap_or_else(|| {})",
+                default.bloodstone_rust()
+            ));
+        } else {
+            output.push_str(&format!(
+                "_bloodstone_bound.values[{index}].take().expect(\"argument bound\")"
+            ));
         }
-        output.push_str("BloodstoneValue::Array(arguments.collect())");
     }
 }
 
@@ -689,15 +757,14 @@ fn emit_dispatch(
     for statement in statements {
         if let Statement::Function {
             name,
-            parameters,
-            variadic,
+            parameter_specs,
             ..
         } = statement
         {
             output.push_str(&format!("        {name:?} => {{\n"));
-            emit_argument_setup(output, *parameters, *variadic);
+            emit_argument_setup(output, parameter_specs);
             output.push_str(&format!("            _bloodstone_function_{name}("));
-            emit_call_arguments(output, *parameters, *variadic, false);
+            emit_call_arguments(output, parameter_specs, false);
             output.push_str(")\n        }\n");
         }
     }
@@ -760,20 +827,18 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
         for name in method_names {
             if let Some(entry) = find_class_method(classes, mixins, class_name, name) {
                 let Statement::Function {
-                    parameters,
-                    variadic,
-                    ..
+                    parameter_specs, ..
                 } = entry.method
                 else {
                     unreachable!();
                 };
                 output.push_str(&format!("            ({class_name:?}, {name:?}) => {{\n"));
-                emit_argument_setup(output, *parameters, *variadic);
+                emit_argument_setup(output, parameter_specs);
                 output.push_str(&format!(
                     "                return {}(receiver",
                     method_rust_name(entry.owner, entry.kind, name)
                 ));
-                emit_call_arguments(output, *parameters, *variadic, true);
+                emit_call_arguments(output, parameter_specs, true);
                 output.push_str(");\n            }\n");
             }
         }
@@ -790,6 +855,10 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
                 std::process::exit(1);
             }
         }
+    }
+    if arguments.iter().any(|value| matches!(value, BloodstoneValue::Keyword(..))) {
+        eprintln!("bloodstone: method '{name}' does not accept keyword arguments");
+        std::process::exit(1);
     }
     match (receiver, name) {
         (BloodstoneValue::String(value), "concat") => BloodstoneValue::String(BloodstoneValue::String(value).concat(arguments)),
@@ -857,20 +926,18 @@ fn _bloodstone_invoke_class(receiver: BloodstoneValue, name: &str, arguments: Ve
         for name in method_names {
             if let Some(entry) = find_class_side_method(classes, mixins, class_name, name) {
                 let Statement::Function {
-                    parameters,
-                    variadic,
-                    ..
+                    parameter_specs, ..
                 } = entry.method
                 else {
                     unreachable!();
                 };
                 output.push_str(&format!("        ({class_name:?}, {name:?}) => {{\n"));
-                emit_argument_setup(output, *parameters, *variadic);
+                emit_argument_setup(output, parameter_specs);
                 output.push_str(&format!(
                     "            return {}(receiver",
                     method_rust_name(entry.owner, entry.kind, name)
                 ));
-                emit_call_arguments(output, *parameters, *variadic, true);
+                emit_call_arguments(output, parameter_specs, true);
                 output.push_str(");\n        }\n");
             }
         }
@@ -920,20 +987,18 @@ fn _bloodstone_super_invoke(receiver: BloodstoneValue, defined_class: &str, name
             for name in method_names {
                 if let Some(entry) = find_class_method(classes, mixins, parent, name) {
                     let Statement::Function {
-                        parameters,
-                        variadic,
-                        ..
+                        parameter_specs, ..
                     } = entry.method
                     else {
                         unreachable!();
                     };
                     output.push_str(&format!("        ({:?}, {name:?}) => {{\n", class.name));
-                    emit_argument_setup(output, *parameters, *variadic);
+                    emit_argument_setup(output, parameter_specs);
                     output.push_str(&format!(
                         "            {}(receiver",
                         method_rust_name(entry.owner, entry.kind, name)
                     ));
-                    emit_call_arguments(output, *parameters, *variadic, true);
+                    emit_call_arguments(output, parameter_specs, true);
                     output.push_str(")\n        }\n");
                 }
             }
@@ -986,9 +1051,7 @@ fn _bloodstone_super_class_invoke(receiver: BloodstoneValue, defined_class: &str
                         .find(|entry| method_name(entry.method) == Some(name))
                     {
                         let Statement::Function {
-                            parameters,
-                            variadic,
-                            ..
+                            parameter_specs, ..
                         } = entry.method
                         else {
                             unreachable!();
@@ -1002,12 +1065,12 @@ fn _bloodstone_super_class_invoke(receiver: BloodstoneValue, defined_class: &str
                             "        ({:?}, {kind_name:?}, {name:?}) => {{\n",
                             class.name
                         ));
-                        emit_argument_setup(output, *parameters, *variadic);
+                        emit_argument_setup(output, parameter_specs);
                         output.push_str(&format!(
                             "            {}(receiver",
                             method_rust_name(entry.owner, entry.kind, name)
                         ));
-                        emit_call_arguments(output, *parameters, *variadic, true);
+                        emit_call_arguments(output, parameter_specs, true);
                         output.push_str(")\n        }\n");
                     }
                 }
@@ -1071,9 +1134,7 @@ fn _bloodstone_mixin_super_invoke(receiver: BloodstoneValue, mixin: &str, name: 
                         continue;
                     };
                     let Statement::Function {
-                        parameters,
-                        variadic,
-                        ..
+                        parameter_specs, ..
                     } = entry.method
                     else {
                         unreachable!();
@@ -1082,12 +1143,12 @@ fn _bloodstone_mixin_super_invoke(receiver: BloodstoneValue, mixin: &str, name: 
                         "        ({class_name:?}, {scope:?}, {:?}, {name:?}) => {{\n",
                         current.owner
                     ));
-                    emit_argument_setup(output, *parameters, *variadic);
+                    emit_argument_setup(output, parameter_specs);
                     output.push_str(&format!(
                         "            {}(receiver",
                         method_rust_name(entry.owner, entry.kind, name)
                     ));
-                    emit_call_arguments(output, *parameters, *variadic, true);
+                    emit_call_arguments(output, parameter_specs, true);
                     output.push_str(")\n        }\n");
                 }
             }
@@ -1299,15 +1360,14 @@ fn _bloodstone_implicit_call(receiver: BloodstoneValue, name: &str, arguments: V
     for statement in statements {
         if let Statement::Function {
             name,
-            parameters,
-            variadic,
+            parameter_specs,
             ..
         } = statement
         {
             output.push_str(&format!("        {name:?} => {{\n"));
-            emit_argument_setup(output, *parameters, *variadic);
+            emit_argument_setup(output, parameter_specs);
             output.push_str(&format!("            _bloodstone_function_{name}("));
-            emit_call_arguments(output, *parameters, *variadic, false);
+            emit_call_arguments(output, parameter_specs, false);
             output.push_str(")\n        }\n");
         }
     }
@@ -1353,16 +1413,15 @@ fn _bloodstone_implicit_class_call(receiver: BloodstoneValue, name: &str, argume
     for statement in statements {
         if let Statement::Function {
             name,
-            parameters,
-            variadic,
+            parameter_specs,
             method_kind: MethodKind::Function,
             ..
         } = statement
         {
             output.push_str(&format!("        {name:?} => {{\n"));
-            emit_argument_setup(output, *parameters, *variadic);
+            emit_argument_setup(output, parameter_specs);
             output.push_str(&format!("            _bloodstone_function_{name}("));
-            emit_call_arguments(output, *parameters, *variadic, false);
+            emit_call_arguments(output, parameter_specs, false);
             output.push_str(")\n        }\n");
         }
     }
@@ -1538,7 +1597,7 @@ pub(crate) enum Statement {
         name: String,
         position: (usize, usize),
         parameters: usize,
-        variadic: bool,
+        parameter_specs: Vec<ParameterSpec>,
         parameter_types: Vec<Option<String>>,
         return_type: Option<String>,
         body: Vec<Statement>,
@@ -1562,6 +1621,14 @@ pub(crate) enum Statement {
         elifs: Vec<(Expression, Vec<Statement>)>,
         else_body: Vec<Statement>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParameterSpec {
+    pub(crate) name: String,
+    pub(crate) default: Option<Expression>,
+    pub(crate) keyword_only: bool,
+    pub(crate) variadic: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1726,6 +1793,7 @@ pub(crate) enum Expression {
     Unary(bool, Box<Expression>),
     Binary(numeric::Op, Box<Expression>, Box<Expression>),
     Cast(Box<Expression>, String),
+    Keyword(String, Box<Expression>),
 }
 
 impl Expression {
@@ -1759,7 +1827,8 @@ impl Expression {
             | Self::ImplicitCall(..)
             | Self::Unary(..)
             | Self::Binary(..)
-            | Self::Cast(..) => self.rust(),
+            | Self::Cast(..)
+            | Self::Keyword(..) => self.rust(),
             Self::Array(..) | Self::Map(..) | Self::Index(..) => self.rust(),
             _ => format!("BloodstoneValue::from({})", self.rust()),
         }
@@ -1792,7 +1861,8 @@ impl Expression {
             | Self::ImplicitClassCall(..)
             | Self::Unary(..)
             | Self::Binary(..)
-            | Self::Cast(..) => ValueType::Dynamic,
+            | Self::Cast(..)
+            | Self::Keyword(..) => ValueType::Dynamic,
             Self::Array(..) | Self::Map(..) | Self::Index(..) => ValueType::Dynamic,
             Self::ClassRef(..) | Self::ClassSelfRef => ValueType::Class,
             Self::Variable(variable) => variable.value_type,
@@ -1817,7 +1887,12 @@ impl Expression {
             // Debug formatting produces a correctly escaped Rust string literal.
             Self::String(value) => format!("String::from({value:?})"),
             Self::Integer(value) => format!("{}{}", value.value, value.integer_type.suffix()),
-            Self::Float(value) => format!("{}{}", value.value, value.suffix),
+            Self::Float(value) => match value.value.as_str() {
+                "inf" => format!("{}::INFINITY", value.suffix),
+                "-inf" => format!("{}::NEG_INFINITY", value.suffix),
+                "NaN" => format!("{}::NAN", value.suffix),
+                _ => format!("{}{}", value.value, value.suffix),
+            },
             Self::Bool(value) => value.to_string(),
             Self::Array(values) => format!(
                 "BloodstoneValue::Array(vec![{}])",
@@ -1851,6 +1926,10 @@ impl Expression {
             Self::Cast(value, target) => {
                 format!("_bloodstone_cast({}, {target:?})", value.bloodstone_rust())
             }
+            Self::Keyword(name, value) => format!(
+                "BloodstoneValue::Keyword({name:?}, Box::new({}))",
+                value.bloodstone_rust()
+            ),
             Self::Variable(variable) => format!("_bloodstone_{}.clone()", variable.id),
             Self::Null => "BloodstoneValue::Null".into(),
             Self::SelfRef => "_bloodstone_self.clone()".into(),
@@ -1952,6 +2031,8 @@ impl Expression {
     }
 }
 
+type ScopedCall = (String, String, Vec<Option<String>>, usize, usize);
+
 struct Parser<'a> {
     source: &'a str,
     offset: usize,
@@ -1959,8 +2040,8 @@ struct Parser<'a> {
     column: usize,
     variables: HashMap<String, Variable>,
     mutable_variables: HashSet<String>,
-    functions: HashMap<String, (usize, bool)>,
-    calls: Vec<(String, usize, usize, usize)>,
+    functions: HashMap<String, Vec<ParameterSpec>>,
+    calls: Vec<(String, Vec<Option<String>>, usize, usize)>,
     in_function: bool,
     current_method_kind: Option<MethodKind>,
     current_class: Option<String>,
@@ -1969,13 +2050,13 @@ struct Parser<'a> {
     member_writes: Vec<(String, String, usize, usize)>,
     mixin_member_uses: Vec<(String, String, usize, usize)>,
     mixin_member_writes: Vec<(String, String, usize, usize)>,
-    mixin_super_calls: Vec<(String, String, usize, usize, usize)>,
+    mixin_super_calls: Vec<ScopedCall>,
     class_member_uses: Vec<(String, String, usize, usize)>,
     class_member_writes: Vec<(String, String, usize, usize)>,
-    constructors: Vec<(String, usize, usize, usize)>,
+    constructors: Vec<(String, Vec<Option<String>>, usize, usize)>,
     class_names: HashSet<String>,
     mixin_names: HashSet<String>,
-    implicit_calls: Vec<(String, String, usize, usize, usize)>,
+    implicit_calls: Vec<ScopedCall>,
     statement_positions: Vec<(usize, usize)>,
     grouping_depth: usize,
 }
@@ -2339,7 +2420,7 @@ impl<'a> Parser<'a> {
                     }) else {
                         continue;
                     };
-                    for (owner, name, count, line, column) in &self.mixin_super_calls {
+                    for (owner, name, names, line, column) in &self.mixin_super_calls {
                         if owner != &mixin.name {
                             continue;
                         }
@@ -2358,106 +2439,100 @@ impl<'a> Parser<'a> {
                             });
                         };
                         let Statement::Function {
-                            parameters,
-                            variadic,
-                            ..
+                            parameter_specs, ..
                         } = target.method
                         else {
                             unreachable!();
                         };
-                        let expected = parameters - usize::from(*variadic);
-                        if !accepts_arity(expected, *variadic, *count) {
-                            return Err(Error {
-                                line: *line,
-                                column: *column,
-                                message: format!(
-                                    "superclass method '{name}' expects {}{expected} argument(s), got {count}",
-                                    if *variadic { "at least " } else { "" }
-                                ),
-                            });
-                        }
+                        check_call(
+                            parameter_specs,
+                            names,
+                            &format!("superclass method '{name}'"),
+                            "",
+                        )
+                        .map_err(|message| Error {
+                            line: *line,
+                            column: *column,
+                            message,
+                        })?;
                     }
                 }
             }
         }
-        for (name, count, line, column) in &self.constructors {
+        for (name, names, line, column) in &self.constructors {
             let class = classes.get(name.as_str()).ok_or_else(|| Error {
                 line: *line,
                 column: *column,
                 message: format!("undefined class '{name}'"),
             })?;
-            let (expected, variadic) = find_class_method(&classes, &mixins, &class.name, "init")
+            let specs = find_class_method(&classes, &mixins, &class.name, "init")
                 .and_then(|entry| match entry.method {
                     Statement::Function {
-                        parameters,
-                        variadic,
-                        ..
-                    } => Some((parameters - usize::from(*variadic), *variadic)),
+                        parameter_specs, ..
+                    } => Some(parameter_specs.as_slice()),
                     _ => None,
                 })
-                .unwrap_or((0, false));
-            if !accepts_arity(expected, variadic, *count) {
-                return Err(Error {
+                .unwrap_or(&[]);
+            check_call(specs, names, &format!("class '{name}'"), "constructor ").map_err(
+                |message| Error {
                     line: *line,
                     column: *column,
-                    message: format!(
-                        "class '{name}' expects {}{expected} constructor argument(s), got {count}",
-                        if variadic { "at least " } else { "" }
-                    ),
-                });
-            }
+                    message,
+                },
+            )?;
         }
-        for (class, name, count, line, column) in &self.implicit_calls {
+        for (class, name, names, line, column) in &self.implicit_calls {
             let definition = classes
                 .get(class.as_str())
                 .expect("method belongs to a class");
-            let (expected, variadic) = find_class_method(&classes, &mixins, &definition.name, name)
+            let specs = find_class_method(&classes, &mixins, &definition.name, name)
                 .and_then(|entry| match entry.method {
                     Statement::Function {
-                        parameters,
-                        variadic,
-                        ..
-                    } => Some((parameters - usize::from(*variadic), *variadic)),
+                        parameter_specs, ..
+                    } => Some(parameter_specs.as_slice()),
                     _ => None,
                 })
-                .or_else(|| self.functions.get(name).copied())
+                .or_else(|| self.functions.get(name).map(Vec::as_slice))
                 .ok_or_else(|| Error {
                     line: *line,
                     column: *column,
                     message: format!("undefined function or method '{name}'"),
                 })?;
-            if !accepts_arity(expected, variadic, *count) {
-                return Err(Error {
-                    line: *line,
-                    column: *column,
-                    message: format!(
-                        "function or method '{name}' expects {}{expected} argument(s), got {count}",
-                        if variadic { "at least " } else { "" }
-                    ),
-                });
+            let overridden = classes.values().any(|candidate| {
+                candidate.name != definition.name
+                    && class_chain(&classes, &candidate.name)
+                        .iter()
+                        .any(|ancestor| ancestor.name == definition.name)
+                    && find_class_method(&classes, &mixins, &candidate.name, name).is_some_and(
+                        |entry| {
+                            matches!(entry.method, Statement::Function { parameter_specs, .. }
+                                if parameter_specs.as_slice() != specs)
+                        },
+                    )
+            });
+            if !overridden {
+                check_call(specs, names, &format!("function or method '{name}'"), "").map_err(
+                    |message| Error {
+                        line: *line,
+                        column: *column,
+                        message,
+                    },
+                )?;
             }
         }
-        for (name, count, line, column) in &self.calls {
-            match self.functions.get(name) {
-                None => {
-                    return Err(Error {
-                        line: *line,
-                        column: *column,
-                        message: format!("undefined function '{name}'"),
-                    })
+        for (name, names, line, column) in &self.calls {
+            let specs = self.functions.get(name).ok_or_else(|| Error {
+                line: *line,
+                column: *column,
+                message: format!("undefined function '{name}'"),
+            })?;
+            check_call(specs, names, &format!("function '{name}'"), "").map_err(|message| {
+                Error {
+                    line: *line,
+                    column: *column,
+                    message,
                 }
-                Some((expected, variadic)) if !accepts_arity(*expected, *variadic, *count) => {
-                    return Err(Error {
-                        line: *line,
-                        column: *column,
-                        message: format!(
-                            "function '{name}' expects {}{expected} argument(s), got {count}",
-                            if *variadic { "at least " } else { "" }
-                        ),
-                    })
-                }
-                _ => {}
-            }
+            })?;
         }
         typecheck::check(&mut statements, &self.statement_positions)?;
         Ok(statements)
@@ -3314,12 +3389,16 @@ impl<'a> Parser<'a> {
         let parenthesized = self.peek() == Some('(');
         if parenthesized {
             self.advance();
+            self.grouping_depth += 1;
             self.skip_space();
         }
         let mut parameters = HashMap::new();
         let mut parameter_types = Vec::new();
+        let mut parameter_specs = Vec::new();
         let mut mutable_parameters = HashSet::new();
         let mut variadic = false;
+        let mut keyword_only = false;
+        let mut optional_positional = false;
         let has_parameters = if parenthesized {
             self.peek() != Some(')')
         } else {
@@ -3336,9 +3415,32 @@ impl<'a> Parser<'a> {
                 } else {
                     false
                 };
+                let mut is_variadic = false;
                 if self.peek() == Some('*') {
+                    if keyword_only {
+                        return Err(self.error(
+                            "variadic parameter must be last before keyword-only parameters",
+                        ));
+                    }
                     self.advance();
                     self.skip_inline_space();
+                    if self.peek() == Some(',') {
+                        if mutable {
+                            return Err(self.error("solitary '*' cannot be mutable"));
+                        }
+                        keyword_only = true;
+                        self.advance();
+                        if parenthesized {
+                            self.skip_space();
+                        } else {
+                            self.skip_inline_space();
+                        }
+                        if matches!(self.peek(), None | Some(')' | '\n' | ';')) {
+                            return Err(self.error("solitary '*' must be followed by a parameter"));
+                        }
+                        continue;
+                    }
+                    is_variadic = true;
                     variadic = true;
                 }
                 let param = self.identifier()?.to_owned();
@@ -3363,11 +3465,45 @@ impl<'a> Parser<'a> {
                 }
                 self.skip_inline_space();
                 let annotation = self.type_annotation()?;
-                parameter_types.push(if variadic && !(mutable && annotation.is_none()) {
+                parameter_types.push(if is_variadic && !(mutable && annotation.is_none()) {
                     Some(format!("array<{}>", annotation.as_deref().unwrap_or("any")))
                 } else {
                     annotation
                 });
+                let default = if self.peek() == Some('=') {
+                    if is_variadic {
+                        return Err(self.error("variadic parameter cannot have a default"));
+                    }
+                    self.advance();
+                    self.skip_expression_space();
+                    let value = self.expression()?;
+                    Some(constants::evaluate(&value).map_err(|message| self.error(message))?)
+                } else {
+                    None
+                };
+                if keyword_only && default.is_none() {
+                    let message = if variadic {
+                        "variadic parameter must be last unless followed by keyword-only parameters with defaults"
+                    } else {
+                        "keyword-only parameters must have defaults"
+                    };
+                    return Err(self.error(message));
+                }
+                if !keyword_only && !is_variadic {
+                    if default.is_none() && optional_positional {
+                        return Err(self.error("required parameter follows a default parameter"));
+                    }
+                    optional_positional |= default.is_some();
+                }
+                parameter_specs.push(ParameterSpec {
+                    name: param.clone(),
+                    default,
+                    keyword_only,
+                    variadic: is_variadic,
+                });
+                if is_variadic {
+                    keyword_only = true;
+                }
                 let id = parameters.len();
                 if parameters
                     .insert(
@@ -3393,12 +3529,12 @@ impl<'a> Parser<'a> {
                 if self.peek() != Some(',') {
                     break;
                 }
-                if variadic {
-                    return Err(self.error("variadic parameter must be last"));
-                }
                 self.advance();
                 if parenthesized {
                     self.skip_space();
+                    if self.peek() == Some(')') {
+                        break;
+                    }
                 } else {
                     self.skip_inline_space();
                 }
@@ -3406,6 +3542,7 @@ impl<'a> Parser<'a> {
         }
         if parenthesized {
             self.expect(')')?;
+            self.grouping_depth -= 1;
             self.skip_inline_space();
         }
         let return_type = if self.peek() == Some('-') {
@@ -3423,8 +3560,7 @@ impl<'a> Parser<'a> {
         }
         let count = parameters.len();
         if method_kind == MethodKind::Function {
-            self.functions
-                .insert(name.clone(), (count - usize::from(variadic), variadic));
+            self.functions.insert(name.clone(), parameter_specs.clone());
         }
         let outer_variables = std::mem::replace(&mut self.variables, parameters);
         let outer_mutable_variables =
@@ -3440,7 +3576,7 @@ impl<'a> Parser<'a> {
             name,
             position,
             parameters: count,
-            variadic,
+            parameter_specs,
             parameter_types,
             return_type,
             body,
@@ -3592,6 +3728,52 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn call_arguments(&mut self) -> Result<Vec<Expression>, Error> {
+        self.grouping_depth += 1;
+        self.skip_space();
+        let mut arguments = Vec::new();
+        let mut names = HashSet::new();
+        let mut saw_keyword = false;
+        while self.peek() != Some(')') {
+            let position = (self.offset, self.line, self.column);
+            let name = if matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
+                let name = self.identifier()?.to_owned();
+                self.skip_inline_space();
+                if self.peek() == Some('=') && !self.source[self.offset..].starts_with("=>") {
+                    self.advance();
+                    self.skip_space();
+                    Some(name)
+                } else {
+                    (self.offset, self.line, self.column) = position;
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(name) = name {
+                if !names.insert(name.clone()) {
+                    return Err(self.error(format!("duplicate keyword argument '{name}'")));
+                }
+                saw_keyword = true;
+                arguments.push(Expression::Keyword(name, Box::new(self.expression()?)));
+            } else {
+                if saw_keyword {
+                    return Err(self.error("positional argument follows keyword argument"));
+                }
+                arguments.push(self.expression()?);
+            }
+            self.skip_space();
+            if self.peek() != Some(',') {
+                break;
+            }
+            self.advance();
+            self.skip_space();
+        }
+        self.expect(')')?;
+        self.grouping_depth -= 1;
+        Ok(arguments)
+    }
+
     fn postfix(&mut self) -> Result<Expression, Error> {
         let mut receiver = self.primary()?;
         loop {
@@ -3630,27 +3812,14 @@ impl<'a> Parser<'a> {
                     return Err(self.error("special method access requires a call"));
                 }
                 self.advance();
-                self.grouping_depth += 1;
-                self.skip_space();
-                let mut arguments = Vec::new();
-                while self.peek() != Some(')') {
-                    arguments.push(self.expression()?);
-                    self.skip_space();
-                    if self.peek() != Some(',') {
-                        break;
-                    }
-                    self.advance();
-                    self.skip_space();
-                }
-                self.expect(')')?;
-                self.grouping_depth -= 1;
+                let arguments = self.call_arguments()?;
                 let name = format!("${method}");
                 if let Expression::SuperRef(class, kind) = receiver {
                     if kind == MethodKind::Mixin {
                         self.mixin_super_calls.push((
                             class.clone(),
                             name.clone(),
-                            arguments.len(),
+                            argument_names(&arguments),
                             line,
                             column,
                         ));
@@ -3694,25 +3863,16 @@ impl<'a> Parser<'a> {
                 continue;
             }
             self.expect('(')?;
-            self.grouping_depth += 1;
-            self.skip_space();
-            let mut arguments = Vec::new();
-            while self.peek() != Some(')') {
-                arguments.push(self.expression()?);
-                self.skip_space();
-                if self.peek() != Some(',') {
-                    break;
-                }
-                self.advance();
-                self.skip_space();
-            }
-            self.expect(')')?;
-            self.grouping_depth -= 1;
+            let arguments = self.call_arguments()?;
 
             if let Expression::ClassRef(name) = receiver {
                 if method == "new" {
-                    self.constructors
-                        .push((name.clone(), arguments.len(), line, column));
+                    self.constructors.push((
+                        name.clone(),
+                        argument_names(&arguments),
+                        line,
+                        column,
+                    ));
                     receiver = Expression::Construct(name, arguments);
                 } else {
                     receiver = Expression::Method(
@@ -3728,7 +3888,7 @@ impl<'a> Parser<'a> {
                     self.mixin_super_calls.push((
                         class.clone(),
                         method.to_owned(),
-                        arguments.len(),
+                        argument_names(&arguments),
                         line,
                         column,
                     ));
@@ -3741,7 +3901,15 @@ impl<'a> Parser<'a> {
                 continue;
             }
             receiver = match (receiver.value_type(), method) {
-                (ValueType::String, "concat") => Expression::Concat(Box::new(receiver), arguments),
+                (ValueType::String, "concat") => {
+                    if arguments
+                        .iter()
+                        .any(|arg| matches!(arg, Expression::Keyword(..)))
+                    {
+                        return Err(self.error("method 'concat' does not accept keyword arguments"));
+                    }
+                    Expression::Concat(Box::new(receiver), arguments)
+                }
                 (ValueType::Dynamic, _) => {
                     Expression::Method(Box::new(receiver), method.to_owned(), arguments)
                 }
@@ -3910,22 +4078,9 @@ impl<'a> Parser<'a> {
                 }
                 if self.peek() == Some('(') {
                     self.advance();
-                    self.grouping_depth += 1;
-                    self.skip_space();
-                    let mut arguments = Vec::new();
-                    while self.peek() != Some(')') {
-                        arguments.push(self.expression()?);
-                        self.skip_space();
-                        if self.peek() != Some(',') {
-                            break;
-                        }
-                        self.advance();
-                        self.skip_space();
-                    }
-                    self.expect(')')?;
-                    self.grouping_depth -= 1;
+                    let mut arguments = self.call_arguments()?;
                     if name == "println" {
-                        if arguments.len() != 1 {
+                        if arguments.len() != 1 || matches!(arguments[0], Expression::Keyword(..)) {
                             return Err(Error {
                                 line,
                                 column,
@@ -3952,14 +4107,14 @@ impl<'a> Parser<'a> {
                         self.implicit_calls.push((
                             class,
                             name.to_owned(),
-                            arguments.len(),
+                            argument_names(&arguments),
                             line,
                             column,
                         ));
                         return Ok(Expression::ImplicitCall(name.to_owned(), arguments));
                     }
                     self.calls
-                        .push((name.to_owned(), arguments.len(), line, column));
+                        .push((name.to_owned(), argument_names(&arguments), line, column));
                     return Ok(Expression::Call(name.to_owned(), arguments));
                 }
                 if let Some(variable) = self.variables.get(name) {

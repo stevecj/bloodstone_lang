@@ -18,6 +18,7 @@ enum BloodstoneValue {
     Map(std::rc::Rc<std::cell::RefCell<BloodstoneMap>>),
     ClassRef(&'static str),
     Object(std::rc::Rc<std::cell::RefCell<BloodstoneObject>>),
+    Keyword(&'static str, Box<BloodstoneValue>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -622,6 +623,7 @@ impl BloodstoneValue {
             Self::Map(_) => "map",
             Self::ClassRef(_) => "class",
             Self::Object(object) => object.borrow().class,
+            Self::Keyword(..) => unreachable!("keyword arguments are bound before use"),
         }
     }
 
@@ -686,6 +688,7 @@ impl BloodstoneValue {
                     std::process::exit(1);
                 }
             },
+            Self::Keyword(..) => unreachable!("keyword arguments are bound before use"),
         }
     }
 
@@ -736,6 +739,7 @@ impl BloodstoneValue {
                     std::process::exit(1);
                 }
             },
+            Self::Keyword(..) => unreachable!("keyword arguments are bound before use"),
         }
     }
 

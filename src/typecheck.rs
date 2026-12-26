@@ -1,7 +1,10 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
-use super::basic::{display_method_name, Class, Error, Expression, MethodKind, Mixin, Statement};
+use super::arguments;
+use super::basic::{
+    display_method_name, Class, Error, Expression, MethodKind, Mixin, ParameterSpec, Statement,
+};
 use super::numeric;
 
 fn map_type(name: &str) -> Option<(&str, &str, &str)> {
@@ -62,10 +65,9 @@ fn primitive_key_type(name: &str) -> bool {
     )
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Signature {
-    parameters: Vec<String>,
-    variadic: Option<String>,
+    parameters: Vec<(ParameterSpec, String)>,
     result: String,
 }
 
@@ -91,30 +93,18 @@ fn signature(statement: &Statement) -> Signature {
     if let Statement::Function {
         name,
         parameter_types,
-        variadic,
+        parameter_specs,
         return_type,
         ..
     } = statement
     {
-        let mut parameters: Vec<String> = parameter_types
+        let parameters = parameter_types
             .iter()
-            .map(|ty| ty.as_deref().unwrap_or("any").to_owned())
+            .zip(parameter_specs)
+            .map(|(ty, spec)| (spec.clone(), ty.as_deref().unwrap_or("any").to_owned()))
             .collect();
-        let variadic = if *variadic {
-            let array = parameters.pop().expect("variadic parameter has a type");
-            Some(
-                array
-                    .strip_prefix("array<")
-                    .and_then(|element| element.strip_suffix('>'))
-                    .unwrap_or("any")
-                    .to_owned(),
-            )
-        } else {
-            None
-        };
         Signature {
             parameters,
-            variadic,
             result: if matches!(name.as_str(), "$str" | "$repr") {
                 "string".into()
             } else {
@@ -276,6 +266,27 @@ impl Checker {
         false
     }
 
+    fn varying_method(&self, class: &str, name: &str, class_side: bool) -> bool {
+        fn lookup<'a>(info: &'a ClassInfo, name: &str, class_side: bool) -> Option<&'a Signature> {
+            if class_side {
+                info.class_methods
+                    .get(name)
+                    .or_else(|| info.hierarchy_methods.get(name))
+            } else {
+                info.methods.get(name)
+            }
+        }
+        let original = self
+            .classes
+            .get(class)
+            .and_then(|info| lookup(info, name, class_side));
+        self.classes.iter().any(|(candidate, info)| {
+            candidate != class
+                && self.is_subclass(candidate, class)
+                && lookup(info, name, class_side) != original
+        })
+    }
+
     fn arguments(
         &self,
         arguments: &[Expression],
@@ -283,14 +294,40 @@ impl Checker {
         variables: &HashMap<usize, String>,
         class: Option<&str>,
     ) -> Result<(), Error> {
-        for (index, argument) in arguments.iter().enumerate() {
-            let actual = self.expression(argument, variables, class)?;
-            if let Some(expected) = signature
-                .parameters
-                .get(index)
-                .or(signature.variadic.as_ref())
-            {
-                self.compatible(expected, &actual)?;
+        let specs: Vec<_> = signature
+            .parameters
+            .iter()
+            .map(|(spec, _)| arguments::Parameter {
+                name: &spec.name,
+                keyword_only: spec.keyword_only,
+                has_default: spec.default.is_some(),
+                variadic: spec.variadic,
+            })
+            .collect();
+        let supplied = arguments.iter().map(|argument| match argument {
+            Expression::Keyword(name, value) => (Some(name.as_str()), value.as_ref()),
+            value => (None, value),
+        });
+        if let Ok(bound) = arguments::bind(&specs, supplied) {
+            for ((spec, expected), argument) in signature.parameters.iter().zip(bound.values) {
+                if let Some(argument) = argument {
+                    let actual = self.expression(argument, variables, class)?;
+                    self.compatible(expected, &actual)?;
+                }
+                if spec.variadic {
+                    let expected = expected
+                        .strip_prefix("array<")
+                        .and_then(|name| name.strip_suffix('>'))
+                        .unwrap_or("any");
+                    for argument in &bound.rest {
+                        let actual = self.expression(argument, variables, class)?;
+                        self.compatible(expected, &actual)?;
+                    }
+                }
+            }
+        } else {
+            for argument in arguments {
+                self.expression(argument, variables, class)?;
             }
         }
         Ok(())
@@ -433,6 +470,7 @@ impl Checker {
                 .get(&variable.id)
                 .cloned()
                 .unwrap_or_else(|| "any".into()),
+            Expression::Keyword(_, value) => self.expression(value, variables, class)?,
             Expression::SelfRef => class.unwrap_or("any").to_owned(),
             Expression::ClassSelfRef => "class".into(),
             Expression::ClassRef(_) => "class".into(),
@@ -461,7 +499,12 @@ impl Checker {
                     .and_then(|name| self.classes.get(name))
                     .and_then(|info| info.methods.get(name))
                     .or_else(|| self.functions.get(name));
-                if let Some(signature) = signature {
+                if class.is_some_and(|class| self.varying_method(class, name, false)) {
+                    for argument in arguments {
+                        self.expression(argument, variables, class)?;
+                    }
+                    "any".into()
+                } else if let Some(signature) = signature {
                     self.arguments(arguments, signature, variables, class)?;
                     signature.result.clone()
                 } else {
@@ -477,7 +520,12 @@ impl Checker {
                             .or_else(|| info.hierarchy_methods.get(name))
                     })
                     .or_else(|| self.functions.get(name));
-                if let Some(signature) = signature {
+                if class.is_some_and(|class| self.varying_method(class, name, true)) {
+                    for argument in arguments {
+                        self.expression(argument, variables, class)?;
+                    }
+                    "any".into()
+                } else if let Some(signature) = signature {
                     self.arguments(arguments, signature, variables, class)?;
                     signature.result.clone()
                 } else {
@@ -546,6 +594,11 @@ impl Checker {
                     Expression::ClassSelfRef => class,
                     _ => None,
                 };
+                let receiver_type = if class_side.is_some() {
+                    "class".to_owned()
+                } else {
+                    self.expression(receiver, variables, class)?
+                };
                 let signature = if let Some(class_side) = class_side {
                     self.classes.get(class_side).and_then(|info| {
                         info.class_methods
@@ -553,20 +606,30 @@ impl Checker {
                             .or_else(|| info.hierarchy_methods.get(name))
                     })
                 } else {
-                    let receiver_type = self.expression(receiver, variables, class)?;
                     self.classes
                         .get(&receiver_type)
                         .and_then(|info| info.methods.get(name))
                 };
-                if let Some(signature) = signature {
+                let varying = match (receiver.as_ref(), class_side) {
+                    (Expression::ClassSelfRef, Some(class_side)) => {
+                        self.varying_method(class_side, name, true)
+                    }
+                    (_, None) => self.varying_method(&receiver_type, name, false),
+                    _ => false,
+                };
+                if varying {
+                    for argument in arguments {
+                        self.expression(argument, variables, class)?;
+                    }
+                    if matches!(name.as_str(), "$str" | "$repr") {
+                        "string".into()
+                    } else {
+                        "any".into()
+                    }
+                } else if let Some(signature) = signature {
                     self.arguments(arguments, signature, variables, class)?;
                     signature.result.clone()
                 } else {
-                    let receiver_type = if class_side.is_some() {
-                        "class".to_owned()
-                    } else {
-                        self.expression(receiver, variables, class)?
-                    };
                     for argument in arguments {
                         self.expression(argument, variables, class)?;
                     }
@@ -924,6 +987,7 @@ fn check_function(
         name,
         parameters,
         parameter_types,
+        parameter_specs,
         return_type,
         body,
         ..
@@ -939,6 +1003,10 @@ fn check_function(
         for (index, ty) in parameter_types.iter().enumerate() {
             let ty = ty.as_deref().unwrap_or("any");
             checker.valid_type(ty)?;
+            if let Some(default) = &parameter_specs[index].default {
+                let actual = checker.expression(default, &HashMap::new(), class)?;
+                checker.compatible(ty, &actual)?;
+            }
             variables.insert(index, ty.to_owned());
         }
         if let Some(ty) = return_type {

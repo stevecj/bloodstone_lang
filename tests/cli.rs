@@ -48,6 +48,205 @@ fn run_program(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn keyword_arguments_and_defaults_across_dispatch() {
+    let dir = TestDir::new();
+    let source = dir.path("keywords.bls");
+    fs::write(
+        &source,
+        r#"
+def mark(value)
+  println(value)
+  value
+end
+def collect(first, second = 2, *items, tail = 9)
+  println(first)
+  println(second)
+  println(items)
+  println(tail)
+end
+def fresh(items: map_mut<string, i8> = {})
+  println(items.insert('a', 1))
+  items.length()
+end
+def constants(a =
+                1i16 + 2i8, b = 7 // -2, c = 3 / 2, d = 3 as i16,
+              e = -(1.5f32), f = 2 ** 3, g = 1e308 * 1e308,)
+  println(a.$.repr())
+  println(b)
+  println(c)
+  println(d.$.repr())
+  println(e.$.repr())
+  println(f)
+  println(g)
+end
+mixin Wrapper
+  def report(value = 7, *, extra = 8)
+    super.report(extra = extra, value = value)
+  end
+end
+class Base
+  var value = 0
+  def init(value = 3, *, extra = 4)
+    @value = value + extra
+  end
+  def report(value = 5, *, extra = 6)
+    value + extra
+  end
+  def select(base = 1)
+    base
+  end
+  def typed(value: string = '')
+    value
+  end
+  def relay()
+    select(child = 9)
+  end
+  def class.label(value = 2)
+    value
+  end
+end
+class Child < Base
+  def report(value = 10, *, extra = 20)
+    super.report(extra = extra, value = value)
+  end
+  def select(child = 2)
+    child
+  end
+  def typed(value: i8 = 0)
+    value
+  end
+  def class.label(value = 3)
+    super.label(value = value)
+  end
+end
+class Wrapped < Base
+  include Wrapper
+end
+def dispatch(value: Base)
+  println(value.typed(value = 2))
+  value.relay()
+end
+def main()
+  collect(tail = mark(8), first = mark(1))
+  collect(1, 3, 4, 5, tail = 6)
+  println(fresh())
+  println(fresh())
+  constants()
+  child = Child.new(extra = 2)
+  println(child.value)
+  println(child.report(extra = 1))
+  println(dispatch(child))
+  println(Child.label(value = 4))
+  println(Wrapped.new().report(extra = 2))
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("keywords")),
+        b"8\n1\n1\n2\n[]\n8\n1\n3\n[4i8, 5i8]\n6\n\n1\n\n1\n3i16\n-4\n1.5\n3i16\n-1.5f32\n8.0\ninf\n5\n11\n2\n9\n4\n9\n"
+    );
+}
+
+#[test]
+fn keyword_arguments_validate_dynamic_targets_at_runtime() {
+    let dir = TestDir::new();
+    let source = dir.path("dynamic_keywords.bls");
+    for (call, expected) in [
+        (
+            "value.f(missing = 2)",
+            "unexpected keyword argument 'missing'",
+        ),
+        ("value.f(1, x = 2)", "multiple values for argument 'x'"),
+        ("value.f(1, 2)", "too many positional arguments"),
+    ] {
+        fs::write(
+            &source,
+            format!(
+                "class A\n def f(x = 1, *, y = 2)\n x\n end\nend\n\
+                 def invoke(value)\n {call}\nend\n\
+                 def main()\n invoke(A.new())\nend\n"
+            ),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("dynamic_keywords")).output().unwrap();
+        assert!(!output.status.success(), "{call}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{call}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn keyword_arguments_reject_invalid_calls_and_defaults() {
+    let dir = TestDir::new();
+    let source = dir.path("bad_keywords.bls");
+    for (program, expected) in [
+        (
+            "def f(x = 1, y)\nend\ndef main()\nend",
+            "required parameter",
+        ),
+        (
+            "def f(*, x)\nend\ndef main()\nend",
+            "keyword-only parameters must have defaults",
+        ),
+        (
+            "def f(x = 1)\nend\ndef main()\n f(nope = 2)\nend",
+            "unexpected keyword",
+        ),
+        (
+            "def f(x = 1)\nend\ndef main()\n f(1, x = 2)\nend",
+            "multiple values",
+        ),
+        (
+            "def f(x = 1)\nend\ndef main()\n f(x = 1, 2)\nend",
+            "positional argument follows",
+        ),
+        (
+            "def f(x = 1)\nend\ndef main()\n f(x = 1, x = 2)\nend",
+            "duplicate keyword",
+        ),
+        (
+            "def f(x: i8 = 'bad')\nend\ndef main()\nend",
+            "type mismatch",
+        ),
+        (
+            "def f(x: i8, y: string = '')\nend\ndef main()\n f(y = 1, x = 2)\nend",
+            "type mismatch",
+        ),
+        (
+            "def f(*,)\nend\ndef main()\nend",
+            "solitary '*' must be followed",
+        ),
+        (
+            "def f(x = 1 // 0)\nend\ndef main()\nend",
+            "division by zero",
+        ),
+        ("def f(x = 127i8 + 1i8)\nend\ndef main()\nend", "overflow"),
+        (
+            "def f(x = true + 1)\nend\ndef main()\nend",
+            "numeric operands",
+        ),
+        ("def f(x = 300 as i8)\nend\ndef main()\nend", "out of range"),
+        (
+            "def get()\n 1\nend\ndef f(x = get())\nend\ndef main()\nend",
+            "compile-time constant",
+        ),
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{program}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{program}: {output:?}"
+        );
+    }
+}
+
+#[test]
 fn variadic_positional_arguments_work_across_dispatch() {
     let dir = TestDir::new();
     let source = dir.path("variadic.bls");
@@ -1293,7 +1492,6 @@ fn reports_invalid_function_definitions_and_calls() {
             "def main()\n  outer = 1\n  return\nend\n\ndef f()\n outer\nend\n",
             "undefined variable 'outer'",
         ),
-        ("def main()\nend\n\ndef f(a = 1)\n a\nend\n", "expected ')'"),
         (
             "def main()\nend\n\ndef println(x)\n x\nend\n",
             "cannot define function 'println'",
