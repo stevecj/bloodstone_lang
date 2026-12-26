@@ -36,8 +36,14 @@ struct BloodstoneFunction {
     context: std::rc::Rc<BloodstoneContext>,
 }
 
+#[allow(dead_code)]
 enum BloodstoneFunctionTarget {
     Native(fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue),
+    Closure(
+        std::rc::Rc<
+            dyn Fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue,
+        >,
+    ),
 }
 
 #[allow(dead_code)]
@@ -190,7 +196,7 @@ fn _bloodstone_builtin_repr(
 }
 
 fn _bloodstone_call_bound(
-    call: fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue,
+    call: impl Fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue,
     mut context: std::rc::Rc<BloodstoneContext>,
     arguments: Vec<BloodstoneValue>,
 ) -> BloodstoneValue {
@@ -224,6 +230,9 @@ fn _bloodstone_apply(
         BloodstoneValue::Function(function) => match &function.target {
             BloodstoneFunctionTarget::Native(call) => {
                 _bloodstone_call_bound(*call, function.context.clone(), arguments)
+            }
+            BloodstoneFunctionTarget::Closure(call) => {
+                _bloodstone_call_bound(&**call, function.context.clone(), arguments)
             }
         },
         other => {

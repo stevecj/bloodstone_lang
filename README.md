@@ -319,8 +319,7 @@ keyword-only and must have defaults.
 Defaults must be compile-time constants: literals, function references,
 arrays and maps of constants, numeric operations, and numeric casts.
 Collection defaults are freshly constructed for each call. Argument
-unpacking at the call site and nested function definitions are not yet
-supported.
+unpacking at the call site is not yet supported.
 
 ```ruby
 def show(label, *items: string, suffix = '!')
@@ -340,6 +339,32 @@ and called through variables or other expressions. Built-ins such as
 `println` and methods such as `concat` can also be saved as function
 values. Calling a non-function is an error. The callable is evaluated
 before its arguments; arguments are evaluated in source order.
+
+Functions can define closures with a nested `def`. A named definition
+binds its function locally and returns it; `def $_` returns an anonymous
+function without creating a binding. Both forms can use braces or `end`.
+Closures capture variables from their defining scope. Rebinding a captured
+`var` is visible to the enclosing function and other closures sharing it.
+Captured values retain their usual reference and mutability behavior.
+
+```ruby
+def multiplier(factor)
+  def $_(value){ value * factor }
+end
+
+def main()
+  triple = multiplier(3)
+  println(triple(4))
+end
+```
+
+Closures use their creation-time `$context` by default, and calls can
+override it with `$context = ...`. A closure retains the default context's
+`self` only if it refers to `$context`, `self`, `super`, or an `@` member,
+including through nested closures. Use `self` or `@` for member access
+inside a closure; bare member names do not resolve to members. Captured
+values can independently retain `self`. Closures can form reference cycles,
+including through recursive named closures, and cycles are not reclaimed.
 
 ```ruby
 def add_one(value)

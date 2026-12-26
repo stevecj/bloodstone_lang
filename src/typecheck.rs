@@ -351,6 +351,38 @@ impl Checker {
         class: Option<&str>,
     ) -> Result<String, Error> {
         let result = match expression {
+            Expression::Closure(closure) => {
+                let position = self.position.get();
+                let mut closure = closure.borrow_mut();
+                let mut inner_variables = variables.clone();
+                for ((id, annotation), spec) in closure
+                    .parameter_ids
+                    .iter()
+                    .zip(&closure.parameter_types)
+                    .zip(&closure.parameter_specs)
+                {
+                    let ty = annotation.as_deref().unwrap_or("any");
+                    self.valid_type(ty)?;
+                    if let Some(default) = &spec.default {
+                        let actual = self.expression(default, &HashMap::new(), class)?;
+                        self.compatible(ty, &actual)?;
+                    }
+                    inner_variables.insert(*id, ty.to_owned());
+                }
+                let return_type = closure.return_type.clone();
+                if let Some(ty) = &return_type {
+                    self.valid_type(ty)?;
+                }
+                self.body(
+                    &mut closure.body,
+                    &mut inner_variables,
+                    class,
+                    return_type.as_deref(),
+                    true,
+                )?;
+                self.position.set(position);
+                "func".into()
+            }
             Expression::Array(values) => {
                 let mut element = None;
                 for value in values {
@@ -805,6 +837,9 @@ impl Checker {
         return_type: Option<&str>,
         implicit_return: bool,
     ) -> Result<(), Error> {
+        for id in super::basic::closure_bindings(body) {
+            variables.entry(id).or_insert_with(|| "func".into());
+        }
         if body.is_empty() && implicit_return {
             if let Some(expected) = return_type {
                 self.compatible(expected, "null")?;
@@ -1131,20 +1166,93 @@ fn collect_positions(
             Statement::Function { body, .. } => collect_positions(body, positions, output),
             Statement::Class(class) => collect_positions(&class.methods, positions, output),
             Statement::Mixin(mixin) => collect_positions(&mixin.methods, positions, output),
+            Statement::Assign { value, .. }
+            | Statement::Print(value)
+            | Statement::Discard(value)
+            | Statement::Expression(value) => {
+                collect_expression_positions(value, positions, output);
+            }
+            Statement::Return(Some(value)) => {
+                collect_expression_positions(value, positions, output);
+            }
+            Statement::SetMember {
+                receiver, value, ..
+            } => {
+                collect_expression_positions(receiver, positions, output);
+                collect_expression_positions(value, positions, output);
+            }
+            Statement::SetIndex {
+                receiver,
+                index,
+                value,
+            } => {
+                collect_expression_positions(receiver, positions, output);
+                collect_expression_positions(index, positions, output);
+                collect_expression_positions(value, positions, output);
+            }
             Statement::Conditional {
+                condition,
                 then_body,
                 elifs,
                 else_body,
-                ..
             } => {
+                collect_expression_positions(condition, positions, output);
                 collect_positions(then_body, positions, output);
-                for (_, body) in elifs {
+                for (condition, body) in elifs {
+                    collect_expression_positions(condition, positions, output);
                     collect_positions(body, positions, output);
                 }
                 collect_positions(else_body, positions, output);
             }
             _ => {}
         }
+    }
+}
+
+fn collect_expression_positions(
+    expression: &Expression,
+    positions: &mut impl Iterator<Item = (usize, usize)>,
+    output: &mut HashMap<usize, (usize, usize)>,
+) {
+    let mut visit = |value: &Expression| collect_expression_positions(value, positions, output);
+    match expression {
+        Expression::Closure(closure) => {
+            collect_positions(&closure.borrow().body, positions, output);
+        }
+        Expression::Array(values)
+        | Expression::Call(_, values)
+        | Expression::SuperMethod(_, _, _, values)
+        | Expression::ImplicitClassCall(_, values)
+        | Expression::Construct(_, values)
+        | Expression::ImplicitCall(_, values) => {
+            for value in values {
+                visit(value);
+            }
+        }
+        Expression::Map(entries) => {
+            for (key, value) in entries {
+                visit(key);
+                visit(value);
+            }
+        }
+        Expression::Index(left, right) | Expression::Binary(_, left, right) => {
+            visit(left);
+            visit(right);
+        }
+        Expression::Concat(receiver, values)
+        | Expression::Invoke(receiver, values)
+        | Expression::Method(receiver, _, values) => {
+            visit(receiver);
+            for value in values {
+                visit(value);
+            }
+        }
+        Expression::BuiltinPrint(value)
+        | Expression::Member(value, _, _)
+        | Expression::Unary(_, value)
+        | Expression::Cast(value, _)
+        | Expression::Keyword(_, value) => visit(value),
+        _ => {}
     }
 }
 

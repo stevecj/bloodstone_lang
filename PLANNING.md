@@ -70,17 +70,18 @@ double = def $_(x){ x * 2 }
 ```
 
 Both body forms use the same function and closure semantics. The brace form
-also applies to named functions and methods. An arrow syntax for anonymous
-functions remains a possible future addition.
+also applies to named functions and methods.
 
 Closures capture lexical bindings. Captured `var` bindings are shared with
 the enclosing function and other closures, while immutable bindings retain
 their values. A closure uses the `$context` in which it is created as its
 default `$context` argument. A closure retains a reference to `self` if
-`$context`, `self`, or `super` is referred to within the closure, and does
-not retain `self` otherwise. Explicitly passing `$context` overrides the
-default for that call. Within a closure, member access must use `self` or
-an `@` prefix; an `@` access counts as a reference to `self`.
+`$context`, `self`, or `super` is referred to within the closure; otherwise
+its default context does not retain `self`. Explicitly passing `$context`
+overrides the default for that call. Within a closure, member access must
+use `self` or an `@` prefix; an `@` access counts as a reference to
+`self`. Captured values can independently retain `self`, even when the
+closure does not retain it through its default context.
 
 ## Date and time
 

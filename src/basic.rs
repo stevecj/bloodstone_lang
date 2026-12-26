@@ -53,6 +53,7 @@ pub fn compile(source: &str) -> Result<String, Error> {
                 emit_function(
                     &mut output,
                     &format!("_bloodstone_function_{name}"),
+                    parameter_specs,
                     parameter_types,
                     return_type.as_deref(),
                     body,
@@ -80,6 +81,7 @@ pub fn compile(source: &str) -> Result<String, Error> {
                         emit_function(
                             &mut output,
                             &method_rust_name(&class.name, *method_kind, name),
+                            parameter_specs,
                             parameter_types,
                             return_type.as_deref(),
                             body,
@@ -109,6 +111,7 @@ pub fn compile(source: &str) -> Result<String, Error> {
                         emit_function(
                             &mut output,
                             &method_rust_name(&mixin.name, MethodKind::Mixin, name),
+                            parameter_specs,
                             parameter_types,
                             return_type.as_deref(),
                             body,
@@ -269,38 +272,10 @@ fn emit_call_arguments(output: &mut String, specs: &[ParameterSpec], receiver: b
     }
 }
 
-fn statement_mutates_parameter(statement: &Statement, index: usize) -> bool {
-    match statement {
-        Statement::Assign {
-            variable,
-            mutable,
-            declaration: false,
-            ..
-        } => *mutable && *variable == index,
-        Statement::Conditional {
-            then_body,
-            elifs,
-            else_body,
-            ..
-        } => {
-            then_body
-                .iter()
-                .any(|body| statement_mutates_parameter(body, index))
-                || elifs.iter().any(|(_, body)| {
-                    body.iter()
-                        .any(|body| statement_mutates_parameter(body, index))
-                })
-                || else_body
-                    .iter()
-                    .any(|body| statement_mutates_parameter(body, index))
-        }
-        _ => false,
-    }
-}
-
 fn emit_function(
     output: &mut String,
     name: &str,
+    parameter_specs: &[ParameterSpec],
     parameter_types: &[Option<String>],
     return_type: Option<&str>,
     body: &[Statement],
@@ -310,36 +285,25 @@ fn emit_function(
         "#[allow(dead_code, non_snake_case, unreachable_code)]\nfn {name}("
     ));
     output.push_str("_bloodstone_context: std::rc::Rc<BloodstoneContext>");
-    for (index, annotation) in parameter_types.iter().enumerate() {
-        output.push_str(", ");
-        if annotation.as_deref().is_none_or(|ty| ty == "any")
-            && body
-                .iter()
-                .any(|statement| statement_mutates_parameter(statement, index))
-        {
-            output.push_str(&format!("mut _bloodstone_{index}: BloodstoneValue"));
-        } else {
-            output.push_str(&format!("_bloodstone_{index}: BloodstoneValue"));
-        }
+    for (index, _) in parameter_types.iter().enumerate() {
+        output.push_str(&format!(", _bloodstone_{index}: BloodstoneValue"));
     }
     output.push_str(") -> BloodstoneValue {\n");
     output.push_str("    let _bloodstone_self = _bloodstone_context.receiver.clone();\n");
     output.push_str("    let _bloodstone_class_self = _bloodstone_self.clone();\n");
     for (index, annotation) in parameter_types.iter().enumerate() {
         if let Some(annotation) = annotation.as_deref().filter(|ty| *ty != "any") {
-            let mutable = if body
-                .iter()
-                .any(|statement| statement_mutates_parameter(statement, index))
-            {
-                "mut "
-            } else {
-                ""
-            };
             output.push_str(&format!(
-                "    let {mutable}_bloodstone_{index} = _bloodstone_check_type(_bloodstone_{index}, {annotation:?});\n"
+                "    let _bloodstone_{index} = _bloodstone_check_type(_bloodstone_{index}, {annotation:?});\n"
+            ));
+        }
+        if parameter_specs[index].mutable {
+            output.push_str(&format!(
+                "    let _bloodstone_{index} = std::rc::Rc::new(std::cell::RefCell::new(_bloodstone_{index}));\n"
             ));
         }
     }
+    emit_closure_bindings(output, body);
     if return_type.is_some_and(|ty| ty != "any") {
         output.push_str("    let _bloodstone_result = (|| -> BloodstoneValue {\n");
     }
@@ -365,6 +329,179 @@ fn emit_function_thunk(output: &mut String, function: &str, name: &str, specs: &
     output.push_str(&format!("    {function}(_bloodstone_context"));
     emit_call_arguments(output, specs, true);
     output.push_str(")\n}\n");
+}
+
+fn emit_closure(closure: &Closure) -> String {
+    let mut output = String::from("{\n");
+    let context = if closure.captures_context {
+        "_bloodstone_context.clone()"
+    } else {
+        "_bloodstone_empty_context()"
+    };
+    output.push_str(&format!("let _bloodstone_closure_context = {context};\n"));
+    if let Some(binding) = closure.binding {
+        output.push_str(&format!(
+            "let _bloodstone_definition_cell = _bloodstone_{binding}.clone();\n"
+        ));
+    }
+    for variable in &closure.captures {
+        output.push_str(&format!(
+            "let _bloodstone_{0} = _bloodstone_{0}.clone();\n",
+            variable.id
+        ));
+    }
+    output.push_str("let _bloodstone_closure = move |_bloodstone_context: std::rc::Rc<BloodstoneContext>, arguments: Vec<BloodstoneValue>| -> BloodstoneValue {\n");
+    output.push_str(&format!("let name = {:?};\n", closure.name));
+    emit_argument_setup(&mut output, &closure.parameter_specs);
+    for (index, ((id, spec), annotation)) in closure
+        .parameter_ids
+        .iter()
+        .zip(&closure.parameter_specs)
+        .zip(&closure.parameter_types)
+        .enumerate()
+    {
+        let value = if spec.variadic {
+            "BloodstoneValue::Array(std::mem::take(&mut _bloodstone_bound.rest))".to_owned()
+        } else if let Some(default) = &spec.default {
+            format!(
+                "_bloodstone_bound.values[{index}].take().unwrap_or_else(|| {})",
+                default.bloodstone_rust()
+            )
+        } else {
+            format!("_bloodstone_bound.values[{index}].take().expect(\"argument bound\")")
+        };
+        let value = if let Some(annotation) = annotation.as_deref().filter(|ty| *ty != "any") {
+            format!("_bloodstone_check_type({value}, {annotation:?})")
+        } else {
+            value
+        };
+        let value = if spec.mutable {
+            format!("std::rc::Rc::new(std::cell::RefCell::new({value}))")
+        } else {
+            value
+        };
+        output.push_str(&format!("let _bloodstone_{id} = {value};\n"));
+    }
+    output.push_str("let _bloodstone_self = _bloodstone_context.receiver.clone();\nlet _bloodstone_class_self = _bloodstone_self.clone();\n");
+    emit_closure_bindings(&mut output, &closure.body);
+    if closure.return_type.as_deref().is_some_and(|ty| ty != "any") {
+        output.push_str("let _bloodstone_result = (|| -> BloodstoneValue {\n");
+    }
+    for (index, statement) in closure.body.iter().enumerate() {
+        emit_statement(&mut output, statement, index + 1 == closure.body.len());
+    }
+    if closure.body.is_empty() {
+        output.push_str("BloodstoneValue::Null\n");
+    }
+    if let Some(annotation) = closure.return_type.as_deref().filter(|ty| *ty != "any") {
+        output.push_str(&format!(
+            "}})();\n_bloodstone_check_type(_bloodstone_result, {annotation:?})\n"
+        ));
+    }
+    output.push_str("};\nlet _bloodstone_function = BloodstoneValue::Function(std::rc::Rc::new(BloodstoneFunction { target: BloodstoneFunctionTarget::Closure(std::rc::Rc::new(_bloodstone_closure)), context: _bloodstone_closure_context }));\n");
+    if closure.binding.is_some() {
+        output.push_str(
+            "*_bloodstone_definition_cell.borrow_mut() = _bloodstone_function.clone();\n",
+        );
+    }
+    output.push_str("_bloodstone_function\n}");
+    output
+}
+
+fn emit_closure_bindings(output: &mut String, body: &[Statement]) {
+    for id in closure_bindings(body) {
+        output.push_str(&format!("let _bloodstone_{id} = std::rc::Rc::new(std::cell::RefCell::new(BloodstoneValue::Null));\n"));
+    }
+}
+
+pub(super) fn closure_bindings(body: &[Statement]) -> Vec<usize> {
+    fn expression(value: &Expression, bindings: &mut Vec<usize>) {
+        match value {
+            Expression::Closure(closure) => {
+                if let Some(id) = closure.borrow().binding {
+                    bindings.push(id);
+                }
+            }
+            Expression::Array(values)
+            | Expression::Call(_, values)
+            | Expression::SuperMethod(_, _, _, values)
+            | Expression::ImplicitClassCall(_, values)
+            | Expression::Construct(_, values)
+            | Expression::ImplicitCall(_, values) => {
+                for value in values {
+                    expression(value, bindings);
+                }
+            }
+            Expression::Map(entries) => {
+                for (key, value) in entries {
+                    expression(key, bindings);
+                    expression(value, bindings);
+                }
+            }
+            Expression::Index(left, right) | Expression::Binary(_, left, right) => {
+                expression(left, bindings);
+                expression(right, bindings);
+            }
+            Expression::Concat(receiver, values)
+            | Expression::Invoke(receiver, values)
+            | Expression::Method(receiver, _, values) => {
+                expression(receiver, bindings);
+                for value in values {
+                    expression(value, bindings);
+                }
+            }
+            Expression::BuiltinPrint(value)
+            | Expression::Member(value, _, _)
+            | Expression::Unary(_, value)
+            | Expression::Cast(value, _)
+            | Expression::Keyword(_, value) => expression(value, bindings),
+            _ => {}
+        }
+    }
+    fn statements(body: &[Statement], bindings: &mut Vec<usize>) {
+        for statement in body {
+            match statement {
+                Statement::Assign { value, .. }
+                | Statement::Print(value)
+                | Statement::Discard(value)
+                | Statement::Expression(value) => expression(value, bindings),
+                Statement::Return(Some(value)) => expression(value, bindings),
+                Statement::SetMember {
+                    receiver, value, ..
+                } => {
+                    expression(receiver, bindings);
+                    expression(value, bindings);
+                }
+                Statement::SetIndex {
+                    receiver,
+                    index,
+                    value,
+                } => {
+                    expression(receiver, bindings);
+                    expression(index, bindings);
+                    expression(value, bindings);
+                }
+                Statement::Conditional {
+                    condition,
+                    then_body,
+                    elifs,
+                    else_body,
+                } => {
+                    expression(condition, bindings);
+                    statements(then_body, bindings);
+                    for (condition, body) in elifs {
+                        expression(condition, bindings);
+                        statements(body, bindings);
+                    }
+                    statements(else_body, bindings);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut bindings = Vec::new();
+    statements(body, &mut bindings);
+    bindings
 }
 
 fn class_map(statements: &[Statement]) -> HashMap<String, &Class> {
@@ -1739,18 +1876,25 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
                 None => value.bloodstone_rust(),
             };
             if *declaration {
-                let binding = if *mutable { "let mut " } else { "let " };
-                output.push_str(&format!(
-                    "    {binding}_bloodstone_{variable} = {};\n",
+                let value = if *mutable {
+                    format!("std::rc::Rc::new(std::cell::RefCell::new({value}))")
+                } else {
                     value
-                ));
+                };
+                output.push_str(&format!("    let _bloodstone_{variable} = {value};\n"));
                 if is_last {
-                    output.push_str(&format!("    _bloodstone_{variable}.clone()\n"));
+                    if *mutable {
+                        output.push_str(&format!("    {{ let value = _bloodstone_{variable}.borrow().clone(); value }}\n"));
+                    } else {
+                        output.push_str(&format!("    _bloodstone_{variable}.clone()\n"));
+                    }
                 }
             } else if *mutable {
-                output.push_str(&format!("    _bloodstone_{variable} = {};\n", value));
+                output.push_str(&format!("    {{ let value = {value}; *_bloodstone_{variable}.borrow_mut() = value; }}\n"));
                 if is_last {
-                    output.push_str(&format!("    _bloodstone_{variable}.clone()\n"));
+                    output.push_str(&format!(
+                        "    {{ let value = _bloodstone_{variable}.borrow().clone(); value }}\n"
+                    ));
                 }
             } else {
                 unreachable!("immutable rebindings are rejected by the parser")
@@ -1922,6 +2066,20 @@ pub(crate) struct ParameterSpec {
     pub(crate) default: Option<Expression>,
     pub(crate) keyword_only: bool,
     pub(crate) variadic: bool,
+    pub(crate) mutable: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Closure {
+    pub(crate) name: String,
+    pub(crate) binding: Option<usize>,
+    pub(crate) parameter_specs: Vec<ParameterSpec>,
+    pub(crate) parameter_types: Vec<Option<String>>,
+    pub(crate) parameter_ids: Vec<usize>,
+    pub(crate) return_type: Option<String>,
+    pub(crate) body: Vec<Statement>,
+    pub(crate) captures: Vec<Variable>,
+    pub(crate) captures_context: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1984,6 +2142,7 @@ enum ValueType {
     Float,
     Bool,
     Dynamic,
+    FunctionCell,
     Class,
 }
 
@@ -1995,6 +2154,7 @@ impl fmt::Display for ValueType {
             Self::Float => write!(f, "float"),
             Self::Bool => write!(f, "bool"),
             Self::Dynamic => write!(f, "value"),
+            Self::FunctionCell => write!(f, "value"),
             Self::Class => write!(f, "class"),
         }
     }
@@ -2072,6 +2232,7 @@ pub(crate) enum Expression {
     Concat(Box<Expression>, Vec<Expression>),
     Call(String, Vec<Expression>),
     FunctionValue(String),
+    Closure(std::rc::Rc<std::cell::RefCell<Closure>>),
     ImplicitValue(String, String, MethodKind),
     Invoke(Box<Expression>, Vec<Expression>),
     ContextValue,
@@ -2100,7 +2261,12 @@ impl Expression {
             Self::Null => "false".into(),
             Self::String(_) | Self::Integer(_) | Self::Float(_) => "true".into(),
             Self::Variable(variable) => {
-                format!("_bloodstone_truthy(&_bloodstone_{})", variable.id)
+                let read = if variable.mutable || variable.value_type == ValueType::FunctionCell {
+                    ".borrow()"
+                } else {
+                    ""
+                };
+                format!("_bloodstone_truthy(&_bloodstone_{}{read})", variable.id)
             }
             Self::SelfRef => "_bloodstone_truthy(&_bloodstone_self)".into(),
             _ => format!("_bloodstone_truthy(&{})", self.bloodstone_rust()),
@@ -2112,6 +2278,7 @@ impl Expression {
             Self::Variable(..)
             | Self::Call(..)
             | Self::FunctionValue(..)
+            | Self::Closure(..)
             | Self::ImplicitValue(..)
             | Self::Invoke(..)
             | Self::ContextValue
@@ -2152,6 +2319,7 @@ impl Expression {
             Self::Bool(_) => ValueType::Bool,
             Self::Call(..)
             | Self::FunctionValue(..)
+            | Self::Closure(..)
             | Self::ImplicitValue(..)
             | Self::Invoke(..)
             | Self::ContextValue
@@ -2171,6 +2339,9 @@ impl Expression {
             | Self::Keyword(..) => ValueType::Dynamic,
             Self::Array(..) | Self::Map(..) | Self::Index(..) => ValueType::Dynamic,
             Self::ClassRef(..) | Self::ClassSelfRef => ValueType::Class,
+            Self::Variable(variable) if variable.value_type == ValueType::FunctionCell => {
+                ValueType::Dynamic
+            }
             Self::Variable(variable) => variable.value_type,
         }
     }
@@ -2236,8 +2407,18 @@ impl Expression {
                 "BloodstoneValue::Keyword({name:?}, Box::new({}))",
                 value.bloodstone_rust()
             ),
-            Self::Variable(variable) => format!("_bloodstone_{}.clone()", variable.id),
+            Self::Variable(variable) => {
+                if variable.mutable || variable.value_type == ValueType::FunctionCell {
+                    format!(
+                        "{{ let value = _bloodstone_{}.borrow().clone(); value }}",
+                        variable.id
+                    )
+                } else {
+                    format!("_bloodstone_{}.clone()", variable.id)
+                }
+            }
             Self::FunctionValue(name) => format!("_bloodstone_function_value({name:?})"),
+            Self::Closure(closure) => emit_closure(&closure.borrow()),
             Self::ImplicitValue(owner, name, kind) => {
                 if *kind == MethodKind::Mixin {
                     format!(
@@ -2330,7 +2511,9 @@ impl Expression {
                         ValueType::Integer | ValueType::Float | ValueType::Bool => {
                             argument.to_string_rust()
                         }
-                        ValueType::Dynamic => format!("({}).text()", argument.rust()),
+                        ValueType::Dynamic | ValueType::FunctionCell => {
+                            format!("({}).text()", argument.rust())
+                        }
                         ValueType::Class => format!("({}).text()", argument.rust()),
                     };
                     output.push_str(&format!("_bloodstone_result.push_str(&{value}); "));
@@ -2343,6 +2526,12 @@ impl Expression {
 }
 
 type ScopedCall = (String, String, Vec<Option<String>>, usize, usize);
+
+struct ClosureFrame {
+    boundary: usize,
+    captures: HashMap<usize, Variable>,
+    captures_context: bool,
+}
 
 struct Parser<'a> {
     source: &'a str,
@@ -2373,6 +2562,8 @@ struct Parser<'a> {
     implicit_calls: Vec<ScopedCall>,
     statement_positions: Vec<(usize, usize)>,
     grouping_depth: usize,
+    next_variable_id: usize,
+    closure_frames: Vec<ClosureFrame>,
 }
 
 fn invalid_member_name(name: &str) -> bool {
@@ -2444,6 +2635,22 @@ impl<'a> Parser<'a> {
             implicit_calls: Vec::new(),
             statement_positions: Vec::new(),
             grouping_depth: 0,
+            next_variable_id: 0,
+            closure_frames: Vec::new(),
+        }
+    }
+
+    fn capture_variable(&mut self, variable: Variable) {
+        for frame in &mut self.closure_frames {
+            if variable.id < frame.boundary {
+                frame.captures.insert(variable.id, variable);
+            }
+        }
+    }
+
+    fn capture_context(&mut self) {
+        for frame in &mut self.closure_frames {
+            frame.captures_context = true;
         }
     }
 
@@ -3177,11 +3384,12 @@ impl<'a> Parser<'a> {
             return self.mixin();
         }
         if self.at_keyword("def") {
-            if self.in_function {
-                return Err(self.error("nested function definitions are not supported"));
-            }
             for _ in 0..3 {
                 self.advance();
+            }
+            if self.in_function {
+                let (_, value) = self.closure()?;
+                return Ok(Statement::Expression(value));
             }
             return self.function();
         }
@@ -3240,10 +3448,11 @@ impl<'a> Parser<'a> {
             self.skip_space();
             let value = self.expression()?;
             let variable = Variable {
-                id: self.variables.len(),
+                id: self.next_variable_id,
                 value_type: ValueType::Dynamic,
                 mutable: true,
             };
+            self.next_variable_id += 1;
             self.variables.insert(name.clone(), variable);
             self.mutable_variables.insert(name);
             return Ok(Statement::Assign {
@@ -3297,10 +3506,12 @@ impl<'a> Parser<'a> {
                         });
                     }
                     variable.value_type = ValueType::Dynamic;
-                    (*variable, false)
+                    let variable = *variable;
+                    self.capture_variable(variable);
+                    (variable, false)
                 } else {
                     let variable = Variable {
-                        id: self.variables.len(),
+                        id: self.next_variable_id,
                         value_type: if annotation.as_deref() == Some("any") {
                             ValueType::Dynamic
                         } else {
@@ -3308,6 +3519,7 @@ impl<'a> Parser<'a> {
                         },
                         mutable: false,
                     };
+                    self.next_variable_id += 1;
                     self.variables.insert(name.to_owned(), variable);
                     (variable, true)
                 };
@@ -3813,13 +4025,21 @@ impl<'a> Parser<'a> {
     }
 
     fn function(&mut self) -> Result<Statement, Error> {
+        let nested = self.in_function;
+        if !nested {
+            self.next_variable_id = 0;
+        }
         let position = *self
             .statement_positions
             .last()
             .expect("function declaration has a source position");
         self.skip_inline_space();
         let mut method_kind = self.current_method_kind.unwrap_or(MethodKind::Function);
-        let mut name = if self.peek() == Some('$') {
+        let mut name = if nested && self.source[self.offset..].starts_with("$_") {
+            self.advance();
+            self.advance();
+            "$_".to_owned()
+        } else if self.peek() == Some('$') {
             if self.current_class.is_none() && self.current_mixin.is_none() {
                 return Err(self.error("special methods must be defined inside a class or mixin"));
             }
@@ -3863,7 +4083,8 @@ impl<'a> Parser<'a> {
         {
             return Err(self.error(format!("cannot define function '{name}'")));
         }
-        if self.current_class.is_none()
+        if !nested
+            && self.current_class.is_none()
             && self.current_mixin.is_none()
             && self.functions.contains_key(&name)
         {
@@ -3984,11 +4205,13 @@ impl<'a> Parser<'a> {
                     default,
                     keyword_only,
                     variadic: is_variadic,
+                    mutable,
                 });
                 if is_variadic {
                     keyword_only = true;
                 }
-                let id = parameters.len();
+                let id = self.next_variable_id;
+                self.next_variable_id += 1;
                 if parameters
                     .insert(
                         param.clone(),
@@ -4046,16 +4269,31 @@ impl<'a> Parser<'a> {
             return Err(self.error("expected a newline or ';' after function header"));
         }
         let count = parameters.len();
-        if method_kind == MethodKind::Function {
+        if !nested && method_kind == MethodKind::Function {
             self.functions.insert(name.clone(), parameter_specs.clone());
         }
-        let outer_variables = std::mem::replace(&mut self.variables, parameters);
+        let mut body_variables = if nested {
+            self.variables.clone()
+        } else {
+            HashMap::new()
+        };
+        let mut body_mutable_variables = if nested {
+            self.mutable_variables.clone()
+        } else {
+            HashSet::new()
+        };
+        for (name, variable) in parameters {
+            body_mutable_variables.remove(&name);
+            body_variables.insert(name, variable);
+        }
+        body_mutable_variables.extend(mutable_parameters);
+        let outer_variables = std::mem::replace(&mut self.variables, body_variables);
         let outer_mutable_variables =
-            std::mem::replace(&mut self.mutable_variables, mutable_parameters);
+            std::mem::replace(&mut self.mutable_variables, body_mutable_variables);
         let outer_method_kind = self.current_method_kind.replace(method_kind);
         self.in_function = true;
         let body = self.block(true, braced)?;
-        self.in_function = false;
+        self.in_function = nested;
         self.current_method_kind = outer_method_kind;
         self.variables = outer_variables;
         self.mutable_variables = outer_mutable_variables;
@@ -4069,6 +4307,74 @@ impl<'a> Parser<'a> {
             body,
             method_kind,
         })
+    }
+
+    fn closure(&mut self) -> Result<(String, Expression), Error> {
+        let position = (self.offset, self.line, self.column);
+        self.skip_inline_space();
+        let prospective_name = if self.source[self.offset..].starts_with("$_") {
+            "$_".to_owned()
+        } else {
+            self.identifier()?.to_owned()
+        };
+        (self.offset, self.line, self.column) = position;
+        let binding = if prospective_name == "$_" {
+            None
+        } else {
+            if self.variables.contains_key(&prospective_name) {
+                return Err(self.error(format!("variable '{prospective_name}' is already defined")));
+            }
+            let id = self.next_variable_id;
+            self.next_variable_id += 1;
+            self.variables.insert(
+                prospective_name,
+                Variable {
+                    id,
+                    value_type: ValueType::FunctionCell,
+                    mutable: false,
+                },
+            );
+            Some(id)
+        };
+        let boundary = self.next_variable_id;
+        self.closure_frames.push(ClosureFrame {
+            boundary,
+            captures: HashMap::new(),
+            captures_context: false,
+        });
+        let grouping_depth = std::mem::replace(&mut self.grouping_depth, 0);
+        let function = self.function()?;
+        self.grouping_depth = grouping_depth;
+        let frame = self.closure_frames.pop().expect("closure frame");
+        let Statement::Function {
+            name,
+            parameter_specs,
+            parameter_types,
+            return_type,
+            body,
+            ..
+        } = function
+        else {
+            unreachable!()
+        };
+        let parameter_ids = (boundary..boundary + parameter_specs.len()).collect();
+        let mut captures: Vec<_> = frame.captures.into_values().collect();
+        captures.sort_by_key(|variable| variable.id);
+        let closure = Closure {
+            name: name.clone(),
+            binding,
+            parameter_specs,
+            parameter_types,
+            parameter_ids,
+            return_type,
+            body,
+            captures,
+            captures_context: frame.captures_context,
+        };
+        Ok((
+            name,
+            Expression::Closure(std::rc::Rc::new(std::cell::RefCell::new(closure))),
+        ))
     }
 
     fn type_annotation(&mut self) -> Result<Option<String>, Error> {
@@ -4454,6 +4760,7 @@ impl<'a> Parser<'a> {
                 if !self.in_function {
                     return Err(self.error("'$context' is only available inside functions"));
                 }
+                self.capture_context();
                 Ok(Expression::ContextValue)
             }
             Some('\'' | '"') => Ok(Expression::String(self.string()?)),
@@ -4512,6 +4819,7 @@ impl<'a> Parser<'a> {
                 Ok(value)
             }
             Some('@') => {
+                self.capture_context();
                 let (line, column) = (self.line, self.column);
                 self.advance();
                 let name = self.identifier()?.to_owned();
@@ -4556,6 +4864,10 @@ impl<'a> Parser<'a> {
                 let column = self.column;
                 let name = self.identifier()?;
                 self.skip_inline_space();
+                if name == "def" && self.in_function {
+                    let (_, value) = self.closure()?;
+                    return Ok(value);
+                }
                 if name == "true" {
                     return Ok(Expression::Bool(true));
                 }
@@ -4567,6 +4879,7 @@ impl<'a> Parser<'a> {
                 }
                 if name == "self" {
                     if self.in_function {
+                        self.capture_context();
                         return match self.current_method_kind {
                             Some(MethodKind::Class | MethodKind::Hierarchy) => {
                                 Ok(Expression::ClassSelfRef)
@@ -4584,6 +4897,7 @@ impl<'a> Parser<'a> {
                     });
                 }
                 if name == "super" {
+                    self.capture_context();
                     if self.current_method_kind == Some(MethodKind::Mixin) {
                         if let Some(mixin) = &self.current_mixin {
                             return Ok(Expression::SuperRef(mixin.clone(), MethodKind::Mixin));
@@ -4606,19 +4920,29 @@ impl<'a> Parser<'a> {
                     });
                 }
                 if self.peek() == Some('(') {
+                    let callable = self.variables.get(name).copied();
+                    if let Some(variable) = callable {
+                        self.capture_variable(variable);
+                    }
                     self.advance();
                     let mut arguments = self.call_arguments()?;
-                    if let Some(variable) = self.variables.get(name) {
+                    if let Some(variable) = callable {
                         return Ok(Expression::Invoke(
-                            Box::new(Expression::Variable(*variable)),
+                            Box::new(Expression::Variable(variable)),
                             arguments,
                         ));
                     }
                     if name == "println" {
-                        if self.current_mixin.is_some() && self.in_function {
+                        if self.current_mixin.is_some()
+                            && self.in_function
+                            && self.closure_frames.is_empty()
+                        {
                             return Ok(Expression::ImplicitCall(name.to_owned(), arguments));
                         }
-                        if self.current_class.is_some() && self.in_function {
+                        if self.current_class.is_some()
+                            && self.in_function
+                            && self.closure_frames.is_empty()
+                        {
                             if matches!(
                                 self.current_method_kind,
                                 Some(MethodKind::Class | MethodKind::Hierarchy)
@@ -4653,10 +4977,15 @@ impl<'a> Parser<'a> {
                     }
                     if self.current_method_kind == Some(MethodKind::Mixin)
                         && self.current_mixin.is_some()
+                        && self.closure_frames.is_empty()
                     {
                         return Ok(Expression::ImplicitCall(name.to_owned(), arguments));
                     }
-                    if let Some(class) = self.current_class.clone().filter(|_| self.in_function) {
+                    if let Some(class) = self
+                        .current_class
+                        .clone()
+                        .filter(|_| self.in_function && self.closure_frames.is_empty())
+                    {
                         if matches!(
                             self.current_method_kind,
                             Some(MethodKind::Class | MethodKind::Hierarchy)
@@ -4676,13 +5005,18 @@ impl<'a> Parser<'a> {
                         .push((name.to_owned(), argument_names(&arguments), line, column));
                     return Ok(Expression::Call(name.to_owned(), arguments));
                 }
-                if let Some(variable) = self.variables.get(name) {
-                    return Ok(Expression::Variable(*variable));
+                if let Some(variable) = self.variables.get(name).copied() {
+                    self.capture_variable(variable);
+                    return Ok(Expression::Variable(variable));
                 }
                 if matches!(name.chars().next(), Some('A'..='Z')) && self.peek() == Some('.') {
                     return Ok(Expression::ClassRef(name.to_owned()));
                 }
-                if let Some(mixin) = self.current_mixin.clone().filter(|_| self.in_function) {
+                if let Some(mixin) = self
+                    .current_mixin
+                    .clone()
+                    .filter(|_| self.in_function && self.closure_frames.is_empty())
+                {
                     self.mixin_implicit_values
                         .push((mixin.clone(), name.to_owned(), line, column));
                     return Ok(Expression::ImplicitValue(
@@ -4691,7 +5025,11 @@ impl<'a> Parser<'a> {
                         MethodKind::Mixin,
                     ));
                 }
-                if let Some(class) = self.current_class.clone().filter(|_| self.in_function) {
+                if let Some(class) = self
+                    .current_class
+                    .clone()
+                    .filter(|_| self.in_function && self.closure_frames.is_empty())
+                {
                     if matches!(
                         self.current_method_kind,
                         Some(MethodKind::Class | MethodKind::Hierarchy)

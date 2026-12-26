@@ -1946,10 +1946,6 @@ fn reports_invalid_function_definitions_and_calls() {
         ),
         ("end", "unexpected 'end'"),
         (
-            "def main()\nend\n\ndef f()\n def g()\n end\nend\n",
-            "nested function",
-        ),
-        (
             "def main()\n  outer = 1\n  return\nend\n\ndef f()\n outer\nend\n",
             "undefined variable 'outer'",
         ),
@@ -2164,12 +2160,12 @@ end
     assert_success(&generated);
     let generated = String::from_utf8(generated.stdout).unwrap();
     for expected in [
-        "let mut _bloodstone_0 = BloodstoneValue::from(127i8);",
-        "_bloodstone_0 = BloodstoneValue::from(128i16);",
-        "_bloodstone_0 = BloodstoneValue::from(-129i16);",
-        "_bloodstone_0 = BloodstoneValue::from(255u8);",
-        "_bloodstone_0 = BloodstoneValue::from(256u16);",
-        "_bloodstone_0 = BloodstoneValue::from(18446744073709551615u64);",
+        "RefCell::new(BloodstoneValue::from(127i8))",
+        "let value = BloodstoneValue::from(128i16);",
+        "let value = BloodstoneValue::from(-129i16);",
+        "let value = BloodstoneValue::from(255u8);",
+        "let value = BloodstoneValue::from(256u16);",
+        "let value = BloodstoneValue::from(18446744073709551615u64);",
         "-128i8",
         "1i16",
         "1i32",
@@ -2312,7 +2308,7 @@ end
     let generated = compiler().arg("--emit-rust").arg(&source).output().unwrap();
     assert_success(&generated);
     let generated = String::from_utf8(generated.stdout).unwrap();
-    assert!(generated.contains("_bloodstone_truthy(&_bloodstone_0)"));
+    assert!(generated.contains("_bloodstone_truthy(&_bloodstone_0.borrow())"));
     assert!(generated.contains("_bloodstone_truthy(&_bloodstone_self)"));
     assert!(!generated.contains("_bloodstone_truthy(&_bloodstone_0.clone())"));
     assert!(generated.contains("if false"));
@@ -3347,6 +3343,239 @@ def main(){
     let output = compiler().arg(&source).output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("expected '}' to close function"));
+}
+
+#[test]
+fn closures_capture_shared_bindings_and_escape() {
+    let dir = TestDir::new();
+    let source = dir.path("closures.bls");
+    fs::write(
+        &source,
+        r#"def make(var value)
+  def increment(){ value = value + 1; value }
+  def read(){ value }
+          value = value + 1
+  [increment, read]
+end
+def nested(var value)
+  def outer(){ def $_(){ value = value + 1; value } }
+  outer()
+end
+def early()
+  callback = def $_() -> i8{ return 7i8 }
+  println(callback())
+  8
+end
+def main()
+  callbacks = make(10)
+  println(callbacks[0]())
+  println(callbacks[1]())
+  plus = def $_(x: i8) -> i8{ x + 2i8 }
+  println(plus(3i8))
+  alias = def twice(x){ x * 2 }
+  println(alias(4))
+  println(twice(5))
+  def choose(flag)
+    if flag
+      choose(false)
+    else
+      7
+    end
+  end
+  println(choose(true))
+  counter = nested(20)
+  println(counter())
+  println(counter())
+  println(early())
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("closures")),
+        b"12\n12\n5\n8\n10\n7\n21\n22\n7\n8\n"
+    );
+}
+
+#[test]
+fn closures_keep_and_override_lexical_context() {
+    let dir = TestDir::new();
+    let source = dir.path("closure_context.bls");
+    fs::write(
+        &source,
+        r#"class Ancestor
+  def label(){ 'ancestor' }
+end
+class Person < Ancestor
+  var name = 'default'
+  def init(name){ @name = name }
+  def context(){ $context }
+  def callback(){ def $_(){ @name } }
+  def nested(){ def $_(){ def $_(){ self.name } } }
+  def parent_label(){ def $_(){ super.label() } }
+end
+def main()
+  ada = Person.new('Ada')
+  grace = Person.new('Grace')
+  callback = ada.callback()
+  println(callback())
+  println(callback($context = grace.context()))
+  outer = ada.nested()
+  inner = outer()
+  println(inner())
+  parent = ada.parent_label()
+  println(parent())
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("closure_context")),
+        b"Ada\nGrace\nAda\nancestor\n"
+    );
+}
+
+#[test]
+fn closures_reject_implicit_member_access() {
+    let dir = TestDir::new();
+    let source = dir.path("closure_members.bls");
+    for member in ["name", "greet()"] {
+        fs::write(
+            &source,
+            format!(
+                "class Person\n name = 'Ada'\n def greet(){{ name }}\n def callback(){{ def $_(){{ {member} }} }}\nend\ndef main(){{}}\n"
+            ),
+        )
+        .unwrap();
+        let output = compiler().arg(&source).output().unwrap();
+        assert!(!output.status.success(), "accepted {member}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("undefined"));
+    }
+}
+
+#[test]
+fn closures_use_existing_argument_and_return_rules() {
+    let dir = TestDir::new();
+    let source = dir.path("closure_arguments.bls");
+    fs::write(
+        &source,
+        r#"def factory(prefix)
+  def $_(n: i16, *items: string, suffix = '!') -> string {
+    prefix.concat(n, ':', items.length(), suffix)
+  }
+end
+def main()
+  f = factory('n=')
+  println(f(2i8, 'a', 'b', suffix = '?'))
+  println(f(n = 3i8))
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("closure_arguments")),
+        b"n=2:2?\nn=3:0!\n"
+    );
+
+    fs::write(
+        &source,
+        "def main()\n f = def $_(x: i8) -> i8 { x }\n println(f('bad'))\nend\n",
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = Command::new(dir.path("closure_arguments"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expected i8"));
+}
+
+#[test]
+fn nested_definition_does_not_change_its_enclosing_call_target() {
+    let dir = TestDir::new();
+    let source = dir.path("closure_call_order.bls");
+    fs::write(
+        &source,
+        r#"def invoke(callback){ callback() }
+def main()
+  println(invoke(def invoke(){ 9 }))
+  println(invoke())
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(run_program(&dir.path("closure_call_order")), b"9\n9\n");
+}
+
+#[test]
+fn closures_retain_self_only_when_needed() {
+    let dir = TestDir::new();
+    let source = dir.path("closure_retention.bls");
+    fs::write(
+        &source,
+        r#"class Holder
+  value = 1
+  def without_self(){ def $_(){ 2 } }
+  def with_self(){ def $_(){ @value } }
+          def with_context(){ def $_(){ $context } }
+          def with_super(){ def $_(){ super } }
+          def nested_self(){ def $_(){ def $_(){ self } } }
+          def alias_self()
+            owner = self
+            def $_(){ owner }
+          end
+end
+def main(){}
+"#,
+    )
+    .unwrap();
+    let generated = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+    assert_success(&generated);
+    let mut rust = String::from_utf8(generated.stdout).unwrap();
+    rust.push_str(
+        r#"
+#[test]
+fn retained_receiver() {
+    for (method, retained) in [
+        ("without_self", false),
+        ("with_self", true),
+        ("with_context", true),
+        ("with_super", true),
+        ("nested_self", true),
+        ("alias_self", true),
+    ] {
+        let owner = _bloodstone_construct_Holder(vec![]);
+        let weak = match &owner {
+            BloodstoneValue::Object(object) => std::rc::Rc::downgrade(object),
+            _ => panic!("expected object"),
+        };
+        let callback = _bloodstone_apply(_bloodstone_get_member(owner.clone(), method), vec![]);
+        drop(owner);
+        assert_eq!(weak.upgrade().is_some(), retained);
+        drop(callback);
+        assert!(weak.upgrade().is_none());
+    }
+}
+"#,
+    );
+    let rust_source = dir.path("closure_retention.rs");
+    let executable = dir.path("closure_retention_test");
+    fs::write(&rust_source, rust).unwrap();
+    assert_success(
+        &Command::new("rustc")
+            .arg("--test")
+            .arg("--edition=2021")
+            .arg(&rust_source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap(),
+    );
+    assert_success(&Command::new(executable).output().unwrap());
 }
 
 #[test]
