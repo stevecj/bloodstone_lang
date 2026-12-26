@@ -381,3 +381,15 @@ cargo test double_quoted_escapes
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
+
+## License
+
+Bloodstone is licensed under the [BSD 2-Clause License](LICENSE), except
+that `src/runtime.rs` and `src/numeric.rs` are licensed under
+[0BSD](LICENSE-0BSD).
+
+Bloodstone-authored code included in compiler output, including runtime
+code and generated boilerplate, is also licensed under 0BSD. This does not
+change the license of the user's program or of any third-party code.
+Distributing generated programs does not require a Bloodstone license notice,
+though third-party components may have their own requirements.
