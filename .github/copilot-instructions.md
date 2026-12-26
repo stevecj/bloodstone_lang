@@ -34,3 +34,5 @@ executes real programs to verify code generation and the CLI.
 - Compile a program with `cargo run -- path/to/program.bls`; use `-o PATH`
   for its executable or `--emit-rust` to print the generated Rust instead.
 
+See [../CONTRIBUTING.md](../CONTRIBUTING.md) for the contributor guide.
+

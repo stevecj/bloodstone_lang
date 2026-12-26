@@ -525,12 +525,8 @@ println('hello'.$.repr())          # "hello"
 
 ## Development
 
-```sh
-cargo test
-cargo test double_quoted_escapes
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-```
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing, formatting,
+linting, and contribution guidance.
 
 ## License
 
