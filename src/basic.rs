@@ -112,6 +112,10 @@ pub fn compile(source: &str) -> Result<String, Error> {
 }
 
 fn method_rust_name(class: &str, kind: MethodKind, method: &str) -> String {
+    let method = match method.strip_prefix('$') {
+        Some(method) => format!("special_{method}"),
+        None => format!("ordinary_{method}"),
+    };
     format!(
         "_bloodstone_method_{}_{}_{}_{method}",
         class.len(),
@@ -421,6 +425,12 @@ fn method_name(method: &Statement) -> Option<&str> {
     }
 }
 
+pub(crate) fn display_method_name(name: &str) -> String {
+    name.strip_prefix('$')
+        .map(|method| format!("$.{method}"))
+        .unwrap_or_else(|| name.to_owned())
+}
+
 fn find_class_field<'a>(
     classes: &'a HashMap<String, &'a Class>,
     class: &str,
@@ -637,9 +647,28 @@ fn emit_dispatch(
     }
     output.push_str("        _ => false,\n    }\n}\n");
     output.push_str(r#"
+fn _bloodstone_display_method_name(name: &str) -> String {
+    name.strip_prefix('$')
+        .map(|method| format!("$.{method}"))
+        .unwrap_or_else(|| name.to_owned())
+}
+fn _bloodstone_check_special_result(name: &str, value: BloodstoneValue) -> BloodstoneValue {
+    if matches!(name, "$str" | "$repr") && !matches!(&value, BloodstoneValue::String(_)) {
+        eprintln!(
+            "bloodstone: {} must return a string, got {}",
+            _bloodstone_display_method_name(name),
+            value.kind()
+        );
+        std::process::exit(1);
+    }
+    value
+}
 fn _bloodstone_arity(name: &str, expected: usize, actual: usize) {
     if expected != actual {
-        eprintln!("bloodstone: method '{name}' expects {expected} argument(s), got {actual}");
+        eprintln!(
+            "bloodstone: method '{}' expects {expected} argument(s), got {actual}",
+            _bloodstone_display_method_name(name)
+        );
         std::process::exit(1);
     }
 }
@@ -686,24 +715,35 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
             }
         }
     }
-    output.push_str(r##"            (_, "to_s") => {
+    output.push_str(r##"            (_, "$str" | "$repr") => {
                 _bloodstone_arity(name, 0, arguments.len());
                 return BloodstoneValue::String(format!("#<{}>", class));
             }
             _ => {
-                eprintln!("bloodstone: undefined method '{name}' for {class}");
+                eprintln!(
+                    "bloodstone: undefined method '{}' for {class}",
+                    _bloodstone_display_method_name(name)
+                );
                 std::process::exit(1);
             }
         }
     }
     match (receiver, name) {
         (BloodstoneValue::String(value), "concat") => BloodstoneValue::String(BloodstoneValue::String(value).concat(arguments)),
-        (value, "to_s") => {
+        (value, "$str") => {
             _bloodstone_arity(name, 0, arguments.len());
-            BloodstoneValue::String(value.numeric_to_s())
+            BloodstoneValue::String(value.text())
+        }
+        (value, "$repr") => {
+            _bloodstone_arity(name, 0, arguments.len());
+            BloodstoneValue::String(value.repr())
         }
         (value, _) => {
-            eprintln!("bloodstone: undefined method '{name}' for {}", value.kind());
+            eprintln!(
+                "bloodstone: undefined method '{}' for {}",
+                _bloodstone_display_method_name(name),
+                value.kind()
+            );
             std::process::exit(1);
         }
     }
@@ -762,11 +802,14 @@ fn _bloodstone_invoke_class(receiver: BloodstoneValue, name: &str, arguments: Ve
     }
     output.push_str(
         r##"        _ => {
-            if name == "to_s" {
+            if matches!(name, "$str" | "$repr") {
                 _bloodstone_arity(name, 0, arguments.len());
                 return BloodstoneValue::String(format!("#<Class:{class}>"));
             }
-            eprintln!("bloodstone: undefined class method '{name}' for {class}");
+            eprintln!(
+                "bloodstone: undefined class method '{}' for {class}",
+                _bloodstone_display_method_name(name)
+            );
             std::process::exit(1);
         }
     }
@@ -817,7 +860,10 @@ fn _bloodstone_super_invoke(receiver: BloodstoneValue, defined_class: &str, name
     }
     output.push_str(
         r#"        _ => {
-            eprintln!("bloodstone: undefined superclass method '{name}' for {defined_class}");
+            eprintln!(
+                "bloodstone: undefined superclass method '{}' for {defined_class}",
+                _bloodstone_display_method_name(name)
+            );
             std::process::exit(1);
         }
     }
@@ -890,7 +936,10 @@ fn _bloodstone_super_class_invoke(receiver: BloodstoneValue, defined_class: &str
     }
     output.push_str(
         r#"        _ => {
-            eprintln!("bloodstone: undefined superclass class method '{name}' for {defined_class}");
+            eprintln!(
+                "bloodstone: undefined superclass class method '{}' for {defined_class}",
+                _bloodstone_display_method_name(name)
+            );
             std::process::exit(1);
         }
     }
@@ -965,7 +1014,10 @@ fn _bloodstone_mixin_super_invoke(receiver: BloodstoneValue, mixin: &str, name: 
     }
     output.push_str(
         r#"        _ => {
-            eprintln!("bloodstone: undefined superclass method '{name}' after mixin '{mixin}' for {class}");
+            eprintln!(
+                "bloodstone: undefined superclass method '{}' after mixin '{mixin}' for {class}",
+                _bloodstone_display_method_name(name)
+            );
             std::process::exit(1);
         }
     }
@@ -1561,7 +1613,6 @@ pub(crate) enum Expression {
     Bool(bool),
     Variable(Variable),
     Concat(Box<Expression>, Vec<Expression>),
-    ToString(Box<Expression>),
     Call(String, Vec<Expression>),
     BuiltinPrint(Box<Expression>),
     Null,
@@ -1626,7 +1677,7 @@ impl Expression {
 
     fn value_type(&self) -> ValueType {
         match self {
-            Self::String(_) | Self::Concat(..) | Self::ToString(_) => ValueType::String,
+            Self::String(_) | Self::Concat(..) => ValueType::String,
             Self::Integer(_) => ValueType::Integer,
             Self::Float(_) => ValueType::Float,
             Self::Bool(_) => ValueType::Bool,
@@ -1655,7 +1706,7 @@ impl Expression {
         }
         match self.value_type() {
             ValueType::Float => format!("format!(\"{{:?}}\", {})", self.rust()),
-            ValueType::Dynamic => format!("({}).numeric_to_s()", self.rust()),
+            ValueType::Dynamic => format!("({}).text()", self.rust()),
             ValueType::Bool => format!("{}.to_string()", self.rust()),
             ValueType::Class => format!("({}).text()", self.rust()),
             _ => format!("({}).to_string()", self.rust()),
@@ -1687,7 +1738,7 @@ impl Expression {
             Self::SuperRef(..) => unreachable!("super must be used for a method call"),
             Self::SuperMethod(class, kind, name, arguments) => {
                 let arguments = Self::arguments_rust(arguments);
-                match kind {
+                let call = match kind {
                     MethodKind::Instance => format!(
                         "_bloodstone_super_invoke(_bloodstone_self.clone(), {class:?}, {name:?}, vec![{arguments}])"
                     ),
@@ -1705,6 +1756,11 @@ impl Expression {
                         "_bloodstone_mixin_super_invoke(_bloodstone_self.clone(), {class:?}, {name:?}, vec![{arguments}])"
                     ),
                     MethodKind::Function => unreachable!("functions do not have super"),
+                };
+                if matches!(name.as_str(), "$str" | "$repr") {
+                    format!("_bloodstone_check_special_result({name:?}, {call})")
+                } else {
+                    call
                 }
             }
             Self::ImplicitClassCall(name, arguments) => {
@@ -1721,16 +1777,20 @@ impl Expression {
             Self::Member(receiver, name, _) => format!("({}).get_field({name:?})", receiver.rust()),
             Self::Method(receiver, name, arguments) => {
                 let arguments = Self::arguments_rust(arguments);
-                format!(
+                let call = format!(
                     "_bloodstone_invoke({}, {name:?}, vec![{arguments}])",
-                    receiver.rust()
-                )
+                    receiver.bloodstone_rust()
+                );
+                if matches!(name.as_str(), "$str" | "$repr") {
+                    format!("_bloodstone_check_special_result({name:?}, {call})")
+                } else {
+                    call
+                }
             }
             Self::ImplicitCall(name, arguments) => {
                 let arguments = Self::arguments_rust(arguments);
                 format!("_bloodstone_implicit_call(_bloodstone_self.clone(), {name:?}, vec![{arguments}])")
             }
-            Self::ToString(value) => value.to_string_rust(),
             Self::Call(name, arguments) => {
                 let arguments = Self::arguments_rust(arguments);
                 format!("_bloodstone_function_{name}({arguments})")
@@ -2694,7 +2754,7 @@ impl<'a> Parser<'a> {
                 } = &method
                 {
                     if methods.iter().any(|item| matches!(item, Statement::Function { name: existing, method_kind: existing_kind, .. } if existing == name && existing_kind == method_kind)) {
-                        return Err(self.error(format!("method '{name}' is already defined")));
+                                return Err(self.error(format!("method '{}' is already defined", display_method_name(name))));
                     }
                 }
                 methods.push(method);
@@ -3061,8 +3121,19 @@ impl<'a> Parser<'a> {
             .last()
             .expect("function declaration has a source position");
         self.skip_inline_space();
-        let mut name = self.identifier()?.to_owned();
         let mut method_kind = self.current_method_kind.unwrap_or(MethodKind::Function);
+        let mut name = if self.peek() == Some('$') {
+            if self.current_class.is_none() && self.current_mixin.is_none() {
+                return Err(self.error("special methods must be defined inside a class or mixin"));
+            }
+            self.advance();
+            self.skip_inline_space();
+            self.expect('.')?;
+            self.skip_inline_space();
+            format!("${}", self.identifier()?)
+        } else {
+            self.identifier()?.to_owned()
+        };
         if name == "class" && self.peek() == Some('.') {
             if self.current_class.is_none() {
                 return Err(self.error("class-side methods must be defined inside a class"));
@@ -3361,6 +3432,48 @@ impl<'a> Parser<'a> {
             self.advance();
             self.skip_space();
             let (line, column) = (self.line, self.column);
+            if self.peek() == Some('$') {
+                self.advance();
+                self.skip_inline_space();
+                self.expect('.')?;
+                self.skip_inline_space();
+                let method = self.identifier()?.to_owned();
+                self.skip_inline_space();
+                if self.peek() != Some('(') {
+                    return Err(self.error("special method access requires a call"));
+                }
+                self.advance();
+                self.grouping_depth += 1;
+                self.skip_space();
+                let mut arguments = Vec::new();
+                while self.peek() != Some(')') {
+                    arguments.push(self.expression()?);
+                    self.skip_space();
+                    if self.peek() != Some(',') {
+                        break;
+                    }
+                    self.advance();
+                    self.skip_space();
+                }
+                self.expect(')')?;
+                self.grouping_depth -= 1;
+                let name = format!("${method}");
+                if let Expression::SuperRef(class, kind) = receiver {
+                    if kind == MethodKind::Mixin {
+                        self.mixin_super_calls.push((
+                            class.clone(),
+                            name.clone(),
+                            arguments.len(),
+                            line,
+                            column,
+                        ));
+                    }
+                    receiver = Expression::SuperMethod(class, kind, name, arguments);
+                } else {
+                    receiver = Expression::Method(Box::new(receiver), name, arguments);
+                }
+                continue;
+            }
             let method = self.identifier()?;
             self.skip_inline_space();
             if self.peek() != Some('(') {
@@ -3444,21 +3557,6 @@ impl<'a> Parser<'a> {
                 (ValueType::String, "concat") => Expression::Concat(Box::new(receiver), arguments),
                 (ValueType::Dynamic, _) => {
                     Expression::Method(Box::new(receiver), method.to_owned(), arguments)
-                }
-                (ValueType::Integer | ValueType::Float | ValueType::Bool, "to_s")
-                    if arguments.is_empty() =>
-                {
-                    Expression::ToString(Box::new(receiver))
-                }
-                (
-                    value_type @ (ValueType::Integer | ValueType::Float | ValueType::Bool),
-                    "to_s",
-                ) => {
-                    return Err(Error {
-                        line,
-                        column,
-                        message: format!("{value_type} method 'to_s' takes no arguments"),
-                    });
                 }
                 (value_type, _) => {
                     return Err(Error {
@@ -3706,7 +3804,10 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), Some('0'..='9')) {
                 self.decimal_digits();
             } else {
-                if matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
+                if matches!(
+                    self.peek(),
+                    Some(c) if c.is_ascii_alphabetic() || matches!(c, '_' | '$')
+                ) {
                     return Err(self.error(
                         "a period after a number starts a float; use parentheses for method calls",
                     ));
@@ -4322,7 +4423,7 @@ mod tests {
     #[test]
     fn method_calls_are_typed_and_can_be_chained() {
         let statements =
-            parse_body("var x = 42; x = x.to_s().concat('!', -1); println(x)").unwrap();
+            parse_body("var x = 42; x = x.$.str().concat('!', -1); println(x)").unwrap();
         assert_eq!(
             statements,
             [
@@ -4342,7 +4443,7 @@ mod tests {
                                 value_type: ValueType::Dynamic,
                                 mutable: true,
                             })),
-                            "to_s".into(),
+                            "$str".into(),
                             vec![],
                         )),
                         "concat".into(),
@@ -4368,12 +4469,12 @@ mod tests {
                 "println((1).concat())",
                 "undefined method 'concat' for integer",
             ),
-            ("println('x'.to_s())", "undefined method 'to_s' for string"),
+            ("println((1).to_s())", "undefined method 'to_s' for integer"),
             (
                 "println('x'.unknown())",
                 "undefined method 'unknown' for string",
             ),
-            ("println((1).to_s(2))", "takes no arguments"),
+            ("println((1).$.str(2))", "method '$.str' takes no arguments"),
             (
                 "println('x'.concat(missing))",
                 "undefined variable 'missing'",
@@ -4446,7 +4547,7 @@ mod tests {
     #[test]
     fn invalid_floating_point_literals() {
         for (source, message) in [
-            ("println(1.to_s())", "use parentheses"),
+            ("println(1.$.str())", "use parentheses"),
             ("println(1.f32)", "use parentheses"),
             ("println(1._2)", "use parentheses"),
             ("println(1e)", "expected digits in floating-point exponent"),
@@ -4474,14 +4575,11 @@ mod tests {
     #[test]
     fn grouped_numbers_and_float_methods() {
         assert!(compile(
-            "def main()\nprintln(((1)).to_s()); println(1i8.to_s()); \
-             println(1.0.to_s()); println(1f32.to_s()); println(1..to_s())\nend"
+            "def main()\nprintln(((1)).$.str()); println(1i8.$.str()); \
+             println(1.0.$.str()); println(1f32.$.str()); println(1..$.str())\nend"
         )
         .is_ok());
-        rejects(
-            "println(1.0.to_s(2))",
-            "float method 'to_s' takes no arguments",
-        );
+        rejects("println(1.0.$.str(2))", "method '$.str' takes no arguments");
     }
 
     #[test]

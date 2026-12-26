@@ -204,7 +204,7 @@ class Person
   def call_global()
     global()
   end
-  def to_s()
+  def $.str()
     @name
   end
 end
@@ -779,8 +779,8 @@ fn rejects_undeclared_members_and_invalid_methods_at_runtime() {
             "method 'f' expects 1 argument(s), got 0",
         ),
         (
-            "def main()\n  println(A.new())\nend\n\nclass A\n def to_s()\n 1\n end\nend\n",
-            "to_s must return a string",
+            "def main()\n  println(A.new())\nend\n\nclass A\n def $.str()\n 1\n end\nend\n",
+            "$.str must return a string",
         ),
     ] {
         fs::write(&source, program).unwrap();
@@ -813,7 +813,7 @@ fn defines_and_calls_generic_functions() {
   println(identity('a').concat('b', empty()))
   println(join(side('left'), side('right')))
   println('value: '.concat(identity(1.0)))
-  println(identity(7).to_s())
+  println(identity(7).$.str())
   println(empty())
   println(printing('side effect'))
   println(println('nested print'))
@@ -962,8 +962,8 @@ fn reports_dynamic_method_errors_at_runtime() {
             "undefined method 'concat' for integer",
         ),
         (
-            "def main()\n  f('x')\n  return\nend\n\ndef f(x)\n x.to_s()\nend\n",
-            "undefined method 'to_s' for string",
+            "def main()\n  f('x')\n  return\nend\n\ndef f(x)\n x.$.unknown()\nend\n",
+            "undefined method '$.unknown' for string",
         ),
     ] {
         fs::write(&source, program).unwrap();
@@ -1124,7 +1124,7 @@ fn selects_integer_types_and_executes_all_widths() {
         &source,
         r#"def main()
   var value = 127
-  println(value.to_s())
+  println(value.$.str())
   value = 128
   println(value)
   value = -129s
@@ -1134,7 +1134,7 @@ fn selects_integer_types_and_executes_all_widths() {
   value = 256u
   println(value)
   value = 18446744073709551615u
-  println(value.to_s())
+  println(value.$.str())
   println(-32768i16)
   println(-2147483648i32)
   println(-9223372036854775808i64)
@@ -1356,7 +1356,7 @@ fn typed_variables_functions_and_classes() {
   if false
     changing = 'bad'
   end
-  println(changing.to_s())
+  println(changing.$.str())
 end
 
 def identity(value: i16) -> i16
@@ -1406,7 +1406,7 @@ fn typed_conflicts_are_reported_before_rustc() {
         "def main()\n  a = A.new()\n  a.x = 1\n  return\nend\n\nclass A\n var x: bool = false\nend\n",
         "def main()\n  A.new(1)\n  return\nend\n\nclass A\n def init(x: bool)\n end\nend\n",
         "def main()\n  a = A.new()\n  a.f(1)\n  return\nend\n\nclass A\n def f(x: bool)\n end\nend\n",
-        "def main()\nend\n\ndef f(x: i8)\n y: i8 = x.to_s()\nend\n",
+        "def main()\nend\n\ndef f(x: i8)\n y: i8 = x.$.str()\nend\n",
         "def main()\nend\n\ndef f(x) -> bool\n y: i8 = x\nend\n",
         "def main()\n  use_it(1i16)\n  return\nend\n\ndef use_it(x: i8)\nend\n",
         "def main()\n  value = get()\n  use_it(value)\n  return\nend\n\ndef get() -> i16\n 1\nend\ndef use_it(x: i8)\nend\n",
@@ -1655,7 +1655,7 @@ fn arithmetic_precedence_grouping_and_result_types() {
   println(-7 % 3)
   println(7 % -3)
   println(-7 % -3)
-  println((1 + 2).to_s())
+  println((1 + 2).$.str())
   println(get_left() + get_right())
   println(signed())
   println(unsigned())
@@ -1809,7 +1809,7 @@ fn explicit_numeric_casts_convert_and_compose() {
   println((1.5 + 2.6) as i8)
   println(2 ** 3 as i8)
   println(2 ** (3 as i8))
-  println((3.75 as i8 as f64).to_s())
+  println((3.75 as i8 as f64).$.str())
   println(convert(12.9))
   println(effect() as i16)
   a: i8 = 1u64 as i8
@@ -1824,7 +1824,7 @@ fn explicit_numeric_casts_convert_and_compose() {
   j: f64 = 1i64 as f64
   consume(a, b, c, d, e, f, g, h, i, j)
   println(1e308 * 1e308 as f64)
-  println(((1e308 * 1e308) as f32).to_s())
+  println(((1e308 * 1e308) as f32).$.str())
   var infinity = 1e308 * 1e308
   println((infinity - infinity) as f32)
 end
@@ -1934,8 +1934,8 @@ fn compiles_and_runs_bool_literals() {
         r#"def main()
   println(true)
   println(false)
-  println(true.to_s())
-  println(false.to_s())
+  println(true.$.str())
+  println(false.$.str())
   var enabled = true
   enabled = false
   println(enabled)
@@ -1984,22 +1984,22 @@ fn compiles_and_runs_floats_and_grouped_method_calls() {
   println(1e-9999)
   println(1e-9999f32)
   println(-1e-9999)
-  println((1).to_s())
-  println(1i8.to_s())
-  println(1.0.to_s())
-  println(1f32.to_s())
-  println(1..to_s())
+  println((1).$.str())
+  println(1i8.$.str())
+  println(1.0.$.str())
+  println(1f32.$.str())
+  println(1..$.str())
   var value = 1.0
   saved = value
   value = -3.25f32
-  println(value.to_s())
+  println(value.$.str())
   println('values: '.concat(saved, ',', value, ',', 2))
   value = 'changed'
   println(saved)
   value = 7
-  println(value.to_s())
+  println(value.$.str())
   value = 2.5
-  println(value.to_s())
+  println(value.$.str())
   var unused = 3.4028235e38f32
   unused = 1.7976931348623157e308
   return
@@ -2036,7 +2036,7 @@ fn rejects_invalid_floats_before_rustc() {
     let dir = TestDir::new();
     let source = dir.path("invalid_float.bls");
     for (program, expected) in [
-        ("def main()\n  println(1.to_s())\nend\n", "use parentheses"),
+        ("def main()\n  println(1.$.str())\nend\n", "use parentheses"),
         (
             "def main()\n  println(1e+_)\nend\n",
             "expected digits in floating-point exponent",
@@ -2079,14 +2079,14 @@ fn compiles_and_runs_string_and_integer_methods() {
   println(alias)
   println('empty'.concat())
   println(''.concat('', 0, ''))
-  println('x'.concat('y'.concat('z', 1), (-2).to_s(),))
+  println('x'.concat('y'.concat('z', 1), (-2).$.str(),))
   println('x'.concat(
       "\n", # control characters and a UTF-8 argument
       '😀', "\0", 9_223_372_036_854_775_807
   ))
   println('chain'.concat().concat(7))
-  println((123).to_s().concat('!', 0))
-  println((-9_223_372_036_854_775_808).to_s())
+  println((123).$.str().concat('!', 0))
+  println((-9_223_372_036_854_775_808).$.str())
   original = original.concat(original)
   println(original)
   println(alias)
@@ -2116,6 +2116,91 @@ end
 }
 
 #[test]
+fn prints_special_string_and_roundtrippable_representations() {
+    let dir = TestDir::new();
+    let source = dir.path("representations.bls");
+    fs::write(
+        &source,
+        r#"class Example
+  def $.str()
+    'friendly'
+  end
+  def $.repr()
+    'Example.new()'
+  end
+end
+
+class Parent
+  def str()
+    'ordinary'
+  end
+  def $.str()
+    'special'
+  end
+end
+
+class Child < Parent
+  def str()
+    'child ordinary'
+  end
+end
+
+def main()
+  println('hello'.$.str())
+  println('hello'.$.repr())
+  println((42i16).$.repr())
+  println((2.5f32).$.repr())
+  println(null.$.repr())
+  println('a"\\b#{x}'.$.repr())
+  value = Example.new()
+  println(value.$.str())
+  println(value.$.repr())
+  println(value)
+  inherited = Child.new()
+  println(inherited.str())
+  println(inherited.$.str())
+  println(inherited)
+end
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    let printed = String::from_utf8(run_program(&dir.path("representations"))).unwrap();
+    assert_eq!(
+        printed,
+        r#"hello
+"hello"
+42i16
+2.5f32
+null
+"a\"\\b\#{x}"
+friendly
+Example.new()
+friendly
+child ordinary
+special
+special
+"#
+    );
+    let roundtrip_statements: Vec<_> = printed
+        .lines()
+        .skip(1)
+        .take(5)
+        .map(|literal| format!("println({literal})"))
+        .collect();
+    let roundtrip_source = format!("def main()\n{}\nend\n", roundtrip_statements.join("\n"));
+    let roundtrip = dir.path("roundtrip.bls");
+    fs::write(&roundtrip, roundtrip_source).unwrap();
+    let output = compiler().arg(&roundtrip).output().unwrap();
+    assert_success(&output);
+    assert_eq!(
+        run_program(&dir.path("roundtrip")),
+        b"hello\n42\n2.5\n\na\"\\b#{x}\n"
+    );
+}
+
+#[test]
 fn reports_invalid_method_calls_before_rustc() {
     let dir = TestDir::new();
     let source = dir.path("methods.bls");
@@ -2129,8 +2214,12 @@ fn reports_invalid_method_calls_before_rustc() {
             "undefined method 'missing' for string",
         ),
         (
-            "def main()\n  println((1).to_s(1))\nend\n",
-            "takes no arguments",
+            "def main()\n  println((1).$.str(1))\nend\n",
+            "method '$.str' takes no arguments",
+        ),
+        (
+            "class A\n  def $.str(value)\n    value\n  end\nend\ndef main()\nend\n",
+            "special method '$.str' takes no arguments",
         ),
         (
             "def main()\n  println('x'.concat(unknown))\nend\n",

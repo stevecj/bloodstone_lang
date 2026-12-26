@@ -18,6 +18,7 @@ enum BloodstoneValue {
     Object(std::rc::Rc<std::cell::RefCell<BloodstoneObject>>),
 }
 
+#[allow(dead_code)]
 struct BloodstoneObject {
     class: &'static str,
     fields: std::collections::HashMap<&'static str, BloodstoneField>,
@@ -298,6 +299,33 @@ fn _bloodstone_binary(
 }
 
 #[allow(dead_code)]
+fn bloodstone_quote(value: &str) -> String {
+    let mut output = String::from("\"");
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            '\u{000c}' => output.push_str("\\f"),
+            '\u{000b}' => output.push_str("\\v"),
+            '\u{0007}' => output.push_str("\\a"),
+            '\u{0008}' => output.push_str("\\b"),
+            '\u{001b}' => output.push_str("\\e"),
+            '#' if matches!(chars.peek().copied(), Some('{' | '$' | '@')) => output.push_str("\\#"),
+            character if character.is_control() => {
+                output.push_str(&format!("\\u{{{:x}}}", character as u32))
+            }
+            character => output.push(character),
+        }
+    }
+    output.push('"');
+    output
+}
+
+#[allow(dead_code)]
 impl BloodstoneValue {
     fn type_name(&self) -> &'static str {
         match self {
@@ -347,11 +375,11 @@ impl BloodstoneValue {
             Self::F32(value) => format!("{value:?}"),
             Self::F64(value) => format!("{value:?}"),
             Self::ClassRef(class) => format!("#<Class:{class}>"),
-            Self::Object(value) => match _bloodstone_invoke(Self::Object(value), "to_s", vec![]) {
+            Self::Object(value) => match _bloodstone_invoke(Self::Object(value), "$str", vec![]) {
                 Self::String(value) => value,
                 other => {
                     eprintln!(
-                        "bloodstone: to_s must return a string, got {}",
+                        "bloodstone: $.str must return a string, got {}",
                         other.kind()
                     );
                     std::process::exit(1);
@@ -360,15 +388,33 @@ impl BloodstoneValue {
         }
     }
 
-    fn numeric_to_s(self) -> String {
-        if matches!(
-            self,
-            Self::Null | Self::Bool(_) | Self::String(_) | Self::ClassRef(_) | Self::Object(_)
-        ) {
-            eprintln!("bloodstone: undefined method 'to_s' for {}", self.kind());
-            std::process::exit(1);
+    fn repr(self) -> String {
+        match self {
+            Self::Null => "null".into(),
+            Self::Bool(value) => value.to_string(),
+            Self::String(value) => bloodstone_quote(&value),
+            Self::I8(value) => format!("{value}i8"),
+            Self::I16(value) => format!("{value}i16"),
+            Self::I32(value) => format!("{value}i32"),
+            Self::I64(value) => format!("{value}i64"),
+            Self::U8(value) => format!("{value}u8"),
+            Self::U16(value) => format!("{value}u16"),
+            Self::U32(value) => format!("{value}u32"),
+            Self::U64(value) => format!("{value}u64"),
+            Self::F32(value) => format!("{value:?}f32"),
+            Self::F64(value) => format!("{value:?}f64"),
+            Self::ClassRef(class) => format!("#<Class:{class}>"),
+            Self::Object(value) => match _bloodstone_invoke(Self::Object(value), "$repr", vec![]) {
+                Self::String(value) => value,
+                other => {
+                    eprintln!(
+                        "bloodstone: $.repr must return a string, got {}",
+                        other.kind()
+                    );
+                    std::process::exit(1);
+                }
+            },
         }
-        self.text()
     }
 
     fn concat(self, arguments: Vec<Self>) -> String {

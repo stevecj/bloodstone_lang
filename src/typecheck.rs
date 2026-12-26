@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
-use super::basic::{Class, Error, Expression, MethodKind, Mixin, Statement};
+use super::basic::{display_method_name, Class, Error, Expression, MethodKind, Mixin, Statement};
 use super::numeric;
 
 #[derive(Clone)]
@@ -30,6 +30,7 @@ struct Checker {
 
 fn signature(statement: &Statement) -> Signature {
     if let Statement::Function {
+        name,
         parameter_types,
         return_type,
         ..
@@ -40,7 +41,11 @@ fn signature(statement: &Statement) -> Signature {
                 .iter()
                 .map(|ty| ty.as_deref().unwrap_or("any").to_owned())
                 .collect(),
-            result: return_type.as_deref().unwrap_or("any").to_owned(),
+            result: if matches!(name.as_str(), "$str" | "$repr") {
+                "string".into()
+            } else {
+                return_type.as_deref().unwrap_or("any").to_owned()
+            },
         }
     } else {
         unreachable!()
@@ -49,7 +54,7 @@ fn signature(statement: &Statement) -> Signature {
 
 fn literal_type(expression: &Expression) -> &'static str {
     match expression {
-        Expression::String(_) | Expression::Concat(..) | Expression::ToString(_) => "string",
+        Expression::String(_) | Expression::Concat(..) => "string",
         Expression::Integer(value) => value.integer_type.suffix(),
         Expression::Float(value) => value.suffix,
         Expression::Bool(_) => "bool",
@@ -286,7 +291,10 @@ impl Checker {
                             MethodKind::Mixin => None,
                         })
                         .ok_or_else(|| {
-                            self.error(format!("undefined superclass method '{name}'"))
+                            self.error(format!(
+                                "undefined superclass method '{}'",
+                                display_method_name(name)
+                            ))
                         })?;
                     self.arguments(arguments, signature, variables, Some(class))?;
                     signature.result.clone()
@@ -346,24 +354,15 @@ impl Checker {
                     for argument in arguments {
                         self.expression(argument, variables, class)?;
                     }
-                    if (name == "to_s"
-                        && (matches!(
-                            receiver_type.as_str(),
-                            "bool"
-                                | "i8"
-                                | "i16"
-                                | "i32"
-                                | "i64"
-                                | "u8"
-                                | "u16"
-                                | "u32"
-                                | "u64"
-                                | "f32"
-                                | "f64"
-                        ) || self.classes.contains_key(&receiver_type)
-                            || receiver_type == "class"))
-                        || (receiver_type == "string" && name == "concat")
-                    {
+                    if matches!(name.as_str(), "$str" | "$repr") {
+                        if !arguments.is_empty() {
+                            return Err(self.error(format!(
+                                "method '{}' takes no arguments",
+                                display_method_name(name)
+                            )));
+                        }
+                        "string".into()
+                    } else if receiver_type == "string" && name == "concat" {
                         "string".into()
                     } else {
                         "any".into()
@@ -377,7 +376,7 @@ impl Checker {
                 }
                 "string".into()
             }
-            Expression::ToString(value) | Expression::BuiltinPrint(value) => {
+            Expression::BuiltinPrint(value) => {
                 self.expression(value, variables, class)?;
                 literal_type(expression).into()
             }
@@ -623,6 +622,8 @@ fn check_function(
 ) -> Result<(), Error> {
     checker.locate(statement);
     if let Statement::Function {
+        name,
+        parameters,
         parameter_types,
         return_type,
         body,
@@ -630,6 +631,12 @@ fn check_function(
     } = statement
     {
         let mut variables = HashMap::new();
+        if matches!(name.as_str(), "$str" | "$repr") && *parameters != 0 {
+            return Err(checker.error(format!(
+                "special method '{}' takes no arguments",
+                display_method_name(name)
+            )));
+        }
         for (index, ty) in parameter_types.iter().enumerate() {
             let ty = ty.as_deref().unwrap_or("any");
             checker.valid_type(ty)?;
@@ -637,6 +644,12 @@ fn check_function(
         }
         if let Some(ty) = return_type {
             checker.valid_type(ty)?;
+            if matches!(name.as_str(), "$str" | "$repr") && ty != "string" && ty != "any" {
+                return Err(checker.error(format!(
+                    "special method '{}' must return string",
+                    display_method_name(name)
+                )));
+            }
         }
         checker.body(body, &mut variables, class, return_type.as_deref(), true)?;
     }

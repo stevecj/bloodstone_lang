@@ -152,9 +152,9 @@ end
 Only `false` and `null` are falsy. Every other value is truthy.
 
 An immediately following period belongs to an unsuffixed integer literal,
-so `1.to_s()` is invalid: use `(1).to_s()` instead. A second period or a
-period after a suffix can start a method call, as in `1.0.to_s()` and
-`1i8.to_s()`. Rust-style float suffixes and exponents require digits after
+so `1.$.str()` is invalid: use `(1).$.str()` instead. A second period or a
+period after a suffix can start a method call, as in `1.0.$.str()` and
+`1i8.$.str()`. Rust-style float suffixes and exponents require digits after
 the decimal point: write `1.0f32` or `1e3`, not `1.f32` or `1.e3`.
 
 Assign variables with `name = value` to create an immutable binding.
@@ -204,7 +204,7 @@ calling a method on its result or using it as the left operand of `**`.
 
 ```ruby
 println(3.9 as i8)          # 3
-println((16777217i32 as f32).to_s())  # 16777216.0
+println((16777217i32 as f32).$.str())  # 16777216.0
 println((1 + 2) as f64)     # 3.0
 ```
 
@@ -354,16 +354,23 @@ quotes:
 `null`.
 
 Strings have a `concat` method that returns a new string without modifying the
-receiver. It accepts any number of string or numeric arguments; numbers are
-converted to strings as if by their `to_s` method. Numbers also provide
-`to_s()` for explicit conversion. Floating-point values use Rust's debug
-format for printing and conversion: `1.0` prints as `1.0`, and scientific
-notation may be used. Method calls can be nested and chained:
+receiver. It accepts any number of string or numeric arguments; values are
+converted to strings through their `$.str` method. Use `value.$.str()` for
+explicit conversion and `value.$.repr()` for a source-like representation.
+For built-in values, `repr` preserves the value and numeric type when
+practical. Strings are quoted and escaped. When a class does not define a
+particular hook, that hook returns `#<ClassName>`, a diagnostic representation
+that is not round-trippable source. Round-tripping is a goal, not a guarantee
+for every value. Floating-point values use Rust's debug format for printing
+and conversion: `1.0` prints as `1.0`, and scientific notation may be used.
+Special methods are defined in a class with `def $.str()` or `def $.repr()`.
+Method calls can be nested and chained:
 
 ```ruby
 message = 'Count: '.concat(1_000, '!')
 println(message)                  # Count: 1000!
-println((-42).to_s().concat('!')) # -42!
+println((-42).$.str().concat('!')) # -42!
+println('hello'.$.repr())          # "hello"
 ```
 
 ## Development

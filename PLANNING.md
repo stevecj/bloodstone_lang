@@ -121,11 +121,16 @@ accessed through `$`.
 Inheritance will treat `$` as part of a method's name. Special methods
 override only special methods, and ordinary methods override only ordinary
 methods. A parent special method must therefore be referenced explicitly
-through `$`, for example `super.$.to_s()`.
+through `$`, for example `super.$.str()`.
 
-A method may be registered in the special namespace by an alias such as
-`$.to_s = to_s`. Such namespace bindings are intended to be compile-time
-declarations, not runtime assignments.
+The special methods `$.str` and `$.repr` provide string conversion and
+representation. `$.repr` should produce valid, round-trippable Bloodstone
+source where practical, but this is not an absolute requirement. If a class
+does not define one of these hooks, that hook defaults to `#<ClassName>`, a
+diagnostic string that is not round-trippable source. A method may be
+registered in the special namespace by an alias such as `$.str = to_s`. Such
+namespace bindings are intended to be compile-time declarations, not
+runtime assignments.
 
 Operators on programmer-defined types will be backed by methods in the
 special namespace. The method names used for operator behavior and the
