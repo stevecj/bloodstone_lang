@@ -68,7 +68,9 @@ function-body fragments rather than a complete executable. Parentheses
 are required for function and method calls. Separate statements with
 newlines or semicolons. Whitespace and `#` comments are allowed between
 tokens, and strings may span multiple lines. Source files and string
-values must be valid UTF-8.
+values must be valid UTF-8. As in Rust, source files use LF or CRLF line
+endings; CRLF is one line break. Source positions count Unicode scalar
+values rather than UTF-8 bytes.
 
 Integer literals are decimal, optionally preceded by `-`. Single underscores
 between digits are ignored, as in `1_000`. An unsuffixed literal uses the

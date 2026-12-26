@@ -2458,7 +2458,7 @@ impl<'a> Parser<'a> {
         if ch == '\n' {
             self.line += 1;
             self.column = 1;
-        } else {
+        } else if ch != '\r' || self.peek() != Some('\n') {
             self.column += 1;
         }
         Some(ch)
@@ -5026,6 +5026,19 @@ mod tests {
             value,
             integer_type,
         })
+    }
+
+    #[test]
+    fn source_positions_count_unicode_scalars_and_crlf_lines() {
+        let mut parser = Parser::new("é\r\nx");
+        assert_eq!(parser.advance(), Some('é'));
+        assert_eq!((parser.line, parser.column), (1, 2));
+        assert_eq!(parser.advance(), Some('\r'));
+        assert_eq!((parser.line, parser.column), (1, 2));
+        assert_eq!(parser.advance(), Some('\n'));
+        assert_eq!((parser.line, parser.column), (2, 1));
+        assert_eq!(parser.advance(), Some('x'));
+        assert_eq!((parser.line, parser.column), (2, 2));
     }
 
     #[test]
