@@ -48,6 +48,123 @@ fn run_program(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn variadic_positional_arguments_work_across_dispatch() {
+    let dir = TestDir::new();
+    let source = dir.path("variadic.bls");
+    fs::write(
+        &source,
+        r#"
+def collect(label, *items: i16)
+  println(label)
+  items
+end
+def mixed *items
+  items
+end
+def change(var *items)
+  items = 'changed'
+  items
+end
+mixin Wrapper
+  def report()
+    super.report(1i8, 2i8)
+  end
+end
+class Base
+  var total = 0
+  def init(first, *rest)
+    @total = first + rest.length()
+  end
+  def report(*items: i16)
+    items
+  end
+  def class.report(*items)
+    items
+  end
+  def class.class.hierarchy_report(*items)
+    items
+  end
+end
+class Child < Base
+  include Wrapper
+  def from_parent()
+    super.report(3i8)
+  end
+  def class.from_parent()
+    super.report('class')
+  end
+  def class.class.from_hierarchy()
+    super.hierarchy_report('hierarchy')
+  end
+  def fallback()
+    collect('implicit', 9i8)
+  end
+  def class.fallback()
+    collect('class implicit', 10i8)
+  end
+end
+def main()
+  println(collect('empty'))
+  println(collect('many', 1i8, 2i8))
+  println(mixed(1, 'two', null))
+  println(change())
+  child = Child.new(5u64, 8, 9)
+  println(child.total)
+  println(child.report())
+  println(child.from_parent())
+  println(Child.from_parent())
+  println(Child.from_hierarchy())
+  println(child.fallback())
+  println(Child.fallback())
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("variadic")),
+        b"empty\n[]\nmany\n[1i16, 2i16]\n[1i8, \"two\", null]\nchanged\n7\n[1i16, 2i16]\n[3i16]\n[\"class\"]\n[\"hierarchy\"]\nimplicit\n[9i16]\nclass implicit\n[10i16]\n"
+    );
+}
+
+#[test]
+fn variadic_parameters_reject_invalid_declarations_and_calls() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_variadic.bls");
+    for (program, expected) in [
+        ("def f(*xs, y)\nend\ndef main()\nend", "variadic parameter must be last"),
+        ("def f(*xs, *ys)\nend\ndef main()\nend", "variadic parameter must be last"),
+        ("def main(*args)\nend", "must take no arguments"),
+        ("def f(x, *xs)\nend\ndef main()\n f()\nend", "expects at least 1"),
+        ("def f(*xs: i16)\nend\ndef main()\n f(1i8, 'bad')\nend", "type mismatch"),
+        ("def f(*xs: missing)\nend\ndef main()\nend", "unknown type"),
+        ("class A\n def init(x, *xs)\n end\nend\ndef main()\n A.new()\nend", "expects at least 1"),
+        ("mixin M\n def f()\n super.f()\n end\nend\nclass Base\n def f(x, *xs)\n end\nend\nclass A < Base\n include M\nend\ndef main()\nend", "expects at least 1"),
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{program}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected), "{program}: {output:?}");
+    }
+}
+
+#[test]
+fn variadic_arguments_check_dynamic_types_and_method_arity() {
+    let dir = TestDir::new();
+    let source = dir.path("variadic_runtime.bls");
+    for (program, expected) in [
+        ("def identity(x)\n x\nend\ndef f(*xs: i16)\n xs\nend\ndef main()\n f(identity('bad'))\nend", "expected i16, got string"),
+        ("class A\n def f(x, *xs)\n end\nend\ndef main()\n a = A.new()\n a.f()\nend", "expects at least 1"),
+    ] {
+        fs::write(&source, program).unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("variadic_runtime")).output().unwrap();
+        assert!(!output.status.success(), "{program}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected), "{program}: {output:?}");
+    }
+}
+
+#[test]
 fn arrays_support_generic_types_indexing_and_length() {
     let dir = TestDir::new();
     let source = dir.path("arrays.bls");
@@ -165,6 +282,120 @@ fn arrays_check_dynamic_values_and_bounds_at_runtime() {
         .unwrap();
         assert_success(&compiler().arg(&source).output().unwrap());
         let output = Command::new(dir.path("array_runtime")).output().unwrap();
+        assert!(!output.status.success(), "{body}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{body}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn maps_support_fixed_mutable_and_dynamic_forms() {
+    let dir = TestDir::new();
+    let source = dir.path("maps.bls");
+    fs::write(
+        &source,
+        r#"def add(values: map_mut<string, any>)
+  values.insert('from_func', 7i8)
+end
+class Shelf
+  values: map_mut<string, i8> = {'initial' => 3i8}
+end
+def main()
+  fixed: map_fixed<string, i16> = {'one' => 1i8}
+  fixed_mut: map_fixed_mut<string, i16> = {'one' => 2i8}
+  fixed_mut['one'] = 4i8
+  dynamic: map_mut<string, any> = {}
+  dynamic.insert('one', 1i8)
+  dynamic['two'] = 'changed'
+  println(dynamic.insert('two', 'changed again'))
+  add(dynamic)
+  println(fixed['one'])
+  println(fixed_mut['one'])
+  println(dynamic.remove('one'))
+  println(dynamic['two'])
+  println(dynamic.length())
+  println(dynamic)
+  nested: map_fixed<i16, array<string>> = {1i8 => ['nested']}
+  println(nested[1i8][0])
+  shelf = Shelf.new()
+  shelf.values.insert('next', 5i8)
+  println(shelf.values['next'])
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("maps")),
+        b"changed\n1\n4\n1\nchanged again\n2\n{\"two\" => \"changed again\", \"from_func\" => 7i8}\nnested\n5\n"
+    );
+}
+
+#[test]
+fn maps_reject_invalid_types_and_mutations() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_map.bls");
+    for (body, expected) in [
+        ("items: map_mut = {}", "unknown type"),
+        ("items: map_mut<any, i8> = {}", "map key type must"),
+        (
+            "items: map_fixed<array<string>, i8> = {}",
+            "map key type must",
+        ),
+        (
+            "items: map_mut<string, missing> = {}",
+            "unknown type 'missing'",
+        ),
+        (
+            "items: map_fixed<string, i8> = {'key' => 1}\n items['key'] = 2",
+            "cannot assign through index",
+        ),
+        (
+            "items: map_fixed<string, i8> = {'key' => 1}\n items.insert('new', 2)",
+            "only available on map_mut",
+        ),
+        (
+            "items: map_mut<string, i8> = {'key' => 1}\n items.insert('new', 'bad')",
+            "type mismatch",
+        ),
+        ("items = {'key' => 1}", "explicit map type annotation"),
+    ] {
+        fs::write(&source, format!("def main()\n {body}\nend\n")).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{body}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{body}: {output:?}"
+        );
+    }
+
+    for (body, expected) in [
+        (
+            "items: map_fixed_mut<string, i8> = {'key' => 1}\n items['missing'] = 2",
+            "cannot add a key",
+        ),
+        (
+            "items: map_mut<string, i8> = {}\n items.insert(identity(1), 1)",
+            "expected string, got i8",
+        ),
+        (
+            "items: map_mut<string, i8> = {}\n items.insert('key', identity('bad'))",
+            "expected i8, got string",
+        ),
+        (
+            "items: map_fixed<string, i8> = {}\n println(items['missing'])",
+            "map key not found",
+        ),
+    ] {
+        fs::write(
+            &source,
+            format!("def identity(value)\n value\nend\ndef main()\n {body}\n println(null)\nend\n"),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("invalid_map")).output().unwrap();
         assert!(!output.status.success(), "{body}");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains(expected),

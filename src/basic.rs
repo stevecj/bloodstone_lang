@@ -130,6 +130,45 @@ fn method_rust_name(class: &str, kind: MethodKind, method: &str) -> String {
     )
 }
 
+fn accepts_arity(required: usize, variadic: bool, actual: usize) -> bool {
+    actual == required || (variadic && actual > required)
+}
+
+fn emit_argument_setup(output: &mut String, parameters: usize, variadic: bool) {
+    let required = parameters - usize::from(variadic);
+    if variadic {
+        output.push_str(&format!(
+            "            _bloodstone_min_arity(name, {required}, arguments.len());\n"
+        ));
+    } else {
+        output.push_str(&format!(
+            "            _bloodstone_arity(name, {required}, arguments.len());\n"
+        ));
+    }
+    if parameters > 0 {
+        let mutable = if required > 0 { "mut " } else { "" };
+        output.push_str(&format!(
+            "            let {mutable}arguments = arguments.into_iter();\n"
+        ));
+    }
+}
+
+fn emit_call_arguments(output: &mut String, parameters: usize, variadic: bool, receiver: bool) {
+    let required = parameters - usize::from(variadic);
+    for index in 0..required {
+        if receiver || index > 0 {
+            output.push_str(", ");
+        }
+        output.push_str("arguments.next().expect(\"arity checked\")");
+    }
+    if variadic {
+        if receiver || required > 0 {
+            output.push_str(", ");
+        }
+        output.push_str("BloodstoneValue::Array(arguments.collect())");
+    }
+}
+
 fn statement_mutates_parameter(statement: &Statement, index: usize) -> bool {
     match statement {
         Statement::Assign {
@@ -646,6 +685,23 @@ fn emit_dispatch(
         }
     }
     output.push_str("        _ => false,\n    }\n}\n");
+    output.push_str("#[allow(dead_code, unused_variables)]\nfn _bloodstone_call_function(name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {\n    match name {\n");
+    for statement in statements {
+        if let Statement::Function {
+            name,
+            parameters,
+            variadic,
+            ..
+        } = statement
+        {
+            output.push_str(&format!("        {name:?} => {{\n"));
+            emit_argument_setup(output, *parameters, *variadic);
+            output.push_str(&format!("            _bloodstone_function_{name}("));
+            emit_call_arguments(output, *parameters, *variadic, false);
+            output.push_str(")\n        }\n");
+        }
+    }
+    output.push_str("        _ => unreachable!(\"function checked at compile time\"),\n    }\n}\n");
     output.push_str(r#"
 fn _bloodstone_display_method_name(name: &str) -> String {
     name.strip_prefix('$')
@@ -667,6 +723,15 @@ fn _bloodstone_arity(name: &str, expected: usize, actual: usize) {
     if expected != actual {
         eprintln!(
             "bloodstone: method '{}' expects {expected} argument(s), got {actual}",
+            _bloodstone_display_method_name(name)
+        );
+        std::process::exit(1);
+    }
+}
+fn _bloodstone_min_arity(name: &str, expected: usize, actual: usize) {
+    if actual < expected {
+        eprintln!(
+            "bloodstone: method '{}' expects at least {expected} argument(s), got {actual}",
             _bloodstone_display_method_name(name)
         );
         std::process::exit(1);
@@ -694,23 +759,21 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
         }
         for name in method_names {
             if let Some(entry) = find_class_method(classes, mixins, class_name, name) {
-                let Statement::Function { parameters, .. } = entry.method else {
+                let Statement::Function {
+                    parameters,
+                    variadic,
+                    ..
+                } = entry.method
+                else {
                     unreachable!();
                 };
                 output.push_str(&format!("            ({class_name:?}, {name:?}) => {{\n"));
-                output.push_str(&format!(
-                    "                _bloodstone_arity(name, {parameters}, arguments.len());\n"
-                ));
-                if *parameters > 0 {
-                    output.push_str("                let mut arguments = arguments.into_iter();\n");
-                }
+                emit_argument_setup(output, *parameters, *variadic);
                 output.push_str(&format!(
                     "                return {}(receiver",
                     method_rust_name(entry.owner, entry.kind, name)
                 ));
-                for _ in 0..*parameters {
-                    output.push_str(", arguments.next().expect(\"arity checked\")");
-                }
+                emit_call_arguments(output, *parameters, *variadic, true);
                 output.push_str(");\n            }\n");
             }
         }
@@ -733,6 +796,23 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
         (BloodstoneValue::Array(value), "length") => {
             _bloodstone_arity(name, 0, arguments.len());
             BloodstoneValue::U64(value.len() as u64)
+        }
+        (BloodstoneValue::Map(map), "length") => {
+            _bloodstone_arity(name, 0, arguments.len());
+            BloodstoneValue::U64(map.borrow().entries.len() as u64)
+        }
+        (value @ BloodstoneValue::Map(_), "insert") => {
+            _bloodstone_arity(name, 2, arguments.len());
+            let mut arguments = arguments.into_iter();
+            _bloodstone_map_insert(
+                value,
+                arguments.next().expect("arity checked"),
+                arguments.next().expect("arity checked"),
+            )
+        }
+        (value @ BloodstoneValue::Map(_), "remove") => {
+            _bloodstone_arity(name, 1, arguments.len());
+            _bloodstone_map_remove(value, arguments.into_iter().next().expect("arity checked"))
         }
         (value, "$str") => {
             _bloodstone_arity(name, 0, arguments.len());
@@ -776,22 +856,21 @@ fn _bloodstone_invoke_class(receiver: BloodstoneValue, name: &str, arguments: Ve
         }
         for name in method_names {
             if let Some(entry) = find_class_side_method(classes, mixins, class_name, name) {
-                let Statement::Function { parameters, .. } = entry.method else {
+                let Statement::Function {
+                    parameters,
+                    variadic,
+                    ..
+                } = entry.method
+                else {
                     unreachable!();
                 };
-                output.push_str(&format!(
-                    "        ({class_name:?}, {name:?}) => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n"
-                ));
-                if *parameters > 0 {
-                    output.push_str("            let mut arguments = arguments.into_iter();\n");
-                }
+                output.push_str(&format!("        ({class_name:?}, {name:?}) => {{\n"));
+                emit_argument_setup(output, *parameters, *variadic);
                 output.push_str(&format!(
                     "            return {}(receiver",
                     method_rust_name(entry.owner, entry.kind, name)
                 ));
-                for _ in 0..*parameters {
-                    output.push_str(", arguments.next().expect(\"arity checked\")");
-                }
+                emit_call_arguments(output, *parameters, *variadic, true);
                 output.push_str(");\n        }\n");
             }
         }
@@ -840,23 +919,21 @@ fn _bloodstone_super_invoke(receiver: BloodstoneValue, defined_class: &str, name
             }
             for name in method_names {
                 if let Some(entry) = find_class_method(classes, mixins, parent, name) {
-                    let Statement::Function { parameters, .. } = entry.method else {
+                    let Statement::Function {
+                        parameters,
+                        variadic,
+                        ..
+                    } = entry.method
+                    else {
                         unreachable!();
                     };
-                    output.push_str(&format!(
-                        "        ({:?}, {name:?}) => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n",
-                        class.name
-                    ));
-                    if *parameters > 0 {
-                        output.push_str("            let mut arguments = arguments.into_iter();\n");
-                    }
+                    output.push_str(&format!("        ({:?}, {name:?}) => {{\n", class.name));
+                    emit_argument_setup(output, *parameters, *variadic);
                     output.push_str(&format!(
                         "            {}(receiver",
                         method_rust_name(entry.owner, entry.kind, name)
                     ));
-                    for _ in 0..*parameters {
-                        output.push_str(", arguments.next().expect(\"arity checked\")");
-                    }
+                    emit_call_arguments(output, *parameters, *variadic, true);
                     output.push_str(")\n        }\n");
                 }
             }
@@ -908,7 +985,12 @@ fn _bloodstone_super_class_invoke(receiver: BloodstoneValue, defined_class: &str
                         .iter()
                         .find(|entry| method_name(entry.method) == Some(name))
                     {
-                        let Statement::Function { parameters, .. } = entry.method else {
+                        let Statement::Function {
+                            parameters,
+                            variadic,
+                            ..
+                        } = entry.method
+                        else {
                             unreachable!();
                         };
                         let kind_name = match kind {
@@ -917,21 +999,15 @@ fn _bloodstone_super_class_invoke(receiver: BloodstoneValue, defined_class: &str
                             _ => unreachable!(),
                         };
                         output.push_str(&format!(
-                            "        ({:?}, {kind_name:?}, {name:?}) => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n",
+                            "        ({:?}, {kind_name:?}, {name:?}) => {{\n",
                             class.name
                         ));
-                        if *parameters > 0 {
-                            output.push_str(
-                                "            let mut arguments = arguments.into_iter();\n",
-                            );
-                        }
+                        emit_argument_setup(output, *parameters, *variadic);
                         output.push_str(&format!(
                             "            {}(receiver",
                             method_rust_name(entry.owner, entry.kind, name)
                         ));
-                        for _ in 0..*parameters {
-                            output.push_str(", arguments.next().expect(\"arity checked\")");
-                        }
+                        emit_call_arguments(output, *parameters, *variadic, true);
                         output.push_str(")\n        }\n");
                     }
                 }
@@ -994,23 +1070,24 @@ fn _bloodstone_mixin_super_invoke(receiver: BloodstoneValue, mixin: &str, name: 
                     else {
                         continue;
                     };
-                    let Statement::Function { parameters, .. } = entry.method else {
+                    let Statement::Function {
+                        parameters,
+                        variadic,
+                        ..
+                    } = entry.method
+                    else {
                         unreachable!();
                     };
                     output.push_str(&format!(
-                        "        ({class_name:?}, {scope:?}, {:?}, {name:?}) => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n",
+                        "        ({class_name:?}, {scope:?}, {:?}, {name:?}) => {{\n",
                         current.owner
                     ));
-                    if *parameters > 0 {
-                        output.push_str("            let mut arguments = arguments.into_iter();\n");
-                    }
+                    emit_argument_setup(output, *parameters, *variadic);
                     output.push_str(&format!(
                         "            {}(receiver",
                         method_rust_name(entry.owner, entry.kind, name)
                     ));
-                    for _ in 0..*parameters {
-                        output.push_str(", arguments.next().expect(\"arity checked\")");
-                    }
+                    emit_call_arguments(output, *parameters, *variadic, true);
                     output.push_str(")\n        }\n");
                 }
             }
@@ -1221,20 +1298,16 @@ fn _bloodstone_implicit_call(receiver: BloodstoneValue, name: &str, arguments: V
     output.push_str("        _ => {}\n    }\n    match name {\n");
     for statement in statements {
         if let Statement::Function {
-            name, parameters, ..
+            name,
+            parameters,
+            variadic,
+            ..
         } = statement
         {
-            output.push_str(&format!("        {name:?} => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n"));
-            if *parameters > 0 {
-                output.push_str("            let mut arguments = arguments.into_iter();\n");
-            }
+            output.push_str(&format!("        {name:?} => {{\n"));
+            emit_argument_setup(output, *parameters, *variadic);
             output.push_str(&format!("            _bloodstone_function_{name}("));
-            for index in 0..*parameters {
-                if index > 0 {
-                    output.push_str(", ");
-                }
-                output.push_str("arguments.next().expect(\"arity checked\")");
-            }
+            emit_call_arguments(output, *parameters, *variadic, false);
             output.push_str(")\n        }\n");
         }
     }
@@ -1281,21 +1354,15 @@ fn _bloodstone_implicit_class_call(receiver: BloodstoneValue, name: &str, argume
         if let Statement::Function {
             name,
             parameters,
+            variadic,
             method_kind: MethodKind::Function,
             ..
         } = statement
         {
-            output.push_str(&format!("        {name:?} => {{\n            _bloodstone_arity(name, {parameters}, arguments.len());\n"));
-            if *parameters > 0 {
-                output.push_str("            let mut arguments = arguments.into_iter();\n");
-            }
+            output.push_str(&format!("        {name:?} => {{\n"));
+            emit_argument_setup(output, *parameters, *variadic);
             output.push_str(&format!("            _bloodstone_function_{name}("));
-            for index in 0..*parameters {
-                if index > 0 {
-                    output.push_str(", ");
-                }
-                output.push_str("arguments.next().expect(\"arity checked\")");
-            }
+            emit_call_arguments(output, *parameters, *variadic, false);
             output.push_str(")\n        }\n");
         }
     }
@@ -1369,6 +1436,23 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
             let expr = format!(
                 "({}).set_field({name:?}, {})",
                 receiver.rust(),
+                value.bloodstone_rust()
+            );
+            if is_last {
+                output.push_str(&format!("    {expr}\n"));
+            } else {
+                output.push_str(&format!("    let _ = {expr};\n"));
+            }
+        }
+        Statement::SetIndex {
+            receiver,
+            index,
+            value,
+        } => {
+            let expr = format!(
+                "_bloodstone_map_set({}, {}, {})",
+                receiver.bloodstone_rust(),
+                index.bloodstone_rust(),
                 value.bloodstone_rust()
             );
             if is_last {
@@ -1454,6 +1538,7 @@ pub(crate) enum Statement {
         name: String,
         position: (usize, usize),
         parameters: usize,
+        variadic: bool,
         parameter_types: Vec<Option<String>>,
         return_type: Option<String>,
         body: Vec<Statement>,
@@ -1464,6 +1549,11 @@ pub(crate) enum Statement {
     SetMember {
         receiver: Expression,
         name: String,
+        value: Expression,
+    },
+    SetIndex {
+        receiver: Expression,
+        index: Expression,
         value: Expression,
     },
     Conditional {
@@ -1616,6 +1706,7 @@ pub(crate) enum Expression {
     Float(FloatLiteral),
     Bool(bool),
     Array(Vec<Expression>),
+    Map(Vec<(Expression, Expression)>),
     Index(Box<Expression>, Box<Expression>),
     Variable(Variable),
     Concat(Box<Expression>, Vec<Expression>),
@@ -1669,7 +1760,7 @@ impl Expression {
             | Self::Unary(..)
             | Self::Binary(..)
             | Self::Cast(..) => self.rust(),
-            Self::Array(..) | Self::Index(..) => self.rust(),
+            Self::Array(..) | Self::Map(..) | Self::Index(..) => self.rust(),
             _ => format!("BloodstoneValue::from({})", self.rust()),
         }
     }
@@ -1702,7 +1793,7 @@ impl Expression {
             | Self::Unary(..)
             | Self::Binary(..)
             | Self::Cast(..) => ValueType::Dynamic,
-            Self::Array(..) | Self::Index(..) => ValueType::Dynamic,
+            Self::Array(..) | Self::Map(..) | Self::Index(..) => ValueType::Dynamic,
             Self::ClassRef(..) | Self::ClassSelfRef => ValueType::Class,
             Self::Variable(variable) => variable.value_type,
         }
@@ -1731,6 +1822,18 @@ impl Expression {
             Self::Array(values) => format!(
                 "BloodstoneValue::Array(vec![{}])",
                 Self::arguments_rust(values)
+            ),
+            Self::Map(entries) => format!(
+                "_bloodstone_map_literal(vec![{}])",
+                entries
+                    .iter()
+                    .map(|(key, value)| format!(
+                        "({}, {})",
+                        key.bloodstone_rust(),
+                        value.bloodstone_rust()
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             Self::Index(receiver, index) => format!(
                 "_bloodstone_index({}, {})",
@@ -1810,7 +1913,7 @@ impl Expression {
             }
             Self::Call(name, arguments) => {
                 let arguments = Self::arguments_rust(arguments);
-                format!("_bloodstone_function_{name}({arguments})")
+                format!("_bloodstone_call_function({name:?}, vec![{arguments}])")
             }
             Self::BuiltinPrint(value) => {
                 let mut output = String::from("{\n");
@@ -1856,7 +1959,7 @@ struct Parser<'a> {
     column: usize,
     variables: HashMap<String, Variable>,
     mutable_variables: HashSet<String>,
-    functions: HashMap<String, usize>,
+    functions: HashMap<String, (usize, bool)>,
     calls: Vec<(String, usize, usize, usize)>,
     in_function: bool,
     current_method_kind: Option<MethodKind>,
@@ -1902,6 +2005,9 @@ fn invalid_member_name(name: &str) -> bool {
 fn is_literal(expression: &Expression) -> bool {
     match expression {
         Expression::Array(values) => values.iter().all(is_literal),
+        Expression::Map(entries) => entries
+            .iter()
+            .all(|(key, value)| is_literal(key) && is_literal(value)),
         Expression::String(_)
         | Expression::Integer(_)
         | Expression::Float(_)
@@ -2251,15 +2357,22 @@ impl<'a> Parser<'a> {
                                 ),
                             });
                         };
-                        let Statement::Function { parameters, .. } = target.method else {
+                        let Statement::Function {
+                            parameters,
+                            variadic,
+                            ..
+                        } = target.method
+                        else {
                             unreachable!();
                         };
-                        if parameters != count {
+                        let expected = parameters - usize::from(*variadic);
+                        if !accepts_arity(expected, *variadic, *count) {
                             return Err(Error {
                                 line: *line,
                                 column: *column,
                                 message: format!(
-                                    "superclass method '{name}' expects {parameters} argument(s), got {count}"
+                                    "superclass method '{name}' expects {}{expected} argument(s), got {count}",
+                                    if *variadic { "at least " } else { "" }
                                 ),
                             });
                         }
@@ -2273,18 +2386,23 @@ impl<'a> Parser<'a> {
                 column: *column,
                 message: format!("undefined class '{name}'"),
             })?;
-            let expected = find_class_method(&classes, &mixins, &class.name, "init")
+            let (expected, variadic) = find_class_method(&classes, &mixins, &class.name, "init")
                 .and_then(|entry| match entry.method {
-                    Statement::Function { parameters, .. } => Some(*parameters),
+                    Statement::Function {
+                        parameters,
+                        variadic,
+                        ..
+                    } => Some((parameters - usize::from(*variadic), *variadic)),
                     _ => None,
                 })
-                .unwrap_or(0);
-            if *count != expected {
+                .unwrap_or((0, false));
+            if !accepts_arity(expected, variadic, *count) {
                 return Err(Error {
                     line: *line,
                     column: *column,
                     message: format!(
-                        "class '{name}' expects {expected} constructor argument(s), got {count}"
+                        "class '{name}' expects {}{expected} constructor argument(s), got {count}",
+                        if variadic { "at least " } else { "" }
                     ),
                 });
             }
@@ -2293,9 +2411,13 @@ impl<'a> Parser<'a> {
             let definition = classes
                 .get(class.as_str())
                 .expect("method belongs to a class");
-            let expected = find_class_method(&classes, &mixins, &definition.name, name)
+            let (expected, variadic) = find_class_method(&classes, &mixins, &definition.name, name)
                 .and_then(|entry| match entry.method {
-                    Statement::Function { parameters, .. } => Some(*parameters),
+                    Statement::Function {
+                        parameters,
+                        variadic,
+                        ..
+                    } => Some((parameters - usize::from(*variadic), *variadic)),
                     _ => None,
                 })
                 .or_else(|| self.functions.get(name).copied())
@@ -2304,12 +2426,13 @@ impl<'a> Parser<'a> {
                     column: *column,
                     message: format!("undefined function or method '{name}'"),
                 })?;
-            if expected != *count {
+            if !accepts_arity(expected, variadic, *count) {
                 return Err(Error {
                     line: *line,
                     column: *column,
                     message: format!(
-                        "function or method '{name}' expects {expected} argument(s), got {count}"
+                        "function or method '{name}' expects {}{expected} argument(s), got {count}",
+                        if variadic { "at least " } else { "" }
                     ),
                 });
             }
@@ -2323,12 +2446,13 @@ impl<'a> Parser<'a> {
                         message: format!("undefined function '{name}'"),
                     })
                 }
-                Some(expected) if expected != count => {
+                Some((expected, variadic)) if !accepts_arity(*expected, *variadic, *count) => {
                     return Err(Error {
                         line: *line,
                         column: *column,
                         message: format!(
-                            "function '{name}' expects {expected} argument(s), got {count}"
+                            "function '{name}' expects {}{expected} argument(s), got {count}",
+                            if *variadic { "at least " } else { "" }
                         ),
                     })
                 }
@@ -2683,6 +2807,16 @@ impl<'a> Parser<'a> {
                 return Ok(Statement::SetMember {
                     receiver: *receiver,
                     name,
+                    value,
+                });
+            }
+            if let Expression::Index(receiver, index) = expression {
+                self.advance();
+                self.skip_space();
+                let value = self.expression()?;
+                return Ok(Statement::SetIndex {
+                    receiver: *receiver,
+                    index: *index,
                     value,
                 });
             }
@@ -3185,6 +3319,7 @@ impl<'a> Parser<'a> {
         let mut parameters = HashMap::new();
         let mut parameter_types = Vec::new();
         let mut mutable_parameters = HashSet::new();
+        let mut variadic = false;
         let has_parameters = if parenthesized {
             self.peek() != Some(')')
         } else {
@@ -3201,6 +3336,11 @@ impl<'a> Parser<'a> {
                 } else {
                     false
                 };
+                if self.peek() == Some('*') {
+                    self.advance();
+                    self.skip_inline_space();
+                    variadic = true;
+                }
                 let param = self.identifier()?.to_owned();
                 if matches!(
                     param.as_str(),
@@ -3222,7 +3362,12 @@ impl<'a> Parser<'a> {
                     return Err(self.error(format!("invalid parameter name '{param}'")));
                 }
                 self.skip_inline_space();
-                parameter_types.push(self.type_annotation()?);
+                let annotation = self.type_annotation()?;
+                parameter_types.push(if variadic && !(mutable && annotation.is_none()) {
+                    Some(format!("array<{}>", annotation.as_deref().unwrap_or("any")))
+                } else {
+                    annotation
+                });
                 let id = parameters.len();
                 if parameters
                     .insert(
@@ -3247,6 +3392,9 @@ impl<'a> Parser<'a> {
                 }
                 if self.peek() != Some(',') {
                     break;
+                }
+                if variadic {
+                    return Err(self.error("variadic parameter must be last"));
                 }
                 self.advance();
                 if parenthesized {
@@ -3275,7 +3423,8 @@ impl<'a> Parser<'a> {
         }
         let count = parameters.len();
         if method_kind == MethodKind::Function {
-            self.functions.insert(name.clone(), count);
+            self.functions
+                .insert(name.clone(), (count - usize::from(variadic), variadic));
         }
         let outer_variables = std::mem::replace(&mut self.variables, parameters);
         let outer_mutable_variables =
@@ -3291,6 +3440,7 @@ impl<'a> Parser<'a> {
             name,
             position,
             parameters: count,
+            variadic,
             parameter_types,
             return_type,
             body,
@@ -3316,10 +3466,17 @@ impl<'a> Parser<'a> {
         if self.peek() == Some('<') {
             self.advance();
             self.skip_inline_space();
-            let argument = self.type_name()?;
+            let mut arguments = vec![self.type_name()?];
+            self.skip_inline_space();
+            while self.peek() == Some(',') {
+                self.advance();
+                self.skip_inline_space();
+                arguments.push(self.type_name()?);
+                self.skip_inline_space();
+            }
             self.expect('>')?;
             self.skip_inline_space();
-            Ok(format!("{name}<{argument}>"))
+            Ok(format!("{name}<{}>", arguments.join(", ")))
         } else {
             Ok(name)
         }
@@ -3620,6 +3777,31 @@ impl<'a> Parser<'a> {
                 self.expect(']')?;
                 self.grouping_depth -= 1;
                 Ok(Expression::Array(values))
+            }
+            Some('{') => {
+                self.advance();
+                self.grouping_depth += 1;
+                self.skip_space();
+                let mut entries = Vec::new();
+                while self.peek() != Some('}') {
+                    let key = self.expression()?;
+                    self.skip_inline_space();
+                    self.expect('=')?;
+                    self.skip_inline_space();
+                    self.expect('>')?;
+                    self.skip_space();
+                    let value = self.expression()?;
+                    entries.push((key, value));
+                    self.skip_space();
+                    if self.peek() != Some(',') {
+                        break;
+                    }
+                    self.advance();
+                    self.skip_space();
+                }
+                self.expect('}')?;
+                self.grouping_depth -= 1;
+                Ok(Expression::Map(entries))
             }
             Some('(') => {
                 self.advance();

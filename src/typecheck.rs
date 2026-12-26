@@ -4,9 +4,68 @@ use std::collections::{HashMap, HashSet};
 use super::basic::{display_method_name, Class, Error, Expression, MethodKind, Mixin, Statement};
 use super::numeric;
 
+fn map_type(name: &str) -> Option<(&str, &str, &str)> {
+    for kind in ["map_fixed_mut", "map_fixed", "map_mut", "map_literal"] {
+        let Some(arguments) = name
+            .strip_prefix(kind)
+            .and_then(|name| name.strip_prefix('<'))
+            .and_then(|name| name.strip_suffix('>'))
+        else {
+            continue;
+        };
+        let mut depth = 0;
+        for (index, character) in arguments.char_indices() {
+            match character {
+                '<' => depth += 1,
+                '>' => depth -= 1,
+                ',' if depth == 0 => {
+                    let key = arguments[..index].trim();
+                    let value = arguments[index + 1..].trim();
+                    if !key.is_empty() && !value.is_empty() {
+                        return Some((kind, key, value));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn contains_map_literal_type(name: &str) -> bool {
+    if let Some((kind, key, value)) = map_type(name) {
+        return kind == "map_literal"
+            || contains_map_literal_type(key)
+            || contains_map_literal_type(value);
+    }
+    name.strip_prefix("array<")
+        .and_then(|element| element.strip_suffix('>'))
+        .is_some_and(contains_map_literal_type)
+}
+
+fn primitive_key_type(name: &str) -> bool {
+    matches!(
+        name,
+        "null"
+            | "bool"
+            | "string"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "f32"
+            | "f64"
+    )
+}
+
 #[derive(Clone)]
 struct Signature {
     parameters: Vec<String>,
+    variadic: Option<String>,
     result: String,
 }
 
@@ -32,15 +91,30 @@ fn signature(statement: &Statement) -> Signature {
     if let Statement::Function {
         name,
         parameter_types,
+        variadic,
         return_type,
         ..
     } = statement
     {
+        let mut parameters: Vec<String> = parameter_types
+            .iter()
+            .map(|ty| ty.as_deref().unwrap_or("any").to_owned())
+            .collect();
+        let variadic = if *variadic {
+            let array = parameters.pop().expect("variadic parameter has a type");
+            Some(
+                array
+                    .strip_prefix("array<")
+                    .and_then(|element| element.strip_suffix('>'))
+                    .unwrap_or("any")
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
         Signature {
-            parameters: parameter_types
-                .iter()
-                .map(|ty| ty.as_deref().unwrap_or("any").to_owned())
-                .collect(),
+            parameters,
+            variadic,
             result: if matches!(name.as_str(), "$str" | "$repr") {
                 "string".into()
             } else {
@@ -64,17 +138,27 @@ fn literal_type(expression: &Expression) -> &'static str {
 }
 
 fn field_literal_type(expression: &Expression) -> String {
-    if let Expression::Array(values) = expression {
-        let mut types = values.iter().map(field_literal_type);
-        let first = types.next().unwrap_or_else(|| "any".into());
-        let element = if types.all(|ty| ty == first) {
-            first
-        } else {
-            "any".into()
-        };
-        format!("array<{element}>")
+    match expression {
+        Expression::Array(values) => format!(
+            "array<{}>",
+            common_literal_type(values.iter().map(field_literal_type))
+        ),
+        Expression::Map(entries) => {
+            let key = common_literal_type(entries.iter().map(|(key, _)| field_literal_type(key)));
+            let value =
+                common_literal_type(entries.iter().map(|(_, value)| field_literal_type(value)));
+            format!("map_literal<{key}, {value}>")
+        }
+        _ => literal_type(expression).into(),
+    }
+}
+
+fn common_literal_type(mut types: impl Iterator<Item = String>) -> String {
+    let first = types.next().unwrap_or_else(|| "any".into());
+    if types.all(|ty| ty == first) {
+        first
     } else {
-        literal_type(expression).into()
+        "any".into()
     }
 }
 
@@ -102,6 +186,18 @@ impl Checker {
         {
             return self.valid_type(element);
         }
+        if let Some((kind, key, value)) = map_type(name) {
+            if kind == "map_literal" {
+                return Err(self.error(format!("unknown type '{name}'")));
+            }
+            if !primitive_key_type(key) {
+                return Err(self.error(format!(
+                    "map key type must be a primitive immutable type, got '{key}'"
+                )));
+            }
+            self.valid_type(key)?;
+            return self.valid_type(value);
+        }
         if matches!(
             name,
             "any"
@@ -128,6 +224,22 @@ impl Checker {
     }
 
     fn compatible(&self, expected: &str, actual: &str) -> Result<(), Error> {
+        if let (
+            Some((expected_kind, expected_key, expected_value)),
+            Some((actual_kind, actual_key, actual_value)),
+        ) = (map_type(expected), map_type(actual))
+        {
+            if actual_kind != "map_literal" && expected_kind != actual_kind {
+                return Err(self.error(format!("type mismatch: expected {expected}, got {actual}")));
+            }
+            if actual_kind != "map_literal"
+                && (expected_key != actual_key || expected_value != actual_value)
+            {
+                return Err(self.error(format!("type mismatch: expected {expected}, got {actual}")));
+            }
+            self.compatible(expected_key, actual_key)?;
+            return self.compatible(expected_value, actual_value);
+        }
         if let (Some(expected), Some(actual)) = (
             expected
                 .strip_prefix("array<")
@@ -173,7 +285,11 @@ impl Checker {
     ) -> Result<(), Error> {
         for (index, argument) in arguments.iter().enumerate() {
             let actual = self.expression(argument, variables, class)?;
-            if let Some(expected) = signature.parameters.get(index) {
+            if let Some(expected) = signature
+                .parameters
+                .get(index)
+                .or(signature.variadic.as_ref())
+            {
                 self.compatible(expected, &actual)?;
             }
         }
@@ -199,26 +315,61 @@ impl Checker {
                 }
                 format!("array<{}>", element.unwrap_or_else(|| "any".into()))
             }
+            Expression::Map(entries) => {
+                let mut key_type = None;
+                let mut value_type = None;
+                for (key, value) in entries {
+                    let key = self.expression(key, variables, class)?;
+                    if key != "any" && !primitive_key_type(&key) {
+                        return Err(self.error(format!(
+                            "map keys must have a primitive immutable type, got {key}"
+                        )));
+                    }
+                    key_type = Some(match key_type {
+                        None => key,
+                        Some(previous) if previous == key => previous,
+                        Some(_) => "any".into(),
+                    });
+                    let value = self.expression(value, variables, class)?;
+                    value_type = Some(match value_type {
+                        None => value,
+                        Some(previous) if previous == value => previous,
+                        Some(_) => "any".into(),
+                    });
+                }
+                format!(
+                    "map_literal<{}, {}>",
+                    key_type.unwrap_or_else(|| "any".into()),
+                    value_type.unwrap_or_else(|| "any".into())
+                )
+            }
             Expression::Index(receiver, index) => {
                 let receiver = self.expression(receiver, variables, class)?;
                 let index = self.expression(index, variables, class)?;
-                if index != "any"
-                    && !matches!(
-                        index.as_str(),
-                        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
-                    )
-                {
-                    return Err(self.error(format!("array index must be an integer, got {index}")));
-                }
                 if receiver == "any" {
                     "any".into()
                 } else if let Some(element) = receiver
                     .strip_prefix("array<")
                     .and_then(|s| s.strip_suffix('>'))
                 {
+                    if index != "any"
+                        && !matches!(
+                            index.as_str(),
+                            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+                        )
+                    {
+                        return Err(
+                            self.error(format!("array index must be an integer, got {index}"))
+                        );
+                    }
                     element.to_owned()
+                } else if let Some((_, key, value)) = map_type(&receiver) {
+                    self.compatible(key, &index)?;
+                    value.to_owned()
                 } else {
-                    return Err(self.error(format!("cannot index {receiver}; expected array")));
+                    return Err(
+                        self.error(format!("cannot index {receiver}; expected array or map"))
+                    );
                 }
             }
             Expression::Cast(value, target) => {
@@ -432,6 +583,51 @@ impl Checker {
                             return Err(self.error("method 'length' takes no arguments"));
                         }
                         "u64".into()
+                    } else if let Some((kind, key, value)) = map_type(&receiver_type) {
+                        match name.as_str() {
+                            "length" => {
+                                if !arguments.is_empty() {
+                                    return Err(self.error("method 'length' takes no arguments"));
+                                }
+                                "u64".into()
+                            }
+                            "insert" if kind == "map_mut" => {
+                                if arguments.len() != 2 {
+                                    return Err(self.error(format!(
+                                        "method 'insert' takes 2 arguments, got {}",
+                                        arguments.len()
+                                    )));
+                                }
+                                self.compatible(
+                                    key,
+                                    &self.expression(&arguments[0], variables, class)?,
+                                )?;
+                                self.compatible(
+                                    value,
+                                    &self.expression(&arguments[1], variables, class)?,
+                                )?;
+                                "any".into()
+                            }
+                            "remove" if kind == "map_mut" => {
+                                if arguments.len() != 1 {
+                                    return Err(self.error(format!(
+                                        "method 'remove' takes 1 argument, got {}",
+                                        arguments.len()
+                                    )));
+                                }
+                                self.compatible(
+                                    key,
+                                    &self.expression(&arguments[0], variables, class)?,
+                                )?;
+                                "any".into()
+                            }
+                            "insert" | "remove" => {
+                                return Err(self.error(format!(
+                                    "method '{name}' is only available on map_mut"
+                                )));
+                            }
+                            _ => "any".into(),
+                        }
                     } else if receiver_type == "string" && name == "concat" {
                         "string".into()
                     } else {
@@ -487,6 +683,11 @@ impl Checker {
                             self.compatible(expected, &actual)?;
                             variables.insert(*variable, expected.to_owned());
                         } else {
+                            if contains_map_literal_type(&actual) {
+                                return Err(self.error(
+                                    "map literals require an explicit map type annotation",
+                                ));
+                            }
                             variables.insert(
                                 *variable,
                                 if *mutable {
@@ -521,6 +722,10 @@ impl Checker {
                     };
                     if let Some(expected) = return_type {
                         self.compatible(expected, &actual)?;
+                    } else if contains_map_literal_type(&actual) {
+                        return Err(
+                            self.error("map literals require an explicit map type annotation")
+                        );
                     }
                     continue;
                 }
@@ -555,6 +760,28 @@ impl Checker {
                         .cloned()
                         .unwrap_or(actual)
                 }
+                Statement::SetIndex {
+                    receiver,
+                    index,
+                    value,
+                } => {
+                    let receiver_type = self.expression(receiver, variables, class)?;
+                    let index_type = self.expression(index, variables, class)?;
+                    let actual = self.expression(value, variables, class)?;
+                    if receiver_type == "any" {
+                        "any".into()
+                    } else if let Some((kind, key, expected_value)) = map_type(&receiver_type) {
+                        if !matches!(kind, "map_fixed_mut" | "map_mut") {
+                            return Err(self
+                                .error(format!("cannot assign through index of {receiver_type}")));
+                        }
+                        self.compatible(key, &index_type)?;
+                        self.compatible(expected_value, &actual)?;
+                        expected_value.to_owned()
+                    } else {
+                        return Err(self.error("invalid assignment target"));
+                    }
+                }
                 Statement::Conditional {
                     condition,
                     then_body,
@@ -578,6 +805,8 @@ impl Checker {
             if is_last {
                 if let Some(expected) = return_type {
                     self.compatible(expected, &result)?;
+                } else if contains_map_literal_type(&result) {
+                    return Err(self.error("map literals require an explicit map type annotation"));
                 }
             }
         }
@@ -820,6 +1049,10 @@ pub(super) fn check(
                     if let Some(expected) = &field.annotation {
                         checker.valid_type(expected)?;
                         checker.compatible(expected, &field_literal_type(&field.default))?;
+                    } else if contains_map_literal_type(&field_literal_type(&field.default)) {
+                        return Err(
+                            checker.error("map literals require an explicit map type annotation")
+                        );
                     }
                 }
                 for field in class.class_fields.iter().chain(&class.hierarchy_fields) {
@@ -827,6 +1060,10 @@ pub(super) fn check(
                     if let Some(expected) = &field.annotation {
                         checker.valid_type(expected)?;
                         checker.compatible(expected, &field_literal_type(&field.default))?;
+                    } else if contains_map_literal_type(&field_literal_type(&field.default)) {
+                        return Err(
+                            checker.error("map literals require an explicit map type annotation")
+                        );
                     }
                 }
                 for method in &mut class.methods {
@@ -839,6 +1076,10 @@ pub(super) fn check(
                     if let Some(expected) = &field.annotation {
                         checker.valid_type(expected)?;
                         checker.compatible(expected, &field_literal_type(&field.default))?;
+                    } else if contains_map_literal_type(&field_literal_type(&field.default)) {
+                        return Err(
+                            checker.error("map literals require an explicit map type annotation")
+                        );
                     }
                 }
                 for method in &mut mixin.methods {

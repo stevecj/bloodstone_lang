@@ -175,11 +175,11 @@ Types are optional: write `name: type = value` for a variable or member,
 `argument: type` for a parameter, and `-> type` after a function's
 parameters for its return value. Supported types are `any`, `null`, `bool`,
 `string`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`,
-`f64`, `array<type>`, and programmer-defined class names. Numeric values convert
-automatically when the target can represent every value of the known source
-type exactly. For example, `i8` converts to `i16` or `f32`, but not to
-`u8`, and `i32` converts to `f64` but not `f32`. Only `any` or `null`
-accepts `null`.
+`f64`, `array<type>`, the map types described below, and programmer-defined
+class names. Numeric values convert automatically when the target can
+represent every value of the known source type exactly. For example, `i8`
+converts to `i16` or `f32`, but not to `u8`. `i32` converts to `f64` but
+not to `f32`. Only `any` or `null` accepts `null`.
 
 Reassignable variables, parameters, and ordinary function return values
 default to `any`, which accepts any value. The executable entrypoint
@@ -194,9 +194,9 @@ source value, even if the actual value could be represented.
 
 Arrays are fixed-size collections whose slots cannot be replaced. Construct
 them with `[value, ...]`, read a slot with a zero-based integer index, and
-call `.length()` for their size as a `u64`. Out-of-range or negative indexes
-are errors. Array immutability is shallow: an object stored in an array can
-still have mutable members.
+call `.length()` for their size as a `u64`. Out-of-range or negative
+indexes are errors. Array immutability is shallow: an object stored in an
+array can still have mutable members.
 
 Use `array<type>` to specify the type of every slot. Arrays can be nested,
 for example `array<array<string>>`. A literal whose elements all have the
@@ -215,6 +215,33 @@ def main()
   numbers: array<i16> = [1i8, 2i8]
   println(first(numbers))
   println(numbers.length())
+end
+```
+
+Maps use `map_fixed<key, value>`, `map_fixed_mut<key, value>`, or
+`map_mut<key, value>`, and are written with `{key => value, ...}`. Both
+types must be specified in the declaration. Keys must have a primitive
+immutable type: `null`, `bool`, `string`, or a numeric type. Values may use
+any supported type, including `any`.
+
+`map_fixed` does not allow entries or values to change. `map_fixed_mut`
+allows replacing values for existing keys, but not adding or removing keys.
+`map_mut` allows adding and removing entries. Read values with a key index;
+assigning to an index replaces a value in either mutable map type. On
+`map_mut`, assigning to a missing key adds it. `.insert(key, value)` adds
+or replaces an entry and returns the previous value, or `null` if it was
+new.
+`.remove(key)` removes and returns an entry, or returns `null` if the key
+was absent. `.length()` returns the entry count as a `u64`. Looking up a
+missing key is an error.
+
+```ruby
+def main()
+  names: map_fixed<string, i8> = {'Ada' => 1i8, 'Lin' => 2i8}
+  settings: map_mut<string, any> = {}
+  settings.insert('enabled', true)
+  println(names['Ada'])
+  println(settings['enabled'])
 end
 ```
 
@@ -251,9 +278,10 @@ They are immutable by default. Prefix a parameter with `var`
 to allow rebinding it within the function body, as in
 `def replace(var value)`. This only rebinds the local parameter, not the
 caller's variable. Calls must provide exactly the declared number of
-arguments. The last expression or assignment supplies the return value, or
-`return` can be used explicitly. A bare `return`, an empty body, or a final
-`println` returns `null`, which prints as an empty line.
+arguments unless the final parameter is variadic. The last expression or
+assignment supplies the return value, or `return` can be used explicitly.
+A bare `return`, an empty body, or a final `println` returns `null`, which
+prints as an empty line.
 
 ```ruby
 def greeting(name, count)
@@ -268,8 +296,27 @@ end
 Function parameters and variables are local to the function. Definitions
 are top-level, cannot be redefined, and can be called before or after their
 definition. Zero-argument definitions may omit the parentheses; positional
-parameters may also be written without them. Default, keyword, and variadic
-parameters and nested function definitions are not yet supported.
+parameters may also be written without them. A final `*name` parameter
+collects any remaining positional arguments into an array, including an
+empty array when none remain. It can follow required parameters, and works
+in functions, methods, and constructors. An annotation such as
+`*items: i16` applies to each collected argument; inside the function,
+`items` has type `array<i16>`. Use `var *items` to allow rebinding the
+parameter. No parameters may follow a variadic parameter. Argument
+unpacking at the call site, default and keyword parameters, and nested
+function definitions are not yet supported.
+
+```ruby
+def show(label, *items: string)
+  println(label)
+  println(items)
+end
+
+def main()
+  show('colors', 'red', 'blue')
+  show('empty')
+end
+```
 
 Classes use `class` and `end`. Assignments in the class body declare
 immutable per-instance members and defaults. Prefix declarations with `var`

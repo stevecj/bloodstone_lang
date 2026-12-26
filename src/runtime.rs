@@ -15,8 +15,24 @@ enum BloodstoneValue {
     F32(f32),
     F64(f64),
     Array(Vec<BloodstoneValue>),
+    Map(std::rc::Rc<std::cell::RefCell<BloodstoneMap>>),
     ClassRef(&'static str),
     Object(std::rc::Rc<std::cell::RefCell<BloodstoneObject>>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BloodstoneMapKind {
+    Literal,
+    Fixed,
+    FixedMutable,
+    Mutable,
+}
+
+struct BloodstoneMap {
+    kind: BloodstoneMapKind,
+    key_type: String,
+    value_type: String,
+    entries: Vec<(BloodstoneValue, BloodstoneValue)>,
 }
 
 #[allow(dead_code)]
@@ -29,6 +45,57 @@ struct BloodstoneField {
     mutable: bool,
     value: BloodstoneValue,
     type_name: Option<&'static str>,
+}
+
+fn _bloodstone_map_type(name: &str) -> Option<(BloodstoneMapKind, &str, &str)> {
+    for (kind, prefix) in [
+        (BloodstoneMapKind::FixedMutable, "map_fixed_mut<"),
+        (BloodstoneMapKind::Fixed, "map_fixed<"),
+        (BloodstoneMapKind::Mutable, "map_mut<"),
+    ] {
+        let Some(arguments) = name
+            .strip_prefix(prefix)
+            .and_then(|name| name.strip_suffix('>'))
+        else {
+            continue;
+        };
+        let mut depth = 0;
+        for (index, character) in arguments.char_indices() {
+            match character {
+                '<' => depth += 1,
+                '>' => depth -= 1,
+                ',' if depth == 0 => {
+                    let key = arguments[..index].trim();
+                    let value = arguments[index + 1..].trim();
+                    if !key.is_empty() && !value.is_empty() {
+                        return Some((kind, key, value));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn _bloodstone_map_literal(entries: Vec<(BloodstoneValue, BloodstoneValue)>) -> BloodstoneValue {
+    let mut unique = Vec::new();
+    for (key, value) in entries {
+        if let Some((_, previous)) = unique
+            .iter_mut()
+            .find(|(existing, _)| _bloodstone_key_eq(existing, &key))
+        {
+            *previous = value;
+        } else {
+            unique.push((key, value));
+        }
+    }
+    BloodstoneValue::Map(std::rc::Rc::new(std::cell::RefCell::new(BloodstoneMap {
+        kind: BloodstoneMapKind::Literal,
+        key_type: "any".into(),
+        value_type: "any".into(),
+        entries: unique,
+    })))
 }
 
 #[allow(dead_code)]
@@ -44,6 +111,44 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
                     .map(|value| _bloodstone_check_type(value, element))
                     .collect(),
             );
+        }
+    }
+    if let Some((kind, key_type, value_type)) = _bloodstone_map_type(expected) {
+        if let BloodstoneValue::Map(map) = &value {
+            let (current_kind, current_key_type, current_value_type, entries) = {
+                let map = map.borrow();
+                (
+                    map.kind,
+                    map.key_type.clone(),
+                    map.value_type.clone(),
+                    map.entries.clone(),
+                )
+            };
+            if current_kind == BloodstoneMapKind::Literal {
+                let entries = entries
+                    .into_iter()
+                    .map(|(key, value)| {
+                        (
+                            _bloodstone_check_type(key, key_type),
+                            _bloodstone_check_type(value, value_type),
+                        )
+                    })
+                    .collect();
+                {
+                    let mut map = map.borrow_mut();
+                    map.kind = kind;
+                    map.key_type = key_type.to_owned();
+                    map.value_type = value_type.to_owned();
+                    map.entries = entries;
+                }
+                return value;
+            }
+            if current_kind == kind
+                && current_key_type == key_type
+                && current_value_type == value_type
+            {
+                return value;
+            }
         }
     }
     let matches = match (expected, &value) {
@@ -94,24 +199,159 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
 
 #[allow(dead_code)]
 fn _bloodstone_index(receiver: BloodstoneValue, index: BloodstoneValue) -> BloodstoneValue {
-    let Some(index) = _bloodstone_integer(&index).and_then(|value| usize::try_from(value).ok())
-    else {
-        eprintln!("bloodstone: array index must be a non-negative integer");
-        std::process::exit(1);
-    };
     match receiver {
-        BloodstoneValue::Array(values) => values.get(index).cloned().unwrap_or_else(|| {
-            eprintln!(
-                "bloodstone: array index {index} out of bounds for length {}",
-                values.len()
-            );
-            std::process::exit(1);
-        }),
+        BloodstoneValue::Array(values) => {
+            let Some(index) =
+                _bloodstone_integer(&index).and_then(|value| usize::try_from(value).ok())
+            else {
+                eprintln!("bloodstone: array index must be a non-negative integer");
+                std::process::exit(1);
+            };
+            values.get(index).cloned().unwrap_or_else(|| {
+                eprintln!(
+                    "bloodstone: array index {index} out of bounds for length {}",
+                    values.len()
+                );
+                std::process::exit(1);
+            })
+        }
+        BloodstoneValue::Map(map) => {
+            let key_type = map.borrow().key_type.clone();
+            let key = _bloodstone_check_type(index, &key_type);
+            map.borrow()
+                .entries
+                .iter()
+                .find(|(existing, _)| _bloodstone_key_eq(existing, &key))
+                .map(|(_, value)| value.clone())
+                .unwrap_or_else(|| {
+                    eprintln!("bloodstone: map key not found");
+                    std::process::exit(1);
+                })
+        }
         other => {
-            eprintln!("bloodstone: cannot index {}; expected array", other.kind());
+            eprintln!(
+                "bloodstone: cannot index {}; expected array or map",
+                other.kind()
+            );
             std::process::exit(1);
         }
     }
+}
+
+fn _bloodstone_key_eq(left: &BloodstoneValue, right: &BloodstoneValue) -> bool {
+    match (left, right) {
+        (BloodstoneValue::Null, BloodstoneValue::Null) => true,
+        (BloodstoneValue::Bool(left), BloodstoneValue::Bool(right)) => left == right,
+        (BloodstoneValue::String(left), BloodstoneValue::String(right)) => left == right,
+        (BloodstoneValue::I8(left), BloodstoneValue::I8(right)) => left == right,
+        (BloodstoneValue::I16(left), BloodstoneValue::I16(right)) => left == right,
+        (BloodstoneValue::I32(left), BloodstoneValue::I32(right)) => left == right,
+        (BloodstoneValue::I64(left), BloodstoneValue::I64(right)) => left == right,
+        (BloodstoneValue::U8(left), BloodstoneValue::U8(right)) => left == right,
+        (BloodstoneValue::U16(left), BloodstoneValue::U16(right)) => left == right,
+        (BloodstoneValue::U32(left), BloodstoneValue::U32(right)) => left == right,
+        (BloodstoneValue::U64(left), BloodstoneValue::U64(right)) => left == right,
+        (BloodstoneValue::F32(left), BloodstoneValue::F32(right)) => {
+            left == right || (left.is_nan() && right.is_nan())
+        }
+        (BloodstoneValue::F64(left), BloodstoneValue::F64(right)) => {
+            left == right || (left.is_nan() && right.is_nan())
+        }
+        _ => false,
+    }
+}
+
+fn _bloodstone_map_set(
+    receiver: BloodstoneValue,
+    key: BloodstoneValue,
+    value: BloodstoneValue,
+) -> BloodstoneValue {
+    let BloodstoneValue::Map(map) = receiver else {
+        eprintln!("bloodstone: indexed assignment requires a mutable map");
+        std::process::exit(1);
+    };
+    let (kind, key_type, value_type) = {
+        let map = map.borrow();
+        (map.kind, map.key_type.clone(), map.value_type.clone())
+    };
+    if kind == BloodstoneMapKind::Fixed {
+        eprintln!("bloodstone: cannot modify map_fixed");
+        std::process::exit(1);
+    }
+    if kind == BloodstoneMapKind::Literal {
+        eprintln!("bloodstone: map literal must have an explicit map type");
+        std::process::exit(1);
+    }
+    let key = _bloodstone_check_type(key, &key_type);
+    let value = _bloodstone_check_type(value, &value_type);
+    let mut map = map.borrow_mut();
+    if let Some((_, existing)) = map
+        .entries
+        .iter_mut()
+        .find(|(existing, _)| _bloodstone_key_eq(existing, &key))
+    {
+        *existing = value.clone();
+    } else if kind == BloodstoneMapKind::Mutable {
+        map.entries.push((key, value.clone()));
+    } else {
+        eprintln!("bloodstone: cannot add a key to map_fixed_mut");
+        std::process::exit(1);
+    }
+    value
+}
+
+fn _bloodstone_map_insert(
+    receiver: BloodstoneValue,
+    key: BloodstoneValue,
+    value: BloodstoneValue,
+) -> BloodstoneValue {
+    let BloodstoneValue::Map(map) = receiver else {
+        eprintln!("bloodstone: insert requires map_mut");
+        std::process::exit(1);
+    };
+    let (kind, key_type, value_type) = {
+        let map = map.borrow();
+        (map.kind, map.key_type.clone(), map.value_type.clone())
+    };
+    if kind != BloodstoneMapKind::Mutable {
+        eprintln!("bloodstone: insert is only available on map_mut");
+        std::process::exit(1);
+    }
+    let key = _bloodstone_check_type(key, &key_type);
+    let value = _bloodstone_check_type(value, &value_type);
+    let mut map = map.borrow_mut();
+    if let Some((_, existing)) = map
+        .entries
+        .iter_mut()
+        .find(|(existing, _)| _bloodstone_key_eq(existing, &key))
+    {
+        std::mem::replace(existing, value)
+    } else {
+        map.entries.push((key, value));
+        BloodstoneValue::Null
+    }
+}
+
+fn _bloodstone_map_remove(receiver: BloodstoneValue, key: BloodstoneValue) -> BloodstoneValue {
+    let BloodstoneValue::Map(map) = receiver else {
+        eprintln!("bloodstone: remove requires map_mut");
+        std::process::exit(1);
+    };
+    let (kind, key_type) = {
+        let map = map.borrow();
+        (map.kind, map.key_type.clone())
+    };
+    if kind != BloodstoneMapKind::Mutable {
+        eprintln!("bloodstone: remove is only available on map_mut");
+        std::process::exit(1);
+    }
+    let key = _bloodstone_check_type(key, &key_type);
+    let mut map = map.borrow_mut();
+    map.entries
+        .iter()
+        .position(|(existing, _)| _bloodstone_key_eq(existing, &key))
+        .map(|index| map.entries.remove(index).1)
+        .unwrap_or(BloodstoneValue::Null)
 }
 
 macro_rules! bloodstone_value_from {
@@ -379,6 +619,7 @@ impl BloodstoneValue {
             Self::F32(_) => "f32",
             Self::F64(_) => "f64",
             Self::Array(_) => "array",
+            Self::Map(_) => "map",
             Self::ClassRef(_) => "class",
             Self::Object(object) => object.borrow().class,
         }
@@ -390,6 +631,7 @@ impl BloodstoneValue {
             Self::Bool(_) => "bool",
             Self::String(_) => "string",
             Self::Array(_) => "array",
+            Self::Map(_) => "map",
             Self::F32(_) | Self::F64(_) => "float",
             Self::ClassRef(_) => "class",
             Self::Object(value) => value.borrow().class,
@@ -417,6 +659,19 @@ impl BloodstoneValue {
                 values
                     .into_iter()
                     .map(Self::repr)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::Map(map) => format!(
+                "{{{}}}",
+                map.borrow()
+                    .entries
+                    .iter()
+                    .map(|(key, value)| format!(
+                        "{} => {}",
+                        key.clone().repr(),
+                        value.clone().repr()
+                    ))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -454,6 +709,19 @@ impl BloodstoneValue {
                 values
                     .into_iter()
                     .map(Self::repr)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::Map(map) => format!(
+                "{{{}}}",
+                map.borrow()
+                    .entries
+                    .iter()
+                    .map(|(key, value)| format!(
+                        "{} => {}",
+                        key.clone().repr(),
+                        value.clone().repr()
+                    ))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
