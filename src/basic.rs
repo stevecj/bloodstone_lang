@@ -730,6 +730,10 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
     }
     match (receiver, name) {
         (BloodstoneValue::String(value), "concat") => BloodstoneValue::String(BloodstoneValue::String(value).concat(arguments)),
+        (BloodstoneValue::Array(value), "length") => {
+            _bloodstone_arity(name, 0, arguments.len());
+            BloodstoneValue::U64(value.len() as u64)
+        }
         (value, "$str") => {
             _bloodstone_arity(name, 0, arguments.len());
             BloodstoneValue::String(value.text())
@@ -1611,6 +1615,8 @@ pub(crate) enum Expression {
     Integer(IntegerLiteral),
     Float(FloatLiteral),
     Bool(bool),
+    Array(Vec<Expression>),
+    Index(Box<Expression>, Box<Expression>),
     Variable(Variable),
     Concat(Box<Expression>, Vec<Expression>),
     Call(String, Vec<Expression>),
@@ -1663,6 +1669,7 @@ impl Expression {
             | Self::Unary(..)
             | Self::Binary(..)
             | Self::Cast(..) => self.rust(),
+            Self::Array(..) | Self::Index(..) => self.rust(),
             _ => format!("BloodstoneValue::from({})", self.rust()),
         }
     }
@@ -1695,6 +1702,7 @@ impl Expression {
             | Self::Unary(..)
             | Self::Binary(..)
             | Self::Cast(..) => ValueType::Dynamic,
+            Self::Array(..) | Self::Index(..) => ValueType::Dynamic,
             Self::ClassRef(..) | Self::ClassSelfRef => ValueType::Class,
             Self::Variable(variable) => variable.value_type,
         }
@@ -1720,6 +1728,15 @@ impl Expression {
             Self::Integer(value) => format!("{}{}", value.value, value.integer_type.suffix()),
             Self::Float(value) => format!("{}{}", value.value, value.suffix),
             Self::Bool(value) => value.to_string(),
+            Self::Array(values) => format!(
+                "BloodstoneValue::Array(vec![{}])",
+                Self::arguments_rust(values)
+            ),
+            Self::Index(receiver, index) => format!(
+                "_bloodstone_index({}, {})",
+                receiver.bloodstone_rust(),
+                index.bloodstone_rust()
+            ),
             Self::Unary(negative, value) => {
                 format!("_bloodstone_unary({}, {negative})", value.bloodstone_rust())
             }
@@ -1883,14 +1900,15 @@ fn invalid_member_name(name: &str) -> bool {
 }
 
 fn is_literal(expression: &Expression) -> bool {
-    matches!(
-        expression,
+    match expression {
+        Expression::Array(values) => values.iter().all(is_literal),
         Expression::String(_)
-            | Expression::Integer(_)
-            | Expression::Float(_)
-            | Expression::Bool(_)
-            | Expression::Null
-    )
+        | Expression::Integer(_)
+        | Expression::Float(_)
+        | Expression::Bool(_)
+        | Expression::Null => true,
+        _ => false,
+    }
 }
 
 impl<'a> Parser<'a> {
@@ -2799,14 +2817,7 @@ impl<'a> Parser<'a> {
                 self.expect('=')?;
                 self.skip_space();
                 let value = self.primary()?;
-                if !matches!(
-                    value,
-                    Expression::String(_)
-                        | Expression::Integer(_)
-                        | Expression::Float(_)
-                        | Expression::Bool(_)
-                        | Expression::Null
-                ) {
+                if !is_literal(&value) {
                     return Err(self.error("class member defaults must be literals"));
                 }
                 fields.push(Member {
@@ -3090,14 +3101,7 @@ impl<'a> Parser<'a> {
                 self.expect('=')?;
                 self.skip_space();
                 let value = self.primary()?;
-                if !matches!(
-                    value,
-                    Expression::String(_)
-                        | Expression::Integer(_)
-                        | Expression::Float(_)
-                        | Expression::Bool(_)
-                        | Expression::Null
-                ) {
+                if !is_literal(&value) {
                     return Err(self.error("class member defaults must be literals"));
                 }
                 fields.push(Member {
@@ -3260,7 +3264,7 @@ impl<'a> Parser<'a> {
             self.advance();
             self.expect('>')?;
             self.skip_inline_space();
-            let name = self.identifier()?.to_owned();
+            let name = self.type_name()?;
             self.skip_inline_space();
             Some(name)
         } else {
@@ -3301,9 +3305,24 @@ impl<'a> Parser<'a> {
         }
         self.advance();
         self.skip_inline_space();
-        let name = self.identifier()?.to_owned();
+        let name = self.type_name()?;
         self.skip_inline_space();
         Ok(Some(name))
+    }
+
+    fn type_name(&mut self) -> Result<String, Error> {
+        let name = self.identifier()?.to_owned();
+        self.skip_inline_space();
+        if self.peek() == Some('<') {
+            self.advance();
+            self.skip_inline_space();
+            let argument = self.type_name()?;
+            self.expect('>')?;
+            self.skip_inline_space();
+            Ok(format!("{name}<{argument}>"))
+        } else {
+            Ok(name)
+        }
     }
 
     fn identifier(&mut self) -> Result<&'a str, Error> {
@@ -3420,6 +3439,17 @@ impl<'a> Parser<'a> {
         let mut receiver = self.primary()?;
         loop {
             self.skip_expression_space();
+            if self.peek() == Some('[') {
+                self.advance();
+                self.grouping_depth += 1;
+                self.skip_space();
+                let index = self.expression()?;
+                self.skip_space();
+                self.expect(']')?;
+                self.grouping_depth -= 1;
+                receiver = Expression::Index(Box::new(receiver), Box::new(index));
+                continue;
+            }
             if self.peek() != Some('.') {
                 if matches!(receiver, Expression::ClassRef(_)) {
                     return Err(self.error("class names can only be used with .new()"));
@@ -3573,6 +3603,24 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Some('\'' | '"') => Ok(Expression::String(self.string()?)),
             Some('-' | '0'..='9') => self.number(),
+            Some('[') => {
+                self.advance();
+                self.grouping_depth += 1;
+                self.skip_space();
+                let mut values = Vec::new();
+                while self.peek() != Some(']') {
+                    values.push(self.expression()?);
+                    self.skip_space();
+                    if self.peek() != Some(',') {
+                        break;
+                    }
+                    self.advance();
+                    self.skip_space();
+                }
+                self.expect(']')?;
+                self.grouping_depth -= 1;
+                Ok(Expression::Array(values))
+            }
             Some('(') => {
                 self.advance();
                 self.grouping_depth += 1;

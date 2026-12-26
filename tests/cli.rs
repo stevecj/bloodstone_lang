@@ -48,6 +48,132 @@ fn run_program(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn arrays_support_generic_types_indexing_and_length() {
+    let dir = TestDir::new();
+    let source = dir.path("arrays.bls");
+    fs::write(
+        &source,
+        r#"class Box
+  var value = 0
+  numbers: array<i16> = [3i8, 4i8]
+  metaclass
+    self.labels: array<string> = ['shared']
+  end
+  def change()
+    @value = 9
+  end
+end
+def first(values: array<i16>) -> i16
+  values[0]
+end
+def pass(values: array<array<string>>) -> array<array<string>>
+  values
+end
+def main()
+  numbers: array<i16> = [1i8, 2i8]
+  println(first(numbers))
+  println(numbers.length())
+  println(numbers[1] + 3i16)
+  nested = pass([['hello'], ['world']])
+  println(nested[1][0])
+  mixed = [1, 'two', null]
+  println(mixed)
+  println([].length())
+  println([true, false][0])
+  println([1, 2].$.repr())
+  box = Box.new()
+  boxes = [box]
+  boxes[0].change()
+  println(box.value)
+  println(first(box.numbers))
+  println(Box.labels[0])
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("arrays")),
+        b"1\n2\n5\nworld\n[1i8, \"two\", null]\n0\ntrue\n[1i8, 2i8]\n9\n3\nshared\n"
+    );
+}
+
+#[test]
+fn arrays_reject_invalid_types_and_indexes() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_array.bls");
+    for (body, expected) in [
+        ("items: array<missing> = []", "unknown type 'missing'"),
+        (
+            "items: array<array<missing>> = []",
+            "unknown type 'missing'",
+        ),
+        ("items: array<i8> = ['wrong']", "type mismatch"),
+        ("items: string<i8> = []", "unknown type"),
+        ("value = [1]['x']", "array index must be an integer"),
+        ("value = 1[0]", "cannot index i8"),
+        ("value = [1].length(1)", "takes no arguments"),
+        ("items = [1]\n items[0] = 2", "invalid assignment target"),
+    ] {
+        fs::write(&source, format!("def main()\n {body}\nend\n")).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{body}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{body}: {output:?}"
+        );
+    }
+
+    for (program, expected) in [
+        (
+            "class Box\n values: array<i8> = ['wrong']\nend\ndef main()\nend",
+            "type mismatch",
+        ),
+        (
+            "class Box\n values = [1 + 2]\nend\ndef main()\nend",
+            "class member defaults must be literals",
+        ),
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{program}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{program}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn arrays_check_dynamic_values_and_bounds_at_runtime() {
+    let dir = TestDir::new();
+    let source = dir.path("array_runtime.bls");
+    for (body, expected) in [
+        (
+            "values: array<i8> = identity([1, 'x'])",
+            "expected i8, got string",
+        ),
+        ("values = [1]\n println(values[1])", "out of bounds"),
+        ("values = [1]\n println(values[-1])", "non-negative integer"),
+        ("println(identity('x')[0])", "cannot index string"),
+        ("println([1][identity('x')])", "non-negative integer"),
+    ] {
+        fs::write(
+            &source,
+            format!("def identity(value)\n value\nend\ndef main()\n {body}\n println(null)\nend\n"),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("array_runtime")).output().unwrap();
+        assert!(!output.status.success(), "{body}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{body}: {output:?}"
+        );
+    }
+}
+
+#[test]
 fn enters_main_once_and_preserves_ordinary_method_names() {
     let dir = TestDir::new();
     let source = dir.path("entrypoint.bls");

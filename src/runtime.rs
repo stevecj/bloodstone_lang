@@ -14,6 +14,7 @@ enum BloodstoneValue {
     U64(u64),
     F32(f32),
     F64(f64),
+    Array(Vec<BloodstoneValue>),
     ClassRef(&'static str),
     Object(std::rc::Rc<std::cell::RefCell<BloodstoneObject>>),
 }
@@ -32,6 +33,19 @@ struct BloodstoneField {
 
 #[allow(dead_code)]
 fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneValue {
+    if let Some(element) = expected
+        .strip_prefix("array<")
+        .and_then(|s| s.strip_suffix('>'))
+    {
+        if let BloodstoneValue::Array(values) = value {
+            return BloodstoneValue::Array(
+                values
+                    .into_iter()
+                    .map(|value| _bloodstone_check_type(value, element))
+                    .collect(),
+            );
+        }
+    }
     let matches = match (expected, &value) {
         ("any", _)
         | ("null", BloodstoneValue::Null)
@@ -76,6 +90,28 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
     let actual = value.type_name();
     eprintln!("bloodstone: expected {expected}, got {actual}");
     std::process::exit(1);
+}
+
+#[allow(dead_code)]
+fn _bloodstone_index(receiver: BloodstoneValue, index: BloodstoneValue) -> BloodstoneValue {
+    let Some(index) = _bloodstone_integer(&index).and_then(|value| usize::try_from(value).ok())
+    else {
+        eprintln!("bloodstone: array index must be a non-negative integer");
+        std::process::exit(1);
+    };
+    match receiver {
+        BloodstoneValue::Array(values) => values.get(index).cloned().unwrap_or_else(|| {
+            eprintln!(
+                "bloodstone: array index {index} out of bounds for length {}",
+                values.len()
+            );
+            std::process::exit(1);
+        }),
+        other => {
+            eprintln!("bloodstone: cannot index {}; expected array", other.kind());
+            std::process::exit(1);
+        }
+    }
 }
 
 macro_rules! bloodstone_value_from {
@@ -342,6 +378,7 @@ impl BloodstoneValue {
             Self::U64(_) => "u64",
             Self::F32(_) => "f32",
             Self::F64(_) => "f64",
+            Self::Array(_) => "array",
             Self::ClassRef(_) => "class",
             Self::Object(object) => object.borrow().class,
         }
@@ -352,6 +389,7 @@ impl BloodstoneValue {
             Self::Null => "null",
             Self::Bool(_) => "bool",
             Self::String(_) => "string",
+            Self::Array(_) => "array",
             Self::F32(_) | Self::F64(_) => "float",
             Self::ClassRef(_) => "class",
             Self::Object(value) => value.borrow().class,
@@ -374,6 +412,14 @@ impl BloodstoneValue {
             Self::U64(value) => value.to_string(),
             Self::F32(value) => format!("{value:?}"),
             Self::F64(value) => format!("{value:?}"),
+            Self::Array(values) => format!(
+                "[{}]",
+                values
+                    .into_iter()
+                    .map(Self::repr)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Self::ClassRef(class) => format!("#<Class:{class}>"),
             Self::Object(value) => match _bloodstone_invoke(Self::Object(value), "$str", vec![]) {
                 Self::String(value) => value,
@@ -403,6 +449,14 @@ impl BloodstoneValue {
             Self::U64(value) => format!("{value}u64"),
             Self::F32(value) => format!("{value:?}f32"),
             Self::F64(value) => format!("{value:?}f64"),
+            Self::Array(values) => format!(
+                "[{}]",
+                values
+                    .into_iter()
+                    .map(Self::repr)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Self::ClassRef(class) => format!("#<Class:{class}>"),
             Self::Object(value) => match _bloodstone_invoke(Self::Object(value), "$repr", vec![]) {
                 Self::String(value) => value,

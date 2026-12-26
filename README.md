@@ -175,7 +175,7 @@ Types are optional: write `name: type = value` for a variable or member,
 `argument: type` for a parameter, and `-> type` after a function's
 parameters for its return value. Supported types are `any`, `null`, `bool`,
 `string`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`,
-`f64`, and programmer-defined class names. Numeric values convert
+`f64`, `array<type>`, and programmer-defined class names. Numeric values convert
 automatically when the target can represent every value of the known source
 type exactly. For example, `i8` converts to `i16` or `f32`, but not to
 `u8`, and `i32` converts to `f64` but not `f32`. Only `any` or `null`
@@ -191,6 +191,32 @@ checked at runtime. Integer-to-integer conversions from `any` are allowed
 when the value fits the target range. Other numeric conversions are allowed
 only when the source and target types guarantee no precision loss for any
 source value, even if the actual value could be represented.
+
+Arrays are fixed-size collections whose slots cannot be replaced. Construct
+them with `[value, ...]`, read a slot with a zero-based integer index, and
+call `.length()` for their size as a `u64`. Out-of-range or negative indexes
+are errors. Array immutability is shallow: an object stored in an array can
+still have mutable members.
+
+Use `array<type>` to specify the type of every slot. Arrays can be nested,
+for example `array<array<string>>`. A literal whose elements all have the
+same known type has that element type; an empty or mixed-type literal has
+element type `any`. When an array is assigned or passed to a typed array
+target, its elements are checked and converted using the usual type rules,
+including runtime checks for `any`. Arrays print as a bracketed list of
+element representations.
+
+```ruby
+def first(values: array<i16>) -> i16
+  values[0]
+end
+
+def main()
+  numbers: array<i16> = [1i8, 2i8]
+  println(first(numbers))
+  println(numbers.length())
+end
+```
 
 Use `expression as type` to explicitly convert a numeric value to another
 numeric type. The cast checks its value at runtime and reports an error if
@@ -248,8 +274,9 @@ parameters and nested function definitions are not yet supported.
 Classes use `class` and `end`. Assignments in the class body declare
 immutable per-instance members and defaults. Prefix declarations with `var`
 to allow reassignment. Defaults must be string, numeric, boolean, or `null`
-literals. These declarations are processed at compile time. The only other
-permitted class-body statements are method definitions, `include`
+literals, or arrays containing only such literals. These declarations are
+processed at compile time. The only other permitted class-body statements
+are method definitions, `include`
 directives, and `metaclass` blocks.
 
 ```ruby

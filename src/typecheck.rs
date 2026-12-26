@@ -63,6 +63,21 @@ fn literal_type(expression: &Expression) -> &'static str {
     }
 }
 
+fn field_literal_type(expression: &Expression) -> String {
+    if let Expression::Array(values) = expression {
+        let mut types = values.iter().map(field_literal_type);
+        let first = types.next().unwrap_or_else(|| "any".into());
+        let element = if types.all(|ty| ty == first) {
+            first
+        } else {
+            "any".into()
+        };
+        format!("array<{element}>")
+    } else {
+        literal_type(expression).into()
+    }
+}
+
 impl Checker {
     fn error(&self, message: impl Into<String>) -> Error {
         let (line, column) = self.position.get();
@@ -81,6 +96,12 @@ impl Checker {
     }
 
     fn valid_type(&self, name: &str) -> Result<(), Error> {
+        if let Some(element) = name
+            .strip_prefix("array<")
+            .and_then(|s| s.strip_suffix('>'))
+        {
+            return self.valid_type(element);
+        }
         if matches!(
             name,
             "any"
@@ -107,6 +128,16 @@ impl Checker {
     }
 
     fn compatible(&self, expected: &str, actual: &str) -> Result<(), Error> {
+        if let (Some(expected), Some(actual)) = (
+            expected
+                .strip_prefix("array<")
+                .and_then(|s| s.strip_suffix('>')),
+            actual
+                .strip_prefix("array<")
+                .and_then(|s| s.strip_suffix('>')),
+        ) {
+            return self.compatible(expected, actual);
+        }
         if expected == "any"
             || actual == "any"
             || expected == actual
@@ -156,6 +187,40 @@ impl Checker {
         class: Option<&str>,
     ) -> Result<String, Error> {
         let result = match expression {
+            Expression::Array(values) => {
+                let mut element = None;
+                for value in values {
+                    let ty = self.expression(value, variables, class)?;
+                    element = Some(match element {
+                        None => ty,
+                        Some(previous) if previous == ty => previous,
+                        Some(_) => "any".into(),
+                    });
+                }
+                format!("array<{}>", element.unwrap_or_else(|| "any".into()))
+            }
+            Expression::Index(receiver, index) => {
+                let receiver = self.expression(receiver, variables, class)?;
+                let index = self.expression(index, variables, class)?;
+                if index != "any"
+                    && !matches!(
+                        index.as_str(),
+                        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+                    )
+                {
+                    return Err(self.error(format!("array index must be an integer, got {index}")));
+                }
+                if receiver == "any" {
+                    "any".into()
+                } else if let Some(element) = receiver
+                    .strip_prefix("array<")
+                    .and_then(|s| s.strip_suffix('>'))
+                {
+                    element.to_owned()
+                } else {
+                    return Err(self.error(format!("cannot index {receiver}; expected array")));
+                }
+            }
             Expression::Cast(value, target) => {
                 if !numeric::is_numeric(target) {
                     return Err(
@@ -362,6 +427,11 @@ impl Checker {
                             )));
                         }
                         "string".into()
+                    } else if receiver_type.starts_with("array<") && name == "length" {
+                        if !arguments.is_empty() {
+                            return Err(self.error("method 'length' takes no arguments"));
+                        }
+                        "u64".into()
                     } else if receiver_type == "string" && name == "concat" {
                         "string".into()
                     } else {
@@ -544,7 +614,7 @@ fn class_info(
             if field.mutable {
                 "any".into()
             } else {
-                literal_type(&field.default).into()
+                field_literal_type(&field.default)
             }
         });
         info.fields.insert(field.name.clone(), ty);
@@ -554,7 +624,7 @@ fn class_info(
             if field.mutable {
                 "any".into()
             } else {
-                literal_type(&field.default).into()
+                field_literal_type(&field.default)
             }
         });
         info.class_fields.insert(field.name.clone(), ty);
@@ -564,7 +634,7 @@ fn class_info(
             if field.mutable {
                 "any".into()
             } else {
-                literal_type(&field.default).into()
+                field_literal_type(&field.default)
             }
         });
         info.hierarchy_fields.insert(field.name.clone(), ty);
@@ -749,14 +819,14 @@ pub(super) fn check(
                     checker.position.set(field.position);
                     if let Some(expected) = &field.annotation {
                         checker.valid_type(expected)?;
-                        checker.compatible(expected, literal_type(&field.default))?;
+                        checker.compatible(expected, &field_literal_type(&field.default))?;
                     }
                 }
                 for field in class.class_fields.iter().chain(&class.hierarchy_fields) {
                     checker.position.set(field.position);
                     if let Some(expected) = &field.annotation {
                         checker.valid_type(expected)?;
-                        checker.compatible(expected, literal_type(&field.default))?;
+                        checker.compatible(expected, &field_literal_type(&field.default))?;
                     }
                 }
                 for method in &mut class.methods {
@@ -768,7 +838,7 @@ pub(super) fn check(
                     checker.position.set(field.position);
                     if let Some(expected) = &field.annotation {
                         checker.valid_type(expected)?;
-                        checker.compatible(expected, literal_type(&field.default))?;
+                        checker.compatible(expected, &field_literal_type(&field.default))?;
                     }
                 }
                 for method in &mut mixin.methods {
