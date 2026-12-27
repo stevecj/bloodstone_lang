@@ -188,7 +188,9 @@ not to `f32`. Only `any` or `null_type` accepts `null`.
 Type names can also be used as values. Class objects describe their
 instance types; mixin names describe their included-instance types. The
 `type` annotation accepts these values and built-in type values. Local
-variables can shadow built-in type names.
+variables can shadow built-in type names; use `$b`, as in `$b.i8`, to
+select the built-in type explicitly. This also works in annotations and
+collection type expressions such as `$b.array<$b.i8>`.
 
 Reassignable variables, parameters, and ordinary function return values
 default to `any`, which accepts any value. The executable entrypoint
@@ -385,10 +387,10 @@ and called through variables or other expressions. Built-ins such as
 values. Calling a non-function is an error. The callable is evaluated
 before its arguments; arguments are evaluated in source order.
 
-The reserved qualifier `$b` explicitly selects a built-in function, such
-as `$b.println`. It works even when a local variable or member shadows
-the bare name, and the resulting function can be stored or passed like
-any other function. `$b` is a qualifier, not a value or assignment target.
+The reserved qualifier `$b` explicitly selects a built-in function or
+type, such as `$b.println` or `$b.i8`. It works even when a local variable
+or member shadows the bare name, and the resulting value can be stored or
+passed normally. `$b` is a qualifier, not a value or assignment target.
 
 Functions can define closures with a nested `def`. A named definition
 binds its function locally and returns it; `def $_` returns an anonymous

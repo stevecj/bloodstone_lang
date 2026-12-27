@@ -564,6 +564,57 @@ end
 }
 
 #[test]
+fn explicit_builtin_types_bypass_shadowing() {
+    let dir = TestDir::new();
+    let source = dir.path("explicit_builtin_types.bls");
+    fs::write(
+        &source,
+        r#"class Holder
+  string = 'member'
+  def create()
+    $b.array<$b.string>.new('ok')
+  end
+end
+def select(value: $b.type) -> $b.type
+  value
+end
+def main() -> $b.null_type
+  i8 = 'shadowed'
+  i16 = 'shadowed'
+  string = 'shadowed'
+  array = 'shadowed'
+  map_mut = 'shadowed'
+  value: $b.i16 = 1i8 as $b.i16
+  items: $b.array<$b.i16> = $b.array<select($b.i16)>.new(value)
+  nested = $b.array<$b.array<$b.i16>>.new(items)
+  println(nested[0][0].$.repr())
+  map: $b.map_mut<$b.string, $b.i16> = $b.map_mut<$b.string, $b.i16>.new('a', 2i8)
+  println(map['a'].$.repr())
+  fixed = $b.map_fixed<$b.string, $b.i8>.new('x', 3i8)
+  mutable = $b.map_fixed_mut<$b.string, $b.i8>.new('y', 4i8)
+  mutable['y'] = 5i8
+  println(fixed['x'])
+  println(mutable['y'])
+  println(Holder.new().create()[0])
+  nulls = $b.array<$b.null_type>.new(null)
+  println(nulls.length())
+  types = [$b.any, $b.null_type, $b.bool, $b.string,
+           $b.i8, $b.i16, $b.i32, $b.i64,
+           $b.u8, $b.u16, $b.u32, $b.u64,
+           $b.f32, $b.f64, $b.class, $b.func, $b.type]
+  println(types.length())
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("explicit_builtin_types")),
+        b"1i16\n2i16\n3\n5\nok\n1\n17\n"
+    );
+}
+
+#[test]
 fn explicit_builtins_reject_unknown_names_and_assignment() {
     let dir = TestDir::new();
     let source = dir.path("invalid_explicit_builtins.bls");
@@ -572,6 +623,14 @@ fn explicit_builtins_reject_unknown_names_and_assignment() {
         ("$builtins.println", "invalid reserved identifier"),
         ("$b", "expected '.'"),
         ("$b.println = 1", "invalid assignment target"),
+        ("$b.i8 = 1", "invalid assignment target"),
+        ("$b.array", "expected '<'"),
+        ("value: $b.missing = 1", "undefined built-in type 'missing'"),
+        ("value: $b.println = 1", "undefined built-in type 'println'"),
+        (
+            "value = 1 as $b.missing",
+            "undefined built-in type 'missing'",
+        ),
     ] {
         fs::write(&source, format!("def main()\n  {expression}\nend\n")).unwrap();
         let output = compiler().arg(&source).output().unwrap();

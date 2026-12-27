@@ -595,6 +595,10 @@ fn is_builtin_type(name: &str) -> bool {
     )
 }
 
+fn is_builtin_collection_type(name: &str) -> bool {
+    matches!(name, "array" | "map_fixed" | "map_fixed_mut" | "map_mut")
+}
+
 fn class_chain<'a>(classes: &'a HashMap<String, &'a Class>, name: &str) -> Vec<&'a Class> {
     let mut chain = Vec::new();
     let mut current = Some(name);
@@ -4510,7 +4514,15 @@ impl<'a> Parser<'a> {
     }
 
     fn type_name(&mut self) -> Result<String, Error> {
-        let name = self.identifier()?.to_owned();
+        let name = if self.peek() == Some('$') {
+            let name = self.builtin_name()?;
+            if !is_builtin_type(name) && !is_builtin_collection_type(name) {
+                return Err(self.error(format!("undefined built-in type '{name}'")));
+            }
+            name.to_owned()
+        } else {
+            self.identifier()?.to_owned()
+        };
         self.skip_inline_space();
         if self.peek() == Some('<') {
             self.advance();
@@ -4541,6 +4553,37 @@ impl<'a> Parser<'a> {
             self.advance();
         }
         Ok(&self.source[start..self.offset])
+    }
+
+    fn builtin_name(&mut self) -> Result<&'a str, Error> {
+        self.expect('$')?;
+        self.expect('b')?;
+        if matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+            return Err(self.error("invalid reserved identifier"));
+        }
+        self.skip_inline_space();
+        self.expect('.')?;
+        self.skip_inline_space();
+        self.identifier()
+    }
+
+    fn parameterized_type(&mut self, name: &str) -> Result<Expression, Error> {
+        self.expect('<')?;
+        self.grouping_depth += 1;
+        self.skip_space();
+        let mut arguments = Vec::new();
+        while self.peek() != Some('>') {
+            arguments.push(self.expression()?);
+            self.skip_space();
+            if self.peek() != Some(',') {
+                break;
+            }
+            self.advance();
+            self.skip_space();
+        }
+        self.expect('>')?;
+        self.grouping_depth -= 1;
+        Ok(Expression::ParameterizedType(name.to_owned(), arguments))
     }
 
     fn expression(&mut self) -> Result<Expression, Error> {
@@ -4592,7 +4635,15 @@ impl<'a> Parser<'a> {
             self.advance();
             self.advance();
             self.skip_expression_space();
-            let target = self.identifier()?.to_owned();
+            let target = if self.peek() == Some('$') {
+                let name = self.builtin_name()?;
+                if !is_builtin_type(name) {
+                    return Err(self.error(format!("undefined built-in type '{name}'")));
+                }
+                name.to_owned()
+            } else {
+                self.identifier()?.to_owned()
+            };
             value = Expression::Cast(Box::new(value), target);
         }
     }
@@ -4878,19 +4929,17 @@ impl<'a> Parser<'a> {
     fn primary(&mut self) -> Result<Expression, Error> {
         match self.peek() {
             Some('$') if self.source[self.offset..].starts_with("$b") => {
-                self.advance();
-                self.advance();
-                if matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
-                    return Err(self.error("invalid reserved identifier"));
-                }
+                let name = self.builtin_name()?;
                 self.skip_inline_space();
-                self.expect('.')?;
-                self.skip_inline_space();
-                let name = self.identifier()?;
-                if name != "println" {
-                    return Err(self.error(format!("undefined built-in '{name}'")));
+                if name == "println" {
+                    Ok(Expression::FunctionValue(name.to_owned()))
+                } else if is_builtin_type(name) {
+                    Ok(Expression::TypeValue(name.to_owned()))
+                } else if is_builtin_collection_type(name) {
+                    self.parameterized_type(name)
+                } else {
+                    Err(self.error(format!("undefined built-in '{name}'")))
                 }
-                Ok(Expression::FunctionValue(name.to_owned()))
             }
             Some('$') if self.source[self.offset..].starts_with("$context") => {
                 for _ in 0..8 {
@@ -5151,25 +5200,8 @@ impl<'a> Parser<'a> {
                     self.capture_variable(variable);
                     return Ok(Expression::Variable(variable));
                 }
-                if matches!(name, "array" | "map_fixed" | "map_fixed_mut" | "map_mut")
-                    && self.peek() == Some('<')
-                {
-                    self.advance();
-                    self.grouping_depth += 1;
-                    self.skip_space();
-                    let mut arguments = Vec::new();
-                    while self.peek() != Some('>') {
-                        arguments.push(self.expression()?);
-                        self.skip_space();
-                        if self.peek() != Some(',') {
-                            break;
-                        }
-                        self.advance();
-                        self.skip_space();
-                    }
-                    self.expect('>')?;
-                    self.grouping_depth -= 1;
-                    return Ok(Expression::ParameterizedType(name.to_owned(), arguments));
+                if is_builtin_collection_type(name) && self.peek() == Some('<') {
+                    return self.parameterized_type(name);
                 }
                 let builtin = is_builtin_type(name);
                 let named = matches!(name.chars().next(), Some('A'..='Z'));
