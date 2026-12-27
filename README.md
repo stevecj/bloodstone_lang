@@ -605,6 +605,32 @@ println((-42).$.str().concat('!')) # -42!
 println('hello'.$.repr())          # "hello"
 ```
 
+Strings also provide `fmt`, which returns a new string using a runtime
+template. `{}` selects successive positional arguments, `{0}` selects a
+zero-based positional argument, and `{name}` selects a value from the
+optional keyword-only `kwargs` map. All map keys must be strings; map
+values and positional arguments may have any type. Values are converted
+using `$.str()`.
+
+```ruby
+message = 'Hello, {}! You have {count} messages.'.fmt(
+  'Ada', kwargs = {'count' => 3}
+)
+println(message) # Hello, Ada! You have 3 messages.
+println('{{{0}}} {0}'.fmt('x')) # {x} x
+```
+
+Use `{{` and `}}` for literal braces. Automatic and explicit positional
+fields cannot be mixed, but either can be combined with named fields.
+Names use Bloodstone identifier syntax. Unused arguments and map entries
+are allowed. Missing values, malformed fields, non-string map keys, and
+mixing positional numbering modes are errors. Format specifiers,
+attribute and index lookups, and implicit local-variable capture are not
+supported.
+
+The name `kwargs` is a convention for an explicit string-keyed map, not a
+reserved word or a mechanism for collecting arbitrary keyword arguments.
+
 ## Development
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing, formatting,

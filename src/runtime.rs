@@ -233,6 +233,142 @@ fn _bloodstone_builtin_concat(
     }
 }
 
+fn _bloodstone_builtin_fmt(
+    context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    let template = match &context.receiver {
+        BloodstoneValue::String(value) => value,
+        other => {
+            eprintln!("bloodstone: expected string, got {}", other.kind());
+            std::process::exit(1);
+        }
+    };
+    let parameters = [
+        arguments::Parameter {
+            name: "values",
+            keyword_only: false,
+            has_default: false,
+            variadic: true,
+            callback: false,
+        },
+        arguments::Parameter {
+            name: "kwargs",
+            keyword_only: true,
+            has_default: true,
+            variadic: false,
+            callback: false,
+        },
+    ];
+    let mut bound = arguments::bind(
+        &parameters,
+        arguments.into_iter().map(|value| match value {
+            BloodstoneValue::Keyword(name, value) => (Some(name), *value),
+            value => (None, value),
+        }),
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("bloodstone: fmt: {error}");
+        std::process::exit(1);
+    });
+    let kwargs = match bound.values[1].take() {
+        None => None,
+        Some(BloodstoneValue::Map(map)) => {
+            if map
+                .borrow()
+                .entries()
+                .iter()
+                .any(|(key, _)| !matches!(key, BloodstoneValue::String(_)))
+            {
+                eprintln!("bloodstone: fmt: kwargs keys must be strings");
+                std::process::exit(1);
+            }
+            Some(map)
+        }
+        Some(other) => {
+            eprintln!(
+                "bloodstone: fmt: kwargs must be a map, got {}",
+                other.kind()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let mut result = String::new();
+    let mut chars = template.chars().peekable();
+    let mut automatic = None;
+    let mut next_index = 0usize;
+    while let Some(character) = chars.next() {
+        match character {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+                result.push('{');
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+                result.push('}');
+            }
+            '{' => {
+                let mut field = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some('{') | None => _bloodstone_fmt_error("malformed replacement field"),
+                        Some(character) => field.push(character),
+                    }
+                }
+                let value = if field.is_empty() || field.bytes().all(|c| c.is_ascii_digit()) {
+                    let is_automatic = field.is_empty();
+                    if automatic.is_some_and(|previous| previous != is_automatic) {
+                        _bloodstone_fmt_error(
+                            "cannot mix automatic and explicit positional fields",
+                        );
+                    }
+                    automatic = Some(is_automatic);
+                    let index = if is_automatic {
+                        let index = next_index;
+                        next_index += 1;
+                        index
+                    } else {
+                        field.parse::<usize>().unwrap_or_else(|_| {
+                            _bloodstone_fmt_error("positional index is too large")
+                        })
+                    };
+                    bound.rest.get(index).cloned().unwrap_or_else(|| {
+                        _bloodstone_fmt_error(&format!("missing positional argument {index}"))
+                    })
+                } else {
+                    let mut name = field.bytes();
+                    if !matches!(name.next(), Some(c) if c.is_ascii_alphabetic() || c == b'_')
+                        || !name.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    {
+                        _bloodstone_fmt_error("invalid replacement field");
+                    }
+                    kwargs
+                        .as_ref()
+                        .and_then(|map| {
+                            let map = map.borrow();
+                            map.position(&BloodstoneValue::String(field.clone()))
+                                .and_then(|index| map.values.get(index))
+                        })
+                        .unwrap_or_else(|| {
+                            _bloodstone_fmt_error(&format!("missing named argument '{field}'"))
+                        })
+                };
+                result.push_str(&value.text());
+            }
+            '}' => _bloodstone_fmt_error("unmatched closing brace"),
+            character => result.push(character),
+        }
+    }
+    BloodstoneValue::String(result)
+}
+
+fn _bloodstone_fmt_error(message: &str) -> ! {
+    eprintln!("bloodstone: fmt: {message}");
+    std::process::exit(1);
+}
+
 bloodstone_builtin_method!(
     _bloodstone_builtin_length,
     "length",

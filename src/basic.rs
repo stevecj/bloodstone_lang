@@ -1053,6 +1053,7 @@ fn _bloodstone_get_member(receiver: BloodstoneValue, name: &str) -> BloodstoneVa
     }
     let call: Option<fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue> = match (&receiver, name) {
         (BloodstoneValue::String(_), "concat") => Some(_bloodstone_builtin_concat),
+        (BloodstoneValue::String(_), "fmt") => Some(_bloodstone_builtin_fmt),
         (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "length") => Some(_bloodstone_builtin_length),
         (BloodstoneValue::Map(_), "insert") => Some(_bloodstone_builtin_insert),
         (BloodstoneValue::Map(_), "remove") => Some(_bloodstone_builtin_remove),
@@ -4823,7 +4824,8 @@ impl<'a> Parser<'a> {
                 let class_receiver =
                     matches!(receiver, Expression::ClassRef(_) | Expression::ClassSelfRef);
                 if receiver.value_type() != ValueType::Dynamic
-                    && !(receiver.value_type() == ValueType::String && method == "concat")
+                    && !(receiver.value_type() == ValueType::String
+                        && matches!(method, "concat" | "fmt"))
                     && !class_receiver
                 {
                     return Err(self.error("member access requires an instance"));
@@ -4911,6 +4913,9 @@ impl<'a> Parser<'a> {
                     } else {
                         Expression::Concat(Box::new(receiver), arguments)
                     }
+                }
+                (ValueType::String, "fmt") => {
+                    Expression::Method(Box::new(receiver), method.to_owned(), arguments)
                 }
                 (ValueType::Dynamic, _) => {
                     Expression::Method(Box::new(receiver), method.to_owned(), arguments)

@@ -3633,6 +3633,92 @@ end
 }
 
 #[test]
+fn string_fmt_formats_values_and_maps() {
+    let dir = TestDir::new();
+    let source = dir.path("string_fmt.bls");
+    fs::write(
+        &source,
+        r#"class Item
+  def $.str()
+    'item'
+  end
+end
+def identity(value)
+  value
+end
+def main()
+  fixed: map_fixed<string, i16> = {'count' => 3i8}
+  mutable: map_mut<string, any> = {'name' => 'Ada', 'unused' => 99}
+  fixed_mut: map_fixed_mut<string, string> = {'name' => 'Lin'}
+  println('Hello, {}! {count}'.fmt('Ada', kwargs = fixed))
+  println('{{{0}}} {0} {1}'.fmt('世界', Item.new(), 'unused'))
+  println('{name} {} {name}'.fmt(4, kwargs = mutable))
+  println('{name}'.fmt(kwargs = fixed_mut))
+  println('{name} {x}'.fmt(kwargs = {'name' => 'Ada', 'x' => 2}))
+  println('plain {{}}'.fmt(123, kwargs = {}))
+  value: string = '{}'.fmt(true)
+  println(value.concat('!'))
+  formatter = '{}'.fmt
+  println(formatter(2.0))
+  dynamic = identity('{0}')
+  println(dynamic.fmt(null))
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("string_fmt")),
+        "Hello, Ada! 3\n{世界} 世界 item\nAda 4 Ada\nLin\nAda 2\n\
+         plain {}\ntrue!\n2.0\n\n"
+            .as_bytes()
+    );
+}
+
+#[test]
+fn string_fmt_rejects_invalid_templates_and_kwargs() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_fmt.bls");
+    for (expression, expected) in [
+        ("'{}'.fmt()", "missing positional argument 0"),
+        ("'{2}'.fmt('x')", "missing positional argument 2"),
+        ("'{name}'.fmt()", "missing named argument 'name'"),
+        ("'{} {0}'.fmt(1)", "cannot mix automatic and explicit"),
+        ("'{0} {}'.fmt(1)", "cannot mix automatic and explicit"),
+        ("'{'.fmt()", "malformed replacement field"),
+        ("'}'.fmt()", "unmatched closing brace"),
+        ("'{a{b}}'.fmt()", "malformed replacement field"),
+        ("'{name!r}'.fmt()", "invalid replacement field"),
+        ("'{0:04}'.fmt(1)", "invalid replacement field"),
+        ("'{name.x}'.fmt()", "invalid replacement field"),
+        ("'{0[1]}'.fmt(1)", "invalid replacement field"),
+        (
+            "'{999999999999999999999999999999}'.fmt()",
+            "positional index is too large",
+        ),
+        ("'ok'.fmt(kwargs = 1)", "kwargs must be a map"),
+        (
+            "'ok'.fmt(kwargs = {'name' => 1, 2 => 3})",
+            "kwargs keys must be strings",
+        ),
+        ("'ok'.fmt(other = 1)", "unexpected keyword argument 'other'"),
+    ] {
+        fs::write(
+            &source,
+            format!("def main()\n  {expression}\n  return\nend\n"),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("invalid_fmt")).output().unwrap();
+        assert!(!output.status.success(), "{expression}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{expression}: {output:?}"
+        );
+    }
+}
+
+#[test]
 fn prints_special_string_and_roundtrippable_representations() {
     let dir = TestDir::new();
     let source = dir.path("representations.bls");

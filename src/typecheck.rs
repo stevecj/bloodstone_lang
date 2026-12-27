@@ -846,7 +846,8 @@ impl Checker {
                             }
                             _ => "any".into(),
                         }
-                    } else if receiver_type == "string" && name == "concat" {
+                    } else if receiver_type == "string" && matches!(name.as_str(), "concat" | "fmt")
+                    {
                         "string".into()
                     } else {
                         "any".into()
