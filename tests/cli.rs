@@ -2598,6 +2598,121 @@ end
 }
 
 #[test]
+fn numeric_collection_slots_use_compact_storage() {
+    let dir = TestDir::new();
+    let source = dir.path("storage.bls");
+    let generated = dir.path("storage.rs");
+    let executable = dir.path("storage_test");
+    fs::write(&source, "def main()\nend\n").unwrap();
+    let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+    assert_success(&output);
+    let mut rust = String::from_utf8(output.stdout).unwrap();
+    rust.push_str(
+        r#"
+#[test]
+fn numeric_slots_are_unwrapped() {
+    macro_rules! check {
+        ($name:literal, $variant:ident, $value:expr) => {{
+            let array = _bloodstone_new_collection(
+                concat!("array<", $name, ">"),
+                vec![BloodstoneValue::$variant($value)],
+            );
+            assert!(matches!(array, BloodstoneValue::Array(BloodstoneElements::$variant(_))));
+            let map = _bloodstone_new_collection(
+                concat!("map_mut<", $name, ", ", $name, ">"),
+                vec![BloodstoneValue::$variant($value), BloodstoneValue::$variant($value)],
+            );
+            let BloodstoneValue::Map(map) = map else { panic!("expected map") };
+            let map = map.borrow();
+            assert!(matches!(&map.keys, BloodstoneElements::$variant(_)));
+            assert!(matches!(&map.values, BloodstoneElements::$variant(_)));
+        }};
+    }
+    check!("i8", I8, 1);
+    check!("i16", I16, 1);
+    check!("i32", I32, 1);
+    check!("i64", I64, 1);
+    check!("u8", U8, 1);
+    check!("u16", U16, 1);
+    check!("u32", U32, 1);
+    check!("u64", U64, 1);
+    check!("f32", F32, 1.0);
+    check!("f64", F64, 1.0);
+    assert!(matches!(
+        BloodstoneElements::from(vec![BloodstoneValue::I8(1), BloodstoneValue::I8(2)]),
+        BloodstoneElements::I8(_)
+    ));
+    assert!(matches!(
+        BloodstoneElements::from(vec![BloodstoneValue::I8(1), BloodstoneValue::Bool(true)]),
+        BloodstoneElements::Dynamic(_)
+    ));
+    assert!(matches!(
+        _bloodstone_new_collection("array<i32>", vec![]),
+        BloodstoneValue::Array(BloodstoneElements::I32(_))
+    ));
+    let map = _bloodstone_new_collection(
+        "map_mut<string, i16>",
+        vec![BloodstoneValue::String("x".into()), BloodstoneValue::I16(1)],
+    );
+    let BloodstoneValue::Map(map) = map else { panic!("expected map") };
+    assert!(matches!(&map.borrow().keys, BloodstoneElements::Dynamic(_)));
+    assert!(matches!(&map.borrow().values, BloodstoneElements::I16(_)));
+    let nan_map = _bloodstone_new_collection(
+        "map_mut<f64, i8>",
+        vec![BloodstoneValue::F64(f64::NAN), BloodstoneValue::I8(1)],
+    );
+    assert!(matches!(
+        _bloodstone_map_insert(nan_map.clone(), BloodstoneValue::F64(f64::NAN), BloodstoneValue::I8(2)),
+        BloodstoneValue::I8(1)
+    ));
+    assert!(matches!(
+        _bloodstone_map_remove(nan_map, BloodstoneValue::F64(f64::NAN)),
+        BloodstoneValue::I8(2)
+    ));
+}
+"#,
+    );
+    fs::write(&generated, rust).unwrap();
+    assert_success(
+        &Command::new("rustc")
+            .arg("--test")
+            .arg("--edition=2021")
+            .arg(&generated)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap(),
+    );
+    assert_success(&Command::new(executable).output().unwrap());
+}
+
+#[test]
+fn compact_numeric_maps_preserve_mutation_and_conversions() {
+    let dir = TestDir::new();
+    let source = dir.path("compact_map.bls");
+    fs::write(
+        &source,
+        r#"def main()
+  numbers: map_mut<i16, f64> = {1i8 => 2f32}
+  shared = numbers
+  println(shared.insert(1i8, 3f32).$.repr())
+  shared[2i8] = 4f32
+  println(numbers[2i8].$.repr())
+  println(numbers.remove(1i8).$.repr())
+  println(numbers.length())
+  println(numbers)
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("compact_map")),
+        b"2.0f64\n4.0f64\n3.0f64\n1\n{2i16 => 4.0f64}\n"
+    );
+}
+
+#[test]
 fn runtime_collection_types_accept_type_values_and_constructor_forms() {
     let dir = TestDir::new();
     let source = dir.path("runtime_collections.bls");

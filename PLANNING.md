@@ -52,8 +52,8 @@ as their native numeric type rather than as individually wrapped dynamic
 values. This applies when the slot type is known at runtime as well as
 when it is known at compile time. Specialized storage must preserve the
 same type checks, conversions, and collection behavior as other storage.
-The current Basic runtime uses dynamic values for array elements and map
-entries; specialized numeric storage is not yet implemented.
+The Basic runtime stores homogeneous numeric arrays and numeric-typed map
+keys and values in specialized vectors; other slots use dynamic values.
 
 Variables will optionally have type definitions. Assigning a value to a
 typeless variable will automatically wrap it if it is not already wrapped;

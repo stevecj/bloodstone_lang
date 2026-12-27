@@ -289,7 +289,7 @@ fn emit_call_arguments(output: &mut String, specs: &[ParameterSpec], receiver: b
         }
         if spec.variadic {
             output.push_str(
-                "Some(BloodstoneValue::Array(std::mem::take(&mut _bloodstone_bound.rest)))",
+                "Some(BloodstoneValue::Array(std::mem::take(&mut _bloodstone_bound.rest).into()))",
             );
         } else {
             output.push_str(&format!("_bloodstone_bound.values[{index}].take()"));
@@ -401,7 +401,7 @@ fn emit_closure(closure: &Closure) -> String {
         .enumerate()
     {
         let value = if spec.variadic {
-            "BloodstoneValue::Array(std::mem::take(&mut _bloodstone_bound.rest))".to_owned()
+            "BloodstoneValue::Array(std::mem::take(&mut _bloodstone_bound.rest).into())".to_owned()
         } else if let Some(default) = &spec.default {
             format!(
                 "_bloodstone_bound.values[{index}].take().unwrap_or_else(|| {})",
@@ -1338,7 +1338,7 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
         }
         (BloodstoneValue::Map(map), "length") => {
             _bloodstone_arity(name, 0, arguments.len());
-            BloodstoneValue::U64(map.borrow().entries.len() as u64)
+            BloodstoneValue::U64(map.borrow().keys.len() as u64)
         }
         (value @ BloodstoneValue::Map(_), "insert") => {
             _bloodstone_arity(name, 2, arguments.len());
@@ -2468,7 +2468,7 @@ impl Expression {
                 Self::arguments_rust(arguments)
             ),
             Self::Array(values) => format!(
-                "BloodstoneValue::Array(vec![{}])",
+                "BloodstoneValue::Array(vec![{}].into())",
                 Self::arguments_rust(values)
             ),
             Self::Map(entries) => format!(
