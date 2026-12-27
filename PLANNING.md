@@ -63,6 +63,42 @@ Consider a way to construct function contexts explicitly, particularly for
 unit tests. The syntax, validation, and interaction with `super` remain to
 be designed. Context members are currently immutable.
 
+## String interpolation and deferred rendering
+
+Consider two forms of interpolated strings, both provisional. A lowercase
+`f` prefix would evaluate embedded expressions and produce a string
+immediately, with Ruby-like interpolation. Format specifiers would be
+deferred until they are designed for `string.fmt`. The interpolation
+syntax and its relationship to existing string escapes remain open.
+
+An uppercase `F` prefix would evaluate embedded expressions and capture
+their current values immediately, but defer the final string construction
+until `$.str()` is called. The resulting string would be cached for later
+reuse. One intended use is logging: a disabled log entry could avoid
+rendering an expensive value, such as a SQL object tree.
+
+To preserve captured values, known deeply immutable values could be shared;
+potentially mutable values could use a fast snapshot or be converted to
+strings immediately as a fallback. A future class hook could advertise and
+provide a fast snapshot, but its contract and safety remain to be designed.
+Shallow immutability or cloning a shared reference is not sufficient if
+reachable state can change. Also, a `$.str` method can depend on external
+state, so snapshotting an object alone does not necessarily preserve what
+its string representation would have been at capture time.
+
+This design has costs even if the message is never rendered: expressions
+and snapshot operations run at construction, and fallback conversion may
+perform the expensive work immediately. Building SQL inside an embedded
+expression would likewise run immediately; deferral would require
+capturing a value whose conversion constructs the SQL. Compare this design
+with explicit log-level guards or lazy callbacks before committing to it.
+
+The deferred value's type and interaction with APIs expecting `string`,
+the timing of side effects and errors, snapshot guarantees, concurrency,
+and cache behavior on failure remain open. Decide whether and how to
+support format specifiers, and define the interpolation grammar, before
+finalizing either form.
+
 ## Functions and closures
 
 Allow a `def` inside a function or method to create a closure. A function
