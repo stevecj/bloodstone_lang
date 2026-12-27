@@ -46,6 +46,15 @@ the vector's size may change through type-appropriate operations on its
 mutable form. Mutating a value stored in an element is separate from
 replacing that element.
 
+Primitive collections should use compact, specialized storage when a
+slot's type permits it. In particular, numeric elements should be stored
+as their native numeric type rather than as individually wrapped dynamic
+values. This applies when the slot type is known at runtime as well as
+when it is known at compile time. Specialized storage must preserve the
+same type checks, conversions, and collection behavior as other storage.
+The current Basic runtime uses dynamic values for array elements and map
+entries; specialized numeric storage is not yet implemented.
+
 Variables will optionally have type definitions. Assigning a value to a
 typeless variable will automatically wrap it if it is not already wrapped;
 assigning a wrapped value to a typed variable will automatically unwrap it.
@@ -223,8 +232,8 @@ storage requires generated runtime work.
 
 A pure-Bloodstone executable starts in a zero-argument function named
 `main` in its main module. The entrypoint returns `null`, with either no
-return annotation or an explicit `-> null`. Ordinary implicit-return rules
-apply; known non-null results are compile errors, and results of type
+return annotation or an explicit `-> null_type`. Ordinary implicit-return
+rules apply; known non-null results are compile errors, and results of type
 `any` are checked at runtime. Command-line access, exit-status conventions,
 and fallible entrypoints remain future design work.
 

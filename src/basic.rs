@@ -543,7 +543,7 @@ fn is_builtin_type(name: &str) -> bool {
     matches!(
         name,
         "any"
-            | "null"
+            | "null_type"
             | "bool"
             | "string"
             | "i8"
@@ -2771,14 +2771,14 @@ impl<'a> Parser<'a> {
                     message: "entrypoint 'main' must take no arguments".into(),
                 });
             }
-            if return_type.as_deref().is_some_and(|ty| ty != "null") {
+            if return_type.as_deref().is_some_and(|ty| ty != "null_type") {
                 return Err(Error {
                     line: position.0,
                     column: position.1,
                     message: "entrypoint 'main' must return null".into(),
                 });
             }
-            *return_type = Some("null".into());
+            *return_type = Some("null_type".into());
         }
         let mut mixin_fields = HashMap::new();
         {
@@ -5527,17 +5527,17 @@ mod tests {
             ("def main() -> any\nend", "must return null", (1, 1)),
             (
                 "def main()\n  1\nend",
-                "type mismatch: expected null, got i8",
+                "type mismatch: expected null_type, got i8",
                 (2, 3),
             ),
             (
                 "def main()\n  return true\nend",
-                "type mismatch: expected null, got bool",
+                "type mismatch: expected null_type, got bool",
                 (2, 3),
             ),
             (
                 "def main()\n  if true\n    1\n  end\nend",
-                "type mismatch: expected null, got i8",
+                "type mismatch: expected null_type, got i8",
                 (3, 5),
             ),
         ] {

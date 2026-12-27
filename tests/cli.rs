@@ -1147,7 +1147,7 @@ class Example
     value
   end
 end
-def main() -> null
+def main() -> null_type
   println(Example.value)
   helper()
   println(Example.new().main('ordinary method'))
@@ -1190,7 +1190,7 @@ fn checks_dynamic_entrypoint_returns_at_runtime() {
         assert_eq!(output.status.success(), succeeds, "{output:?}");
         if !succeeds {
             assert!(
-                String::from_utf8_lossy(&output.stderr).contains("expected null, got i8"),
+                String::from_utf8_lossy(&output.stderr).contains("expected null_type, got i8"),
                 "{output:?}"
             );
         }
@@ -2574,7 +2574,7 @@ fn typed_literals_forward_references_and_diagnostic_locations() {
   j: f64 = 1f64
   k: bool = true
   l: string = ''
-  m: null = null
+  m: null_type = null
   return
 end
 
@@ -2595,6 +2595,34 @@ end
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains(":3:3: type mismatch: expected i8, got i16"));
+}
+
+#[test]
+fn null_type_accepts_only_null() {
+    let dir = TestDir::new();
+    let source = dir.path("null_type.bls");
+    fs::write(
+        &source,
+        "def identity(value)\n value\nend\ndef main()\n value: null_type = identity(null)\n entries: map_fixed<null_type, string> = {null => 'ok'}\n println(entries[value])\nend\n",
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(run_program(&dir.path("null_type")), b"ok\n");
+
+    fs::write(
+        &source,
+        "def identity(value)\n value\nend\ndef main()\n value: null_type = identity(1)\nend\n",
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = Command::new(dir.path("null_type")).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expected null_type, got i8"));
+
+    fs::write(&source, "def main()\n value: null = null\nend\n").unwrap();
+    let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown type 'null'"));
 }
 
 #[test]
@@ -3916,7 +3944,7 @@ fn discard_assignment_evaluates_its_value() {
     let source = dir.path("discard.bls");
     fs::write(
         &source,
-        "def discarded() -> null { $_ = 42 }\ndef main()\n  $_ = println('evaluated')\n  println(discarded())\nend\n",
+        "def discarded() -> null_type { $_ = 42 }\ndef main()\n  $_ = println('evaluated')\n  println(discarded())\nend\n",
     )
     .unwrap();
     assert_success(&compiler().arg(&source).output().unwrap());

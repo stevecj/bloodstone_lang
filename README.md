@@ -52,8 +52,8 @@ Class member defaults are declarations, not executable assignments.
 
 An executable starts in the top-level `main` function of its main module.
 `main` takes no arguments and returns `null`; its return annotation may be
-omitted or written as `-> null`. Normal implicit-return rules apply, so a
-non-null final expression or an explicit non-null return is an error.
+omitted or written as `-> null_type`. Normal implicit-return rules apply,
+so a non-null final expression or explicit non-null return is an error.
 Values of type `any` returned from `main` are checked at runtime.
 Command-line argument and exit-status APIs are not yet implemented.
 
@@ -175,14 +175,14 @@ println(message)
 
 Types are optional: write `name: type = value` for a variable or member,
 `argument: type` for a parameter, and `-> type` after a function's
-parameters for its return value. Supported types are `any`, `null`, `bool`,
-`string`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`,
+parameters for its return value. Supported types are `any`, `null_type`,
+`bool`, `string`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`,
 `f64`, `func`, `array<type>`, the map types described below, and
 programmer-defined class names. Numeric values convert automatically when
 the target can represent every value of the known source type exactly. For
 example, `i8`
 converts to `i16` or `f32`, but not to `u8`. `i32` converts to `f64` but
-not to `f32`. Only `any` or `null` accepts `null`.
+not to `f32`. Only `any` or `null_type` accepts `null`.
 
 Reassignable variables, parameters, and ordinary function return values
 default to `any`, which accepts any value. The executable entrypoint
@@ -224,8 +224,8 @@ end
 Maps use `map_fixed<key, value>`, `map_fixed_mut<key, value>`, or
 `map_mut<key, value>`, and are written with `{key => value, ...}`. Both
 types must be specified in the declaration. Keys must have a primitive
-immutable type: `null`, `bool`, `string`, or a numeric type. Values may use
-any supported type, including `any`.
+immutable type: `null_type`, `bool`, `string`, or a numeric type. Values
+may use any supported type, including `any`.
 
 `map_fixed` does not allow entries or values to change. `map_fixed_mut`
 allows replacing values for existing keys, but not adding or removing keys.

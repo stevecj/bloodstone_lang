@@ -49,7 +49,7 @@ fn contains_map_literal_type(name: &str) -> bool {
 fn primitive_key_type(name: &str) -> bool {
     matches!(
         name,
-        "null"
+        "null_type"
             | "bool"
             | "string"
             | "i8"
@@ -125,7 +125,7 @@ fn literal_type(expression: &Expression) -> &'static str {
         Expression::Float(value) => value.suffix,
         Expression::Bool(_) => "bool",
         Expression::FunctionValue(_) => "func",
-        Expression::Null | Expression::BuiltinPrint(_) => "null",
+        Expression::Null | Expression::BuiltinPrint(_) => "null_type",
         _ => "any",
     }
 }
@@ -194,7 +194,7 @@ impl Checker {
         if matches!(
             name,
             "any"
-                | "null"
+                | "null_type"
                 | "bool"
                 | "string"
                 | "i8"
@@ -855,7 +855,7 @@ impl Checker {
         }
         if body.is_empty() && implicit_return {
             if let Some(expected) = return_type {
-                self.compatible(expected, "null")?;
+                self.compatible(expected, "null_type")?;
             }
         }
         let len = body.len();
@@ -905,18 +905,18 @@ impl Checker {
                 }
                 Statement::Print(value) => {
                     self.expression(value, variables, class)?;
-                    "null".into()
+                    "null_type".into()
                 }
                 Statement::Discard(value) => {
                     self.expression(value, variables, class)?;
-                    "null".into()
+                    "null_type".into()
                 }
                 Statement::Expression(value) => self.expression(value, variables, class)?,
                 Statement::Return(value) => {
                     let actual = if let Some(value) = value {
                         self.expression(value, variables, class)?
                     } else {
-                        "null".into()
+                        "null_type".into()
                     };
                     if let Some(expected) = return_type {
                         self.compatible(expected, &actual)?;

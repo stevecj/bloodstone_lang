@@ -418,7 +418,7 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
     }
     let matches = match (expected, &value) {
         ("any", _)
-        | ("null", BloodstoneValue::Null)
+        | ("null_type", BloodstoneValue::Null)
         | ("bool", BloodstoneValue::Bool(_))
         | ("string", BloodstoneValue::String(_))
         | ("i8", BloodstoneValue::I8(_))
@@ -871,7 +871,7 @@ fn bloodstone_quote(value: &str) -> String {
 impl BloodstoneValue {
     fn type_name(&self) -> &'static str {
         match self {
-            Self::Null => "null",
+            Self::Null => "null_type",
             Self::Bool(_) => "bool",
             Self::String(_) => "string",
             Self::I8(_) => "i8",
