@@ -74,6 +74,7 @@ struct Signature {
 #[derive(Clone)]
 struct ClassInfo {
     parent: Option<String>,
+    mixins: HashSet<String>,
     fields: HashMap<String, String>,
     methods: HashMap<String, Signature>,
     class_fields: HashMap<String, String>,
@@ -85,6 +86,7 @@ struct ClassInfo {
 struct Checker {
     functions: HashMap<String, Signature>,
     classes: HashMap<String, ClassInfo>,
+    mixins: HashSet<String>,
     positions: HashMap<usize, (usize, usize)>,
     position: Cell<(usize, usize)>,
 }
@@ -208,6 +210,7 @@ impl Checker {
                 | "class"
                 | "func"
         ) || self.classes.contains_key(name)
+            || self.mixins.contains(name)
         {
             Ok(())
         } else {
@@ -246,6 +249,10 @@ impl Checker {
             || actual == "any"
             || expected == actual
             || self.is_subclass(actual, expected)
+            || self
+                .classes
+                .get(actual)
+                .is_some_and(|info| info.mixins.contains(expected))
             || numeric::represents_all(expected, actual)
         {
             Ok(())
@@ -1024,6 +1031,7 @@ fn class_info(
         .map(|parent| class_info(parent, definitions, mixins, cache))
         .unwrap_or_else(|| ClassInfo {
             parent: None,
+            mixins: HashSet::new(),
             fields: HashMap::new(),
             methods: HashMap::new(),
             class_fields: HashMap::new(),
@@ -1032,6 +1040,12 @@ fn class_info(
             hierarchy_methods: HashMap::new(),
         });
     info.parent = class.parent.clone();
+    let mut seen = HashSet::new();
+    info.mixins.extend(
+        super::basic::included_mixins(mixins, &class.includes, &mut seen)
+            .into_iter()
+            .map(|mixin| mixin.name.clone()),
+    );
     for field in &class.fields {
         let ty = field.annotation.clone().unwrap_or_else(|| {
             if field.mutable {
@@ -1302,6 +1316,7 @@ pub(super) fn check(
             _ => None,
         })
         .collect();
+    let mixins = mixin_definitions.keys().cloned().collect();
     let class_definitions: HashMap<String, &Class> = statements
         .iter()
         .filter_map(|statement| match statement {
@@ -1331,6 +1346,7 @@ pub(super) fn check(
     let checker = Checker {
         functions,
         classes,
+        mixins,
         positions: position_map,
         position: Cell::new((1, 1)),
     };

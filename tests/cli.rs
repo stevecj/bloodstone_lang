@@ -2395,6 +2395,55 @@ end
 }
 
 #[test]
+fn class_instances_are_assignable_to_ancestor_mixins() {
+    let dir = TestDir::new();
+    let source = dir.path("mixin_types.bls");
+    fs::write(
+        &source,
+        r#"def main()
+  base: Base = Child.new()
+  tag: Tag = Child.new()
+  root: Root = Child.new()
+  dynamic: any = Child.new()
+  checked: Tag = dynamic
+  println('ok')
+end
+
+mixin Root
+end
+mixin Tag
+  include Root
+end
+class Base
+  include Tag
+end
+class Child < Base
+end
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(run_program(&dir.path("mixin_types")), b"ok\n");
+
+    fs::write(
+        &source,
+        "def main()\n  value: Tag = Other.new()\nend\n\nmixin Tag\nend\nclass Other\nend\n",
+    )
+    .unwrap();
+    let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("type mismatch: expected Tag, got Other")
+    );
+}
+
+#[test]
 fn typed_conflicts_are_reported_before_rustc() {
     let dir = TestDir::new();
     let source = dir.path("type_errors.bls");
@@ -2498,6 +2547,10 @@ fn any_to_typed_boundaries_are_checked_at_runtime() {
         (
             "def main()\n  f(B.new())\n  return\nend\n\nclass A\nend\nclass B\nend\ndef f(x)\n y: A = x\nend\n",
             "expected A",
+        ),
+        (
+            "def main()\n  f(Other.new())\n  return\nend\n\nmixin Tag\nend\nclass Other\nend\ndef f(x)\n y: Tag = x\nend\n",
+            "expected Tag",
         ),
     ] {
         fs::write(&source, program).unwrap();

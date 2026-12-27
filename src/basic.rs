@@ -1149,8 +1149,12 @@ fn emit_dispatch(
         Statement::Class(class) => Some((class.name.as_str(), class)),
         _ => None,
     }) {
+        let mut seen_mixins = HashSet::new();
         for parent in class_chain(classes, name) {
             output.push_str(&format!("        ({name:?}, {:?}) => true,\n", parent.name));
+            for mixin in included_mixins(mixins, &parent.includes, &mut seen_mixins) {
+                output.push_str(&format!("        ({name:?}, {:?}) => true,\n", mixin.name));
+            }
         }
     }
     output.push_str("        _ => false,\n    }\n}\n");
