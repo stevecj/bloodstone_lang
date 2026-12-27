@@ -35,6 +35,38 @@ pub fn compile(source: &str) -> Result<String, Error> {
     output.push_str("\n}\n");
     output.push_str(include_str!("runtime.rs"));
     output.push('\n');
+    output.push_str("#[allow(dead_code)]\nfn _bloodstone_named_value(name: &str) -> BloodstoneValue {\n    match name {\n");
+    for statement in &statements {
+        match statement {
+            Statement::Class(class) => output.push_str(&format!(
+                "        {:?} => BloodstoneValue::ClassRef({:?}),\n",
+                class.name, class.name
+            )),
+            Statement::Mixin(mixin) => output.push_str(&format!(
+                "        {:?} => BloodstoneValue::Type({:?}.into()),\n",
+                mixin.name, mixin.name
+            )),
+            _ => {}
+        }
+    }
+    output.push_str("        _ => _bloodstone_function_value(name),\n    }\n}\n");
+    output.push_str(
+        r#"#[allow(dead_code)]
+fn _bloodstone_implicit_type_value(context: std::rc::Rc<BloodstoneContext>, owner: &str, class_side: bool, mixin: bool, name: &str, builtin: bool) -> BloodstoneValue {
+    let (owner, class_side): (&str, bool) = match context.scope {
+        Some((scope, side)) if mixin => (scope, side),
+        _ => (owner, class_side),
+    };
+    if _bloodstone_declared_member(owner, class_side, name) {
+        _bloodstone_get_member(context.receiver.clone(), name)
+    } else if builtin {
+        BloodstoneValue::Type(name.to_owned())
+    } else {
+        _bloodstone_named_value(name)
+    }
+}
+"#,
+    );
     emit_dispatch(&mut output, &statements, &classes, &mixins);
     for statement in &statements {
         match statement {
@@ -438,6 +470,7 @@ pub(super) fn closure_bindings(body: &[Statement]) -> Vec<usize> {
                 }
             }
             Expression::Array(values)
+            | Expression::ParameterizedType(_, values)
             | Expression::Call(_, values)
             | Expression::SuperMethod(_, _, _, values)
             | Expression::ImplicitClassCall(_, values)
@@ -558,6 +591,7 @@ fn is_builtin_type(name: &str) -> bool {
             | "f64"
             | "class"
             | "func"
+            | "type"
     )
 }
 
@@ -1018,7 +1052,7 @@ fn _bloodstone_get_member(receiver: BloodstoneValue, name: &str) -> BloodstoneVa
         (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "length") => Some(_bloodstone_builtin_length),
         (BloodstoneValue::Map(_), "insert") => Some(_bloodstone_builtin_insert),
         (BloodstoneValue::Map(_), "remove") => Some(_bloodstone_builtin_remove),
-        (BloodstoneValue::ClassRef(_), "new") => Some(_bloodstone_builtin_new),
+        (BloodstoneValue::ClassRef(_) | BloodstoneValue::Type(_), "new") => Some(_bloodstone_builtin_new),
         (_, "$str") => Some(_bloodstone_builtin_str),
         (_, "$repr") => Some(_bloodstone_builtin_repr),
         _ => None,
@@ -1102,6 +1136,7 @@ fn _bloodstone_implicit_mixin_value(context: std::rc::Rc<BloodstoneContext>, nam
     }) {
         for class_side in [false, true] {
             let mut names = HashSet::new();
+            let mut seen = HashSet::new();
             for owner in class_chain(classes, class_name) {
                 if class_side {
                     names.extend(owner.class_fields.iter().map(|field| field.name.as_str()));
@@ -1113,6 +1148,14 @@ fn _bloodstone_implicit_mixin_value(context: std::rc::Rc<BloodstoneContext>, nam
                     );
                 } else {
                     names.extend(owner.fields.iter().map(|field| field.name.as_str()));
+                }
+                let includes = if class_side {
+                    &owner.class_includes
+                } else {
+                    &owner.includes
+                };
+                for mixin in included_mixins(mixins, includes, &mut seen) {
+                    names.extend(mixin.fields.iter().map(|field| field.name.as_str()));
                 }
             }
             let methods: Vec<_> = if class_side {
@@ -1229,6 +1272,11 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
     }
     if matches!(&receiver, BloodstoneValue::ClassRef(_)) {
         return _bloodstone_invoke_class(receiver, name, arguments);
+    }
+    if let BloodstoneValue::Type(ty) = &receiver {
+        if name == "new" {
+            return _bloodstone_new_collection(ty, arguments);
+        }
     }
     if let BloodstoneValue::Object(object) = &receiver {
         let object = object.borrow();
@@ -2247,6 +2295,10 @@ pub(crate) enum Expression {
     Float(FloatLiteral),
     Bool(bool),
     Array(Vec<Expression>),
+    TypeValue(String),
+    NamedValue(String),
+    ImplicitTypeValue(String, String, MethodKind, bool),
+    ParameterizedType(String, Vec<Expression>),
     Map(Vec<(Expression, Expression)>),
     Index(Box<Expression>, Box<Expression>),
     Variable(Variable),
@@ -2319,7 +2371,13 @@ impl Expression {
             | Self::Binary(..)
             | Self::Cast(..)
             | Self::Keyword(..) => self.rust(),
-            Self::Array(..) | Self::Map(..) | Self::Index(..) => self.rust(),
+            Self::Array(..)
+            | Self::Map(..)
+            | Self::Index(..)
+            | Self::TypeValue(..)
+            | Self::NamedValue(..)
+            | Self::ImplicitTypeValue(..)
+            | Self::ParameterizedType(..) => self.rust(),
             _ => format!("BloodstoneValue::from({})", self.rust()),
         }
     }
@@ -2358,7 +2416,13 @@ impl Expression {
             | Self::Binary(..)
             | Self::Cast(..)
             | Self::Keyword(..) => ValueType::Dynamic,
-            Self::Array(..) | Self::Map(..) | Self::Index(..) => ValueType::Dynamic,
+            Self::Array(..)
+            | Self::Map(..)
+            | Self::Index(..)
+            | Self::TypeValue(..)
+            | Self::NamedValue(..)
+            | Self::ImplicitTypeValue(..)
+            | Self::ParameterizedType(..) => ValueType::Dynamic,
             Self::ClassRef(..) | Self::ClassSelfRef => ValueType::Class,
             Self::Variable(variable) if variable.value_type == ValueType::FunctionCell => {
                 ValueType::Dynamic
@@ -2392,6 +2456,17 @@ impl Expression {
                 _ => format!("{}{}", value.value, value.suffix),
             },
             Self::Bool(value) => value.to_string(),
+            Self::TypeValue(name) => format!("BloodstoneValue::Type({name:?}.into())"),
+            Self::NamedValue(name) => format!("_bloodstone_named_value({name:?})"),
+            Self::ImplicitTypeValue(owner, name, kind, builtin) => format!(
+                "_bloodstone_implicit_type_value(_bloodstone_context.clone(), {owner:?}, {}, {}, {name:?}, {builtin})",
+                matches!(kind, MethodKind::Class | MethodKind::Hierarchy),
+                *kind == MethodKind::Mixin
+            ),
+            Self::ParameterizedType(name, arguments) => format!(
+                "_bloodstone_parameterized_type({name:?}, vec![{}])",
+                Self::arguments_rust(arguments)
+            ),
             Self::Array(values) => format!(
                 "BloodstoneValue::Array(vec![{}])",
                 Self::arguments_rust(values)
@@ -2981,7 +3056,12 @@ impl<'a> Parser<'a> {
                 find_class_field(&classes, class, name).is_some()
                     || find_class_method(&classes, &mixins, class, name).is_some()
             };
-            if !member && name != "println" && !self.functions.contains_key(name) {
+            if !member
+                && name != "println"
+                && !self.functions.contains_key(name)
+                && !classes.contains_key(name.as_str())
+                && !mixins.contains_key(name.as_str())
+            {
                 return Err(Error {
                     line: *line,
                     column: *column,
@@ -3011,6 +3091,8 @@ impl<'a> Parser<'a> {
                         if owner != &mixin.name
                             || name == "println"
                             || self.functions.contains_key(name)
+                            || classes.contains_key(name.as_str())
+                            || mixins.contains_key(name.as_str())
                         {
                             continue;
                         }
@@ -4649,9 +4731,6 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.peek() != Some('.') {
-                if matches!(receiver, Expression::ClassRef(_)) {
-                    return Err(self.error("class names can only be used with .new()"));
-                }
                 return Ok(receiver);
             }
             self.advance();
@@ -5072,8 +5151,68 @@ impl<'a> Parser<'a> {
                     self.capture_variable(variable);
                     return Ok(Expression::Variable(variable));
                 }
-                if matches!(name.chars().next(), Some('A'..='Z')) && self.peek() == Some('.') {
+                if matches!(name, "array" | "map_fixed" | "map_fixed_mut" | "map_mut")
+                    && self.peek() == Some('<')
+                {
+                    self.advance();
+                    self.grouping_depth += 1;
+                    self.skip_space();
+                    let mut arguments = Vec::new();
+                    while self.peek() != Some('>') {
+                        arguments.push(self.expression()?);
+                        self.skip_space();
+                        if self.peek() != Some(',') {
+                            break;
+                        }
+                        self.advance();
+                        self.skip_space();
+                    }
+                    self.expect('>')?;
+                    self.grouping_depth -= 1;
+                    return Ok(Expression::ParameterizedType(name.to_owned(), arguments));
+                }
+                let builtin = is_builtin_type(name);
+                let named = matches!(name.chars().next(), Some('A'..='Z'));
+                if named && self.peek() == Some('.') {
                     return Ok(Expression::ClassRef(name.to_owned()));
+                }
+                if builtin || named {
+                    if self.in_function && self.closure_frames.is_empty() {
+                        if let Some(owner) =
+                            self.current_class.as_ref().or(self.current_mixin.as_ref())
+                        {
+                            let kind = self.current_method_kind.expect("inside method");
+                            if !builtin {
+                                if kind == MethodKind::Mixin {
+                                    self.mixin_implicit_values.push((
+                                        owner.clone(),
+                                        name.to_owned(),
+                                        line,
+                                        column,
+                                    ));
+                                } else {
+                                    self.implicit_values.push((
+                                        owner.clone(),
+                                        name.to_owned(),
+                                        kind,
+                                        line,
+                                        column,
+                                    ));
+                                }
+                            }
+                            return Ok(Expression::ImplicitTypeValue(
+                                owner.clone(),
+                                name.to_owned(),
+                                kind,
+                                builtin,
+                            ));
+                        }
+                    }
+                    return Ok(if builtin {
+                        Expression::TypeValue(name.to_owned())
+                    } else {
+                        Expression::NamedValue(name.to_owned())
+                    });
                 }
                 if let Some(mixin) = self
                     .current_mixin

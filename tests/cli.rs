@@ -2598,6 +2598,189 @@ end
 }
 
 #[test]
+fn runtime_collection_types_accept_type_values_and_constructor_forms() {
+    let dir = TestDir::new();
+    let source = dir.path("runtime_collections.bls");
+    fs::write(
+        &source,
+        r#"class Animal
+end
+class Dog < Animal
+end
+mixin Companion
+end
+class Cat
+  include Companion
+end
+class Kennel
+  var items = null
+  def init(element_type: type)
+    @items = map_mut<i8, element_type>.new()
+  end
+  def add(value)
+    items.insert(0i8, value)
+  end
+  def first()
+    items[0i8]
+  end
+end
+def select_type(value: type) -> type
+  value
+end
+def array_of(element_type: type)
+  array<select_type(element_type)>.new(values = [1i8, 2i8])
+end
+def main()
+  numbers = array_of(i16)
+  println(numbers[0].$.repr())
+  println(numbers.length())
+  nested = array<array<string>>.new(['a'], ['b'])
+  println(nested[1][0])
+  animals = array<Animal>.new(Dog.new())
+  println(animals.length())
+  companions = array<Companion>.new(Cat.new())
+  println(companions.length())
+  kennel = Kennel.new(Animal)
+  kennel.add(Dog.new())
+  println(kennel.first().$.str())
+  pairs = map_mut<string, i16>.new('a', 1i8, 'b', 2i8)
+  alias = pairs
+  alias.insert('c', 3i8)
+  println(pairs['c'].$.repr())
+  from_map = map_fixed<string, i16>.new(pairs)
+  println(from_map.length())
+  from_pairs = map_fixed_mut<string, i16>.new(values = [['x', 4i8], ['y', 5i8]])
+  println(from_pairs['y'].$.repr())
+  empty = map_mut<string, any>.new()
+  println(empty.length())
+  duplicates = map_fixed<i16, string>.new(1i8, 'old', 1i16, 'new')
+  println(duplicates.length())
+  println(duplicates[1i16])
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("runtime_collections")),
+        b"1i16\n2\nb\n1\n1\n#<Dog>\n3i16\n3\n5i16\n0\n1\nnew\n"
+    );
+}
+
+#[test]
+fn runtime_collection_types_check_dynamic_inputs() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_runtime_collection.bls");
+    for (body, error) in [
+        ("array<identity(1)>.new()", "expected type"),
+        ("array<i8>.new(identity('bad'))", "expected i8"),
+        ("array<Animal>.new(identity('bad'))", "expected Animal"),
+        (
+            "map_mut<string, i8>.new('a', identity('bad'))",
+            "expected i8",
+        ),
+        ("map_mut<string, i8>.new('a')", "requires key-value pairs"),
+        (
+            "map_fixed<string, i8>.new(values = [['a']])",
+            "two-element arrays",
+        ),
+        (
+            "map_mut<identity(Animal), i8>.new()",
+            "invalid map key type",
+        ),
+        (
+            "m = map_mut<string, i8>.new()\n m.insert('a', identity('bad'))",
+            "expected i8",
+        ),
+    ] {
+        fs::write(
+            &source,
+            format!(
+                "class Animal\nend\ndef identity(value)\n value\nend\ndef main()\n {body}\nend\n"
+            ),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("invalid_runtime_collection"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{body}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(error),
+            "{body}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn runtime_type_expressions_are_evaluated_once_before_values() {
+    let dir = TestDir::new();
+    let source = dir.path("type_evaluation.bls");
+    fs::write(
+        &source,
+        r#"def choose(value)
+  println('type')
+  value
+end
+def item(value)
+  println('value')
+  value
+end
+def Helper()
+  'function'
+end
+def main()
+  var selected = i16
+  items = array<choose(selected)>.new(item(1i8))
+  selected = string
+  println(items[0].$.repr())
+  helper = Helper
+  println(helper())
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("type_evaluation")),
+        b"type\nvalue\n1i16\nfunction\n"
+    );
+}
+
+#[test]
+fn type_values_preserve_implicit_member_precedence() {
+    let dir = TestDir::new();
+    let source = dir.path("type_member_precedence.bls");
+    fs::write(
+        &source,
+        r#"mixin Names
+  string = 'mixin'
+  def report()
+    println(string)
+  end
+end
+class Example
+  include Names
+  Thing = 'member'
+  def show()
+    println(Thing)
+    report()
+  end
+end
+def main()
+  Example.new().show()
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("type_member_precedence")),
+        b"member\nmixin\n"
+    );
+}
+
+#[test]
 fn null_type_accepts_only_null() {
     let dir = TestDir::new();
     let source = dir.path("null_type.bls");

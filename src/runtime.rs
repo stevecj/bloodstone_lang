@@ -17,6 +17,7 @@ enum BloodstoneValue {
     Array(Vec<BloodstoneValue>),
     Map(std::rc::Rc<std::cell::RefCell<BloodstoneMap>>),
     ClassRef(&'static str),
+    Type(String),
     Object(std::rc::Rc<std::cell::RefCell<BloodstoneObject>>),
     Keyword(&'static str, Box<BloodstoneValue>),
     Function(std::rc::Rc<BloodstoneFunction>),
@@ -155,8 +156,8 @@ bloodstone_builtin_method!(
 bloodstone_builtin_method!(
     _bloodstone_builtin_new,
     "new",
-    BloodstoneValue::ClassRef(_),
-    "class"
+    BloodstoneValue::ClassRef(_) | BloodstoneValue::Type(_),
+    "class or type"
 );
 
 fn _bloodstone_builtin_special(
@@ -363,6 +364,117 @@ fn _bloodstone_map_literal(entries: Vec<(BloodstoneValue, BloodstoneValue)>) -> 
     })))
 }
 
+fn _bloodstone_type_value(value: BloodstoneValue) -> String {
+    match value {
+        BloodstoneValue::Type(name) => name,
+        BloodstoneValue::ClassRef(name) => name.to_owned(),
+        other => {
+            eprintln!("bloodstone: expected type, got {}", other.kind());
+            std::process::exit(1);
+        }
+    }
+}
+
+fn _bloodstone_parameterized_type(name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    let expected = if name == "array" { 1 } else { 2 };
+    _bloodstone_arity(name, expected, arguments.len());
+    let arguments: Vec<_> = arguments.into_iter().map(_bloodstone_type_value).collect();
+    if name != "array"
+        && !matches!(
+            arguments[0].as_str(),
+            "null_type"
+                | "bool"
+                | "string"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "f32"
+                | "f64"
+        )
+    {
+        eprintln!("bloodstone: invalid map key type {}", arguments[0]);
+        std::process::exit(1);
+    }
+    BloodstoneValue::Type(format!("{name}<{}>", arguments.join(", ")))
+}
+
+fn _bloodstone_new_collection(ty: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    if ty.starts_with("array<") {
+        let mut values = Vec::new();
+        let mut keyword = false;
+        for argument in arguments {
+            match argument {
+                BloodstoneValue::Keyword("values", value) if values.is_empty() && !keyword => {
+                    if let BloodstoneValue::Array(items) = *value {
+                        values = items;
+                        keyword = true;
+                    } else {
+                        eprintln!("bloodstone: array values must be an array");
+                        std::process::exit(1);
+                    }
+                }
+                BloodstoneValue::Keyword(..) => {
+                    eprintln!("bloodstone: invalid array constructor keyword");
+                    std::process::exit(1);
+                }
+                value if !keyword => values.push(value),
+                _ => {
+                    eprintln!("bloodstone: cannot combine positional values and values keyword");
+                    std::process::exit(1);
+                }
+            }
+        }
+        return _bloodstone_check_type(BloodstoneValue::Array(values), ty);
+    }
+    if _bloodstone_map_type(ty).is_some() {
+        let entries = match arguments.as_slice() {
+            [BloodstoneValue::Map(map)] => map.borrow().entries.clone(),
+            [BloodstoneValue::Keyword("values", value)] => {
+                let BloodstoneValue::Array(pairs) = value.as_ref() else {
+                    eprintln!("bloodstone: map values must be an array of pairs");
+                    std::process::exit(1);
+                };
+                pairs
+                    .iter()
+                    .map(|pair| {
+                        if let BloodstoneValue::Array(pair) = pair {
+                            if let [key, value] = pair.as_slice() {
+                                return (key.clone(), value.clone());
+                            }
+                        }
+                        eprintln!("bloodstone: map values must contain two-element arrays");
+                        std::process::exit(1);
+                    })
+                    .collect()
+            }
+            _ => {
+                if arguments.len() % 2 != 0
+                    || arguments
+                        .iter()
+                        .any(|value| matches!(value, BloodstoneValue::Keyword(..)))
+                {
+                    eprintln!("bloodstone: map constructor requires key-value pairs");
+                    std::process::exit(1);
+                }
+                let mut arguments = arguments.into_iter();
+                let mut entries = Vec::new();
+                while let Some(key) = arguments.next() {
+                    entries.push((key, arguments.next().expect("even argument count")));
+                }
+                entries
+            }
+        };
+        return _bloodstone_check_type(_bloodstone_map_literal(entries), ty);
+    }
+    eprintln!("bloodstone: {ty} is not a collection type");
+    std::process::exit(1);
+}
+
 #[allow(dead_code)]
 fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneValue {
     if let Some(element) = expected
@@ -390,21 +502,25 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
                 )
             };
             if current_kind == BloodstoneMapKind::Literal {
-                let entries = entries
-                    .into_iter()
-                    .map(|(key, value)| {
-                        (
-                            _bloodstone_check_type(key, key_type),
-                            _bloodstone_check_type(value, value_type),
-                        )
-                    })
-                    .collect();
+                let mut converted = Vec::new();
+                for (key, value) in entries {
+                    let key = _bloodstone_check_type(key, key_type);
+                    let value = _bloodstone_check_type(value, value_type);
+                    if let Some((_, previous)) = converted
+                        .iter_mut()
+                        .find(|(existing, _)| _bloodstone_key_eq(existing, &key))
+                    {
+                        *previous = value;
+                    } else {
+                        converted.push((key, value));
+                    }
+                }
                 {
                     let mut map = map.borrow_mut();
                     map.kind = kind;
                     map.key_type = key_type.to_owned();
                     map.value_type = value_type.to_owned();
-                    map.entries = entries;
+                    map.entries = converted;
                 }
                 return value;
             }
@@ -433,6 +549,7 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
         | ("f64", BloodstoneValue::F64(_)) => true,
         (name, BloodstoneValue::Object(object)) => _bloodstone_is_a(object.borrow().class, name),
         ("class", BloodstoneValue::ClassRef(_)) => true,
+        ("type", BloodstoneValue::Type(_) | BloodstoneValue::ClassRef(_)) => true,
         ("func", BloodstoneValue::Function(_)) => true,
         _ => false,
     };
@@ -887,6 +1004,7 @@ impl BloodstoneValue {
             Self::Array(_) => "array",
             Self::Map(_) => "map",
             Self::ClassRef(_) => "class",
+            Self::Type(_) => "type",
             Self::Object(object) => object.borrow().class,
             Self::Keyword(..) => unreachable!("keyword arguments are bound before use"),
             Self::Function(_) => "func",
@@ -904,6 +1022,7 @@ impl BloodstoneValue {
             Self::Map(_) => "map",
             Self::F32(_) | Self::F64(_) => "float",
             Self::ClassRef(_) => "class",
+            Self::Type(_) => "type",
             Self::Object(value) => value.borrow().class,
             Self::Function(_) => "func",
             Self::Context(_) => "context",
@@ -949,6 +1068,7 @@ impl BloodstoneValue {
                     .join(", ")
             ),
             Self::ClassRef(class) => format!("#<Class:{class}>"),
+            Self::Type(name) => name,
             Self::Object(value) => match _bloodstone_invoke(Self::Object(value), "$str", vec![]) {
                 Self::String(value) => value,
                 other => {
@@ -1003,6 +1123,7 @@ impl BloodstoneValue {
                     .join(", ")
             ),
             Self::ClassRef(class) => format!("#<Class:{class}>"),
+            Self::Type(name) => name,
             Self::Object(value) => match _bloodstone_invoke(Self::Object(value), "$repr", vec![]) {
                 Self::String(value) => value,
                 other => {

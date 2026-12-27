@@ -209,6 +209,7 @@ impl Checker {
                 | "f64"
                 | "class"
                 | "func"
+                | "type"
         ) || self.classes.contains_key(name)
             || self.mixins.contains(name)
         {
@@ -248,6 +249,7 @@ impl Checker {
         if expected == "any"
             || actual == "any"
             || expected == actual
+            || (expected == "type" && actual == "class")
             || self.is_subclass(actual, expected)
             || self
                 .classes
@@ -408,6 +410,26 @@ impl Checker {
                 }
                 format!("array<{}>", element.unwrap_or_else(|| "any".into()))
             }
+            Expression::TypeValue(_) => "type".into(),
+            Expression::ImplicitTypeValue(..) => "any".into(),
+            Expression::NamedValue(name) => {
+                if self.classes.contains_key(name) {
+                    "class".into()
+                } else if self.mixins.contains(name) {
+                    "type".into()
+                } else if self.functions.contains_key(name) {
+                    "func".into()
+                } else {
+                    return Err(self.error(format!("unknown type or function '{name}'")));
+                }
+            }
+            Expression::ParameterizedType(_, arguments) => {
+                for argument in arguments {
+                    let actual = self.expression(argument, variables, class)?;
+                    self.compatible("type", &actual)?;
+                }
+                "type".into()
+            }
             Expression::Map(entries) => {
                 let mut key_type = None;
                 let mut value_type = None;
@@ -529,7 +551,12 @@ impl Checker {
             Expression::Keyword(_, value) => self.expression(value, variables, class)?,
             Expression::SelfRef => class.unwrap_or("any").to_owned(),
             Expression::ClassSelfRef => "class".into(),
-            Expression::ClassRef(_) => "class".into(),
+            Expression::ClassRef(name) => {
+                if !self.classes.contains_key(name) {
+                    return Err(self.error(format!("unknown class '{name}'")));
+                }
+                "class".into()
+            }
             Expression::FunctionValue(_) => "func".into(),
             Expression::ImplicitValue(owner, name, kind) => {
                 if *kind == MethodKind::Mixin {

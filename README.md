@@ -176,13 +176,19 @@ println(message)
 Types are optional: write `name: type = value` for a variable or member,
 `argument: type` for a parameter, and `-> type` after a function's
 parameters for its return value. Supported types are `any`, `null_type`,
-`bool`, `string`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`,
-`f64`, `func`, `array<type>`, the map types described below, and
-programmer-defined class names. Numeric values convert automatically when
+`bool`, `string`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`,
+`f32`, `f64`, `func`, `class`, `type`, `array<type>`, the map types
+described below, and programmer-defined class and mixin names. Numeric
+values convert automatically when
 the target can represent every value of the known source type exactly. For
 example, `i8`
 converts to `i16` or `f32`, but not to `u8`. `i32` converts to `f64` but
 not to `f32`. Only `any` or `null_type` accepts `null`.
+
+Type names can also be used as values. Class objects describe their
+instance types; mixin names describe their included-instance types. The
+`type` annotation accepts these values and built-in type values. Local
+variables can shadow built-in type names.
 
 Reassignable variables, parameters, and ordinary function return values
 default to `any`, which accepts any value. The executable entrypoint
@@ -208,6 +214,13 @@ element type `any`. When an array is assigned or passed to a typed array
 target, its elements are checked and converted using the usual type rules,
 including runtime checks for `any`. Arrays print as a bracketed list of
 element representations.
+
+An array can also be constructed with `array<expression>.new(...)`.
+The expression is evaluated once to obtain a type value before the
+constructor arguments are evaluated. Pass the elements as positional
+arguments, or pass an array with `values = array`. Each element is checked
+and converted to the specified type. A runtime-selected element type is
+not propagated as a static type to callers.
 
 ```ruby
 def first(values: array<i16>) -> i16
@@ -237,6 +250,14 @@ new.
 `.remove(key)` removes and returns an entry, or returns `null` if the key
 was absent. `.length()` returns the entry count as a `u64`. Looking up a
 missing key is an error.
+
+Map types can likewise be constructed with type expressions, for example
+`map_mut<string, value_type>.new(...)`. Supply alternating key and value
+arguments, one existing map, or `values = pairs`, where `pairs` is an
+array of two-element arrays. No arguments creates an empty map. Keys and
+values are checked and converted to the selected types, including on later
+writes through any alias. Map key types retain the restrictions above.
+Runtime type expressions are not supported in type annotations.
 
 ```ruby
 def main()
