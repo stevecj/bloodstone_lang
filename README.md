@@ -364,6 +364,11 @@ and called through variables or other expressions. Built-ins such as
 values. Calling a non-function is an error. The callable is evaluated
 before its arguments; arguments are evaluated in source order.
 
+The reserved qualifier `$b` explicitly selects a built-in function, such
+as `$b.println`. It works even when a local variable or member shadows
+the bare name, and the resulting function can be stored or passed like
+any other function. `$b` is a qualifier, not a value or assignment target.
+
 Functions can define closures with a nested `def`. A named definition
 binds its function locally and returns it; `def $_` returns an anonymous
 function without creating a binding. Both forms can use braces or `end`.
@@ -409,8 +414,9 @@ Every function receives an implicit `$context`. Its immutable `self` and
 `super` members are also available as the `self` and `super` keywords.
 An unbound function receives `null` for both. Calling a function with
 `$context = value` explicitly forwards an existing context for that call,
-overriding its default. Other identifiers beginning with `$` are reserved.
-There is currently no public constructor for contexts.
+overriding its default. Apart from `$b` and the forms described above,
+identifiers beginning with `$` are reserved. There is currently no public
+constructor for contexts.
 
 Classes use `class` and `end`. Assignments in the class body declare
 immutable per-instance members and defaults. Prefix declarations with `var`

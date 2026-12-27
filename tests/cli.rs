@@ -509,6 +509,82 @@ end
 }
 
 #[test]
+fn explicit_builtins_bypass_shadowing_and_are_function_values() {
+    let dir = TestDir::new();
+    let source = dir.path("explicit_builtins.bls");
+    fs::write(
+        &source,
+        r#"
+class Printer
+  saved: func = $b.println
+  def println(value)
+    'member:'.concat(value)
+  end
+  def run()
+    $b.println(println('instance'))
+    $b.println('forwarded', $context = $context)
+    saved('default')
+    callback = def $_(println) { $b.println(println) }
+    callback('closure')
+  end
+end
+class ClassPrinter
+  def class.println(value)
+    'class:'.concat(value)
+  end
+  def class.run()
+    $b.println(println('method'))
+  end
+end
+def local(println)
+  $b.println(println('local'))
+  output: func = $b.println
+  output('saved')
+end
+def decorate(value)
+  'function:'.concat(value)
+end
+def apply(output: func)
+  output('passed')
+end
+def main()
+  local(decorate)
+  apply($b.println)
+  Printer.new().run()
+  ClassPrinter.run()
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("explicit_builtins")),
+        b"function:local\nsaved\npassed\nmember:instance\nforwarded\ndefault\nclosure\nclass:method\n"
+    );
+}
+
+#[test]
+fn explicit_builtins_reject_unknown_names_and_assignment() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_explicit_builtins.bls");
+    for (expression, expected) in [
+        ("$b.missing", "undefined built-in 'missing'"),
+        ("$builtins.println", "invalid reserved identifier"),
+        ("$b", "expected '.'"),
+        ("$b.println = 1", "invalid assignment target"),
+    ] {
+        fs::write(&source, format!("def main()\n  {expression}\nend\n")).unwrap();
+        let output = compiler().arg(&source).output().unwrap();
+        assert!(!output.status.success(), "accepted {expression}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{expression}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn keyword_arguments_and_defaults_across_dispatch() {
     let dir = TestDir::new();
     let source = dir.path("keywords.bls");

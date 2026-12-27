@@ -4798,6 +4798,21 @@ impl<'a> Parser<'a> {
 
     fn primary(&mut self) -> Result<Expression, Error> {
         match self.peek() {
+            Some('$') if self.source[self.offset..].starts_with("$b") => {
+                self.advance();
+                self.advance();
+                if matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+                    return Err(self.error("invalid reserved identifier"));
+                }
+                self.skip_inline_space();
+                self.expect('.')?;
+                self.skip_inline_space();
+                let name = self.identifier()?;
+                if name != "println" {
+                    return Err(self.error(format!("undefined built-in '{name}'")));
+                }
+                Ok(Expression::FunctionValue(name.to_owned()))
+            }
             Some('$') if self.source[self.offset..].starts_with("$context") => {
                 for _ in 0..8 {
                     self.advance();
