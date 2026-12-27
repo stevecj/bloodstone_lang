@@ -3,9 +3,6 @@ use std::fmt;
 
 use super::{arguments, numeric, typecheck};
 
-#[path = "constants.rs"]
-mod constants;
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct Error {
     pub line: usize,
@@ -193,6 +190,7 @@ fn validate_arguments(specs: &[ParameterSpec], names: &[Option<String>]) -> Resu
             keyword_only: spec.keyword_only,
             has_default: spec.default.is_some(),
             variadic: spec.variadic,
+            callback: spec.callback,
         })
         .collect();
     arguments::bind(&parameters, names.iter().map(|name| (name.as_deref(), ()))).map(|_| ())
@@ -241,8 +239,8 @@ fn emit_argument_setup(output: &mut String, specs: &[ParameterSpec]) {
     let specs_rust = specs
         .iter()
         .map(|spec| format!(
-            "arguments::Parameter {{ name: {:?}, keyword_only: {}, has_default: {}, variadic: {} }}",
-            spec.name, spec.keyword_only, spec.default.is_some(), spec.variadic
+            "arguments::Parameter {{ name: {:?}, keyword_only: {}, has_default: {}, variadic: {}, callback: {} }}",
+            spec.name, spec.keyword_only, spec.default.is_some(), spec.variadic, spec.callback
         ))
         .collect::<Vec<_>>()
         .join(", ");
@@ -258,16 +256,11 @@ fn emit_call_arguments(output: &mut String, specs: &[ParameterSpec], receiver: b
             output.push_str(", ");
         }
         if spec.variadic {
-            output.push_str("BloodstoneValue::Array(std::mem::take(&mut _bloodstone_bound.rest))");
-        } else if let Some(default) = &spec.default {
-            output.push_str(&format!(
-                "_bloodstone_bound.values[{index}].take().unwrap_or_else(|| {})",
-                default.bloodstone_rust()
-            ));
+            output.push_str(
+                "Some(BloodstoneValue::Array(std::mem::take(&mut _bloodstone_bound.rest)))",
+            );
         } else {
-            output.push_str(&format!(
-                "_bloodstone_bound.values[{index}].take().expect(\"argument bound\")"
-            ));
+            output.push_str(&format!("_bloodstone_bound.values[{index}].take()"));
         }
     }
 }
@@ -286,20 +279,33 @@ fn emit_function(
     ));
     output.push_str("_bloodstone_context: std::rc::Rc<BloodstoneContext>");
     for (index, _) in parameter_types.iter().enumerate() {
-        output.push_str(&format!(", _bloodstone_{index}: BloodstoneValue"));
+        output.push_str(&format!(
+            ", _bloodstone_arg_{index}: Option<BloodstoneValue>"
+        ));
     }
     output.push_str(") -> BloodstoneValue {\n");
     output.push_str("    let _bloodstone_self = _bloodstone_context.receiver.clone();\n");
     output.push_str("    let _bloodstone_class_self = _bloodstone_self.clone();\n");
-    for (index, annotation) in parameter_types.iter().enumerate() {
+    emit_default_closure_bindings(output, parameter_specs);
+    for (index, (annotation, spec)) in parameter_types.iter().zip(parameter_specs).enumerate() {
+        let id = spec.id;
+        let value = if let Some(default) = &spec.default {
+            format!(
+                "_bloodstone_arg_{index}.unwrap_or_else(|| {})",
+                default.bloodstone_rust()
+            )
+        } else {
+            format!("_bloodstone_arg_{index}.expect(\"argument bound\")")
+        };
+        output.push_str(&format!("    let _bloodstone_{id} = {value};\n"));
         if let Some(annotation) = annotation.as_deref().filter(|ty| *ty != "any") {
             output.push_str(&format!(
-                "    let _bloodstone_{index} = _bloodstone_check_type(_bloodstone_{index}, {annotation:?});\n"
+                "    let _bloodstone_{id} = _bloodstone_check_type(_bloodstone_{id}, {annotation:?});\n"
             ));
         }
-        if parameter_specs[index].mutable {
+        if spec.mutable {
             output.push_str(&format!(
-                "    let _bloodstone_{index} = std::rc::Rc::new(std::cell::RefCell::new(_bloodstone_{index}));\n"
+                "    let _bloodstone_{id} = std::rc::Rc::new(std::cell::RefCell::new(_bloodstone_{id}));\n"
             ));
         }
     }
@@ -353,6 +359,8 @@ fn emit_closure(closure: &Closure) -> String {
     output.push_str("let _bloodstone_closure = move |_bloodstone_context: std::rc::Rc<BloodstoneContext>, arguments: Vec<BloodstoneValue>| -> BloodstoneValue {\n");
     output.push_str(&format!("let name = {:?};\n", closure.name));
     emit_argument_setup(&mut output, &closure.parameter_specs);
+    output.push_str("let _bloodstone_self = _bloodstone_context.receiver.clone();\nlet _bloodstone_class_self = _bloodstone_self.clone();\n");
+    emit_default_closure_bindings(&mut output, &closure.parameter_specs);
     for (index, ((id, spec), annotation)) in closure
         .parameter_ids
         .iter()
@@ -382,7 +390,6 @@ fn emit_closure(closure: &Closure) -> String {
         };
         output.push_str(&format!("let _bloodstone_{id} = {value};\n"));
     }
-    output.push_str("let _bloodstone_self = _bloodstone_context.receiver.clone();\nlet _bloodstone_class_self = _bloodstone_self.clone();\n");
     emit_closure_bindings(&mut output, &closure.body);
     if closure.return_type.as_deref().is_some_and(|ty| ty != "any") {
         output.push_str("let _bloodstone_result = (|| -> BloodstoneValue {\n");
@@ -411,6 +418,14 @@ fn emit_closure(closure: &Closure) -> String {
 fn emit_closure_bindings(output: &mut String, body: &[Statement]) {
     for id in closure_bindings(body) {
         output.push_str(&format!("let _bloodstone_{id} = std::rc::Rc::new(std::cell::RefCell::new(BloodstoneValue::Null));\n"));
+    }
+}
+
+fn emit_default_closure_bindings(output: &mut String, specs: &[ParameterSpec]) {
+    for spec in specs {
+        if let Some(default) = &spec.default {
+            emit_closure_bindings(output, &[Statement::Expression(default.clone())]);
+        }
     }
 }
 
@@ -2067,6 +2082,8 @@ pub(crate) struct ParameterSpec {
     pub(crate) keyword_only: bool,
     pub(crate) variadic: bool,
     pub(crate) mutable: bool,
+    pub(crate) callback: bool,
+    pub(crate) id: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4090,6 +4107,14 @@ impl<'a> Parser<'a> {
         {
             return Err(self.error(format!("function '{name}' is already defined")));
         }
+        let outer_variables = std::mem::take(&mut self.variables);
+        let outer_mutable_variables = std::mem::take(&mut self.mutable_variables);
+        if nested {
+            self.variables = outer_variables.clone();
+            self.mutable_variables = outer_mutable_variables.clone();
+        }
+        let outer_method_kind = self.current_method_kind.replace(method_kind);
+        self.in_function = true;
         self.skip_inline_space();
         let parenthesized = self.peek() == Some('(');
         if parenthesized {
@@ -4100,10 +4125,11 @@ impl<'a> Parser<'a> {
         let mut parameters = HashMap::new();
         let mut parameter_types = Vec::new();
         let mut parameter_specs = Vec::new();
-        let mut mutable_parameters = HashSet::new();
         let mut variadic = false;
         let mut keyword_only = false;
         let mut optional_positional = false;
+        let mut callback_seen = false;
+        let mut positional_callback_seen = false;
         let has_parameters = if parenthesized {
             self.peek() != Some(')')
         } else {
@@ -4148,6 +4174,28 @@ impl<'a> Parser<'a> {
                     is_variadic = true;
                     variadic = true;
                 }
+                let callback = if self.peek() == Some('&') {
+                    if is_variadic {
+                        return Err(self.error("a variadic parameter cannot be a callback"));
+                    }
+                    self.advance();
+                    self.skip_inline_space();
+                    if callback_seen {
+                        return Err(self.error("only one callback parameter is allowed"));
+                    }
+                    callback_seen = true;
+                    if !keyword_only {
+                        positional_callback_seen = true;
+                    }
+                    true
+                } else {
+                    false
+                };
+                if positional_callback_seen && !keyword_only && !callback && !is_variadic {
+                    return Err(
+                        self.error("a positional callback must be the last positional parameter")
+                    );
+                }
                 let param = self.identifier()?.to_owned();
                 if matches!(
                     param.as_str(),
@@ -4170,6 +4218,14 @@ impl<'a> Parser<'a> {
                 }
                 self.skip_inline_space();
                 let annotation = self.type_annotation()?;
+                if callback && annotation.as_deref().is_some_and(|ty| ty != "func") {
+                    return Err(self.error("callback parameters must have type func"));
+                }
+                let annotation = if callback {
+                    Some("func".to_owned())
+                } else {
+                    annotation
+                };
                 parameter_types.push(if is_variadic && !(mutable && annotation.is_none()) {
                     Some(format!("array<{}>", annotation.as_deref().unwrap_or("any")))
                 } else {
@@ -4181,8 +4237,7 @@ impl<'a> Parser<'a> {
                     }
                     self.advance();
                     self.skip_expression_space();
-                    let value = self.expression()?;
-                    Some(constants::evaluate(&value).map_err(|message| self.error(message))?)
+                    Some(self.expression()?)
                 } else {
                     None
                 };
@@ -4200,33 +4255,32 @@ impl<'a> Parser<'a> {
                     }
                     optional_positional |= default.is_some();
                 }
+                let id = self.next_variable_id;
+                self.next_variable_id += 1;
                 parameter_specs.push(ParameterSpec {
                     name: param.clone(),
                     default,
                     keyword_only,
                     variadic: is_variadic,
                     mutable,
+                    callback,
+                    id,
                 });
                 if is_variadic {
                     keyword_only = true;
                 }
-                let id = self.next_variable_id;
-                self.next_variable_id += 1;
-                if parameters
-                    .insert(
-                        param.clone(),
-                        Variable {
-                            id,
-                            value_type: ValueType::Dynamic,
-                            mutable,
-                        },
-                    )
-                    .is_some()
-                {
+                let variable = Variable {
+                    id,
+                    value_type: ValueType::Dynamic,
+                    mutable,
+                };
+                if parameters.insert(param.clone(), variable).is_some() {
                     return Err(self.error(format!("duplicate parameter '{param}'")));
                 }
+                self.variables.insert(param.clone(), variable);
+                self.mutable_variables.remove(&param);
                 if mutable {
-                    mutable_parameters.insert(param);
+                    self.mutable_variables.insert(param);
                 }
                 if parenthesized {
                     self.skip_space();
@@ -4272,26 +4326,6 @@ impl<'a> Parser<'a> {
         if !nested && method_kind == MethodKind::Function {
             self.functions.insert(name.clone(), parameter_specs.clone());
         }
-        let mut body_variables = if nested {
-            self.variables.clone()
-        } else {
-            HashMap::new()
-        };
-        let mut body_mutable_variables = if nested {
-            self.mutable_variables.clone()
-        } else {
-            HashSet::new()
-        };
-        for (name, variable) in parameters {
-            body_mutable_variables.remove(&name);
-            body_variables.insert(name, variable);
-        }
-        body_mutable_variables.extend(mutable_parameters);
-        let outer_variables = std::mem::replace(&mut self.variables, body_variables);
-        let outer_mutable_variables =
-            std::mem::replace(&mut self.mutable_variables, body_mutable_variables);
-        let outer_method_kind = self.current_method_kind.replace(method_kind);
-        self.in_function = true;
         let body = self.block(true, braced)?;
         self.in_function = nested;
         self.current_method_kind = outer_method_kind;
@@ -4357,7 +4391,7 @@ impl<'a> Parser<'a> {
         else {
             unreachable!()
         };
-        let parameter_ids = (boundary..boundary + parameter_specs.len()).collect();
+        let parameter_ids = parameter_specs.iter().map(|spec| spec.id).collect();
         let mut captures: Vec<_> = frame.captures.into_values().collect();
         captures.sort_by_key(|variable| variable.id);
         let closure = Closure {
@@ -4577,6 +4611,16 @@ impl<'a> Parser<'a> {
         }
         self.expect(')')?;
         self.grouping_depth -= 1;
+        self.skip_inline_space();
+        if self.source[self.offset..].starts_with("<-") {
+            self.advance();
+            self.advance();
+            self.skip_space();
+            arguments.push(Expression::Keyword(
+                "$callback".into(),
+                Box::new(self.expression()?),
+            ));
+        }
         Ok(arguments)
     }
 

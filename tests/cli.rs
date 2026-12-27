@@ -683,18 +683,8 @@ fn keyword_arguments_reject_invalid_calls_and_defaults() {
             "solitary '*' must be followed",
         ),
         (
-            "def f(x = 1 // 0)\nend\ndef main()\nend",
-            "division by zero",
-        ),
-        ("def f(x = 127i8 + 1i8)\nend\ndef main()\nend", "overflow"),
-        (
             "def f(x = true + 1)\nend\ndef main()\nend",
-            "numeric operands",
-        ),
-        ("def f(x = 300 as i8)\nend\ndef main()\nend", "out of range"),
-        (
-            "def get()\n 1\nend\ndef f(x = get())\nend\ndef main()\nend",
-            "compile-time constant",
+            "operands must be numeric",
         ),
     ] {
         fs::write(&source, program).unwrap();
@@ -3494,6 +3484,217 @@ end
 }
 
 #[test]
+fn callback_arguments_work_across_call_targets() {
+    let dir = TestDir::new();
+    let source = dir.path("callback_arguments.bls");
+    fs::write(
+        &source,
+        r#"def apply(a, &callback, *rest)
+  callback(a).concat(':', rest.length())
+end
+def optional(a, *, &callback = def $_(x){})
+  callback(a)
+end
+def decorate(value){ value.concat('*') }
+class Runner
+  var output = ''
+  def init(a, &callback)
+    @output = callback(a)
+  end
+  def run(a, *, &callback = def $_(x){ x })
+    callback(a)
+  end
+end
+def main()
+  println(apply('a', 'extra') <- def $_(x){ x.concat('!') })
+  println(apply('p', decorate))
+  println(apply(a = 'q', callback = decorate))
+  call = apply
+  println(call('b') <- def $_(x){ x.concat('?') })
+  println(optional('ignored'))
+  println(optional('r', callback = decorate))
+  println(optional('c') <- def $_(x){ x.concat('.') })
+  runner = Runner.new('d') <- def $_(x){ x.concat('!') }
+  println(runner.output)
+  println(runner.run('e'))
+  println(runner.run('f') <- def $_(x){ x.concat('?') })
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("callback_arguments")),
+        b"a!:1\np*:0\nq*:0\nb?:0\n\nr*\nc.\nd!\ne\nf?\n"
+    );
+}
+
+#[test]
+fn default_expressions_use_call_scope_and_evaluate_on_demand() {
+    let dir = TestDir::new();
+    let source = dir.path("dynamic_defaults.bls");
+    fs::write(
+        &source,
+        r#"def mark(x)
+  println(x)
+  x
+end
+def choose(a, b = mark(a), c = mark(b))
+  c
+end
+def factory(var base)
+  def $_(var value = base, callback = def $_(){ value })
+    value = value + 1
+    callback
+  end
+end
+class Example
+  var value = 'context'
+  def init(value){ @value = value }
+  def context(){ $context }
+  def get(a = self.value){ a }
+  def get_callback(*, &callback = def $_(){ self.value }){ callback() }
+end
+class Created
+  var value = ''
+  def init(prefix, value = prefix.concat('!')){ @value = value }
+end
+def main()
+  println(choose('first'))
+  println(choose('unused', 'given', 'provided'))
+  println(choose('input', c = mark('supplied')))
+  maker = factory(3)
+  callback = maker()
+  println(callback())
+  first = Example.new('first')
+  second = Example.new('second')
+  println(first.get())
+  println(first.get($context = second.context()))
+  println(first.get_callback($context = second.context()))
+  println(Created.new('built').value)
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("dynamic_defaults")),
+        b"first\nfirst\nfirst\nprovided\nsupplied\ninput\nsupplied\n4\nfirst\nsecond\nsecond\nbuilt!\n"
+    );
+}
+
+#[test]
+fn callback_arguments_validate_signatures_and_types() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_callback.bls");
+    for (program, expected) in [
+        ("def f(&a, &b){}\ndef main(){}", "only one callback"),
+        ("def f(&a, b){}\ndef main(){}", "last positional parameter"),
+        (
+            "def f(*, &callback){}\ndef main(){}",
+            "keyword-only parameters must have defaults",
+        ),
+        (
+            "def f(&callback: string){}\ndef main(){}",
+            "callback parameters must have type func",
+        ),
+        (
+            "def f(a){}\ndef main(){ f(1) <- def $_(){} }",
+            "no designated callback parameter",
+        ),
+        (
+            "def f(&callback){}\ndef main(){ f(callback = def $_(){}) <- def $_(){} }",
+            "multiple values for argument 'callback'",
+        ),
+        (
+            "def f(&callback){}\ndef main(){ f() <- 1 }",
+            "expected func",
+        ),
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{program}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{program}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fs::write(
+        &source,
+        "def f(a){ a }\ndef main()\n callback = f\n callback(1) <- def $_(){}\n return\nend\n",
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = Command::new(dir.path("invalid_callback")).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no designated callback"));
+
+    for (call, expected) in [
+        ("callback() <- 1", "expected func"),
+        (
+            "callback(callback = def $_(){}) <- def $_(){}",
+            "multiple values for argument 'callback'",
+        ),
+    ] {
+        fs::write(
+            &source,
+            format!("def f(&callback){{}}\ndef main()\n callback = f\n {call}\n return\nend\n"),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("invalid_callback")).output().unwrap();
+        assert!(!output.status.success(), "{call}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+}
+
+#[test]
+fn callback_and_default_expressions_follow_call_order() {
+    let dir = TestDir::new();
+    let source = dir.path("callback_order.bls");
+    fs::write(
+        &source,
+        r#"def mark(value)
+  println(value)
+  value
+end
+def make_callback()
+  println('arrow')
+  def $_(value){ value }
+end
+def invoke(a, &callback)
+  callback(a)
+end
+def risky(value = 1 // 0)
+  value
+end
+def main()
+  println(invoke(mark('argument')) <- make_callback())
+  println(risky(7))
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("callback_order")),
+        b"argument\narrow\nargument\n7\n"
+    );
+
+    fs::write(
+        &source,
+        "def risky(value = 1 // 0){ value }\ndef main(){ println(risky()) }\n",
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = Command::new(dir.path("callback_order")).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("division by zero"));
+}
+
+#[test]
 fn nested_definition_does_not_change_its_enclosing_call_target() {
     let dir = TestDir::new();
     let source = dir.path("closure_call_order.bls");
@@ -3524,6 +3725,7 @@ fn closures_retain_self_only_when_needed() {
           def with_context(){ def $_(){ $context } }
           def with_super(){ def $_(){ super } }
           def nested_self(){ def $_(){ def $_(){ self } } }
+          def default_self(){ def $_(callback = def $_(){ self }){ callback } }
           def alias_self()
             owner = self
             def $_(){ owner }
@@ -3546,6 +3748,7 @@ fn retained_receiver() {
         ("with_context", true),
         ("with_super", true),
         ("nested_self", true),
+        ("default_self", true),
         ("alias_self", true),
     ] {
         let owner = _bloodstone_construct_Holder(vec![]);

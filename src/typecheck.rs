@@ -304,6 +304,7 @@ impl Checker {
                 keyword_only: spec.keyword_only,
                 has_default: spec.default.is_some(),
                 variadic: spec.variadic,
+                callback: spec.callback,
             })
             .collect();
         for argument in arguments {
@@ -364,7 +365,12 @@ impl Checker {
                     let ty = annotation.as_deref().unwrap_or("any");
                     self.valid_type(ty)?;
                     if let Some(default) = &spec.default {
-                        let actual = self.expression(default, &HashMap::new(), class)?;
+                        for id in super::basic::closure_bindings(&[Statement::Expression(
+                            default.clone(),
+                        )]) {
+                            inner_variables.insert(id, "func".into());
+                        }
+                        let actual = self.expression(default, &inner_variables, class)?;
                         self.compatible(ty, &actual)?;
                     }
                     inner_variables.insert(*id, ty.to_owned());
@@ -1128,11 +1134,16 @@ fn check_function(
         for (index, ty) in parameter_types.iter().enumerate() {
             let ty = ty.as_deref().unwrap_or("any");
             checker.valid_type(ty)?;
-            if let Some(default) = &parameter_specs[index].default {
-                let actual = checker.expression(default, &HashMap::new(), class)?;
+            let spec = &parameter_specs[index];
+            if let Some(default) = &spec.default {
+                for id in super::basic::closure_bindings(&[Statement::Expression(default.clone())])
+                {
+                    variables.insert(id, "func".into());
+                }
+                let actual = checker.expression(default, &variables, class)?;
                 checker.compatible(ty, &actual)?;
             }
-            variables.insert(index, ty.to_owned());
+            variables.insert(spec.id, ty.to_owned());
         }
         if let Some(ty) = return_type {
             checker.valid_type(ty)?;
@@ -1163,7 +1174,18 @@ fn collect_positions(
                 .expect("each statement has a source position"),
         );
         match statement {
-            Statement::Function { body, .. } => collect_positions(body, positions, output),
+            Statement::Function {
+                parameter_specs,
+                body,
+                ..
+            } => {
+                for spec in parameter_specs {
+                    if let Some(default) = &spec.default {
+                        collect_expression_positions(default, positions, output);
+                    }
+                }
+                collect_positions(body, positions, output);
+            }
             Statement::Class(class) => collect_positions(&class.methods, positions, output),
             Statement::Mixin(mixin) => collect_positions(&mixin.methods, positions, output),
             Statement::Assign { value, .. }
@@ -1217,7 +1239,13 @@ fn collect_expression_positions(
     let mut visit = |value: &Expression| collect_expression_positions(value, positions, output);
     match expression {
         Expression::Closure(closure) => {
-            collect_positions(&closure.borrow().body, positions, output);
+            let closure = closure.borrow();
+            for spec in &closure.parameter_specs {
+                if let Some(default) = &spec.default {
+                    collect_expression_positions(default, positions, output);
+                }
+            }
+            collect_positions(&closure.body, positions, output);
         }
         Expression::Array(values)
         | Expression::Call(_, values)

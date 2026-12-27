@@ -299,8 +299,8 @@ def main()
 end
 ```
 
-Function parameters and variables are local to the function. Definitions
-are top-level, cannot be redefined, and can be called before or after their
+Function parameters and variables are local to the function. Top-level
+definitions cannot be redefined and can be called before or after their
 definition. Zero-argument definitions may omit the parentheses; positional
 parameters may also be written without them. Arguments may be passed by
 position or by name, as in `greeting(count = 2, name = 'world')`.
@@ -316,10 +316,12 @@ methods, and constructors. An annotation such as
 parameter. Parameters after `*name`, or after a solitary `*`, are
 keyword-only and must have defaults.
 
-Defaults must be compile-time constants: literals, function references,
-arrays and maps of constants, numeric operations, and numeric casts.
-Collection defaults are freshly constructed for each call. Argument
-unpacking at the call site is not yet supported.
+Default expressions are evaluated at call time, in parameter order, only
+when the corresponding argument is omitted. They can refer to earlier
+parameters, the call's `$context`, and enclosing lexical bindings. All
+supplied arguments are evaluated before defaults. Collection defaults are
+freshly constructed for each call. Argument unpacking at the call site is
+not yet supported.
 
 ```ruby
 def show(label, *items: string, suffix = '!')
@@ -333,6 +335,28 @@ def main()
   show(label = 'empty', suffix = '.')
 end
 ```
+
+A function may designate one callback parameter with `&`; its type is
+`func`. It accepts an ordinary positional or named argument, or an
+expression following `<-` after the call's closing parenthesis:
+
+```ruby
+def apply(value, &callback)
+  callback(value)
+end
+
+def main()
+  println(apply(3) <- def $_(x){ x * 2 })
+end
+```
+
+The arrow expression is evaluated after the ordinary arguments. It reserves
+the designated parameter, so additional positional arguments go to
+`*name` rather than filling that parameter. Supplying the callback by name
+and by arrow is an error. A positional callback must be the last positional
+parameter, before any `*name` or `*`; a keyword-only callback must have a
+default like other keyword-only parameters. Calling with `<-` requires a
+designated callback parameter and a function value.
 
 Functions are values of type `func`. They can be stored, passed, returned,
 and called through variables or other expressions. Built-ins such as
