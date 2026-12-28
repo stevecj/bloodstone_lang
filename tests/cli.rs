@@ -48,6 +48,69 @@ fn run_program(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn timestamp_constructor_and_string_representation() {
+    let dir = TestDir::new();
+    let source = dir.path("timestamp.bls");
+    fs::write(
+        &source,
+        r#"
+def render(value: std::time::timestamp) -> string
+  value.$.str()
+end
+def main()
+  epoch: std::time::timestamp = std::time::timestamp.new(0, 0)
+  println(epoch)
+  println(render(std::time::timestamp.new(0, 500_000_000)))
+  println(std::time::timestamp.new(-2, 999_999_999))
+  println(std::time::timestamp.new(nanosecond = -500_000_000, second = 0))
+  timestamp_type: type = std::time::timestamp
+  make: func = timestamp_type.new
+  println(make(123_456_789, 0))
+  epochs: array<std::time::timestamp> = [epoch]
+  println(epochs)
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("timestamp")),
+        b"1970-01-01T00:00:00Z\n1970-01-01T00:00:00.5Z\n1969-12-31T23:59:58.999999999Z\n1969-12-31T23:59:59.5Z\n1973-11-29T21:33:09Z\n[std::time::timestamp.new(0, 0)]\n"
+    );
+}
+
+#[test]
+fn timestamp_rejects_invalid_constructor_arguments() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_timestamp.bls");
+    for expression in [
+        "std::time::timestamp.new(0)",
+        "std::time::timestamp.new(0, 'bad')",
+        "std::time::timestamp.new(0, 0, 0)",
+    ] {
+        fs::write(
+            &source,
+            format!("def main()\n  println({expression})\nend\n"),
+        )
+        .unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{expression}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("timestamp.new"));
+    }
+    fs::write(
+        &source,
+        "def main()\n  println(std::time::timestamp.new(0, 1_000_000_000))\nend\n",
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = Command::new(dir.path("invalid_timestamp"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("timestamp.new"));
+}
+
+#[test]
 fn first_class_functions_and_context_forwarding() {
     let dir = TestDir::new();
     let source = dir.path("functions_as_values.bls");

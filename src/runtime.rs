@@ -14,6 +14,8 @@ enum BloodstoneValue {
     U64(u64),
     F32(f32),
     F64(f64),
+    #[cfg(bloodstone_timestamp)]
+    Timestamp(jiff::Timestamp),
     Array(BloodstoneElements),
     Map(std::rc::Rc<std::cell::RefCell<BloodstoneMap>>),
     ClassRef(&'static str),
@@ -665,6 +667,10 @@ fn _bloodstone_parameterized_type(name: &str, arguments: Vec<BloodstoneValue>) -
 }
 
 fn _bloodstone_new_collection(ty: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    #[cfg(bloodstone_timestamp)]
+    if ty == "std::time::timestamp" {
+        return _bloodstone_new_timestamp(arguments);
+    }
     if ty.starts_with("array<") {
         let mut values = Vec::new();
         let mut keyword = false;
@@ -739,6 +745,52 @@ fn _bloodstone_new_collection(ty: &str, arguments: Vec<BloodstoneValue>) -> Bloo
     std::process::exit(1);
 }
 
+#[cfg(bloodstone_timestamp)]
+fn _bloodstone_new_timestamp(arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    let parameters = ["second", "nanosecond"].map(|name| arguments::Parameter {
+        name,
+        keyword_only: false,
+        has_default: false,
+        variadic: false,
+        callback: false,
+    });
+    let bound = arguments::bind(
+        &parameters,
+        arguments.into_iter().map(|value| match value {
+            BloodstoneValue::Keyword(name, value) => (Some(name), *value),
+            value => (None, value),
+        }),
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("bloodstone: timestamp.new: {error}");
+        std::process::exit(1)
+    });
+    let mut values = bound.values.into_iter().map(|value| {
+        let value = value.expect("required argument");
+        _bloodstone_integer(&value).unwrap_or_else(|| {
+            eprintln!(
+                "bloodstone: timestamp.new requires integer arguments, got {}",
+                value.type_name()
+            );
+            std::process::exit(1)
+        })
+    });
+    let second = i64::try_from(values.next().expect("second")).unwrap_or_else(|_| {
+        eprintln!("bloodstone: timestamp.new second is out of range");
+        std::process::exit(1)
+    });
+    let nanosecond = i32::try_from(values.next().expect("nanosecond")).unwrap_or_else(|_| {
+        eprintln!("bloodstone: timestamp.new nanosecond is out of range");
+        std::process::exit(1)
+    });
+    BloodstoneValue::Timestamp(
+        jiff::Timestamp::new(second, nanosecond).unwrap_or_else(|error| {
+            eprintln!("bloodstone: timestamp.new: {error}");
+            std::process::exit(1)
+        }),
+    )
+}
+
 #[allow(dead_code)]
 fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneValue {
     if let Some(element) = expected
@@ -801,6 +853,8 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
         }
     }
     let matches = match (expected, &value) {
+        #[cfg(bloodstone_timestamp)]
+        ("std::time::timestamp", BloodstoneValue::Timestamp(_)) => true,
         ("any", _)
         | ("null_type", BloodstoneValue::Null)
         | ("bool", BloodstoneValue::Bool(_))
@@ -1262,6 +1316,8 @@ impl BloodstoneValue {
             Self::U64(_) => "u64",
             Self::F32(_) => "f32",
             Self::F64(_) => "f64",
+            #[cfg(bloodstone_timestamp)]
+            Self::Timestamp(_) => "std::time::timestamp",
             Self::Array(_) => "array",
             Self::Map(_) => "map",
             Self::ClassRef(_) => "class",
@@ -1282,6 +1338,8 @@ impl BloodstoneValue {
             Self::Array(_) => "array",
             Self::Map(_) => "map",
             Self::F32(_) | Self::F64(_) => "float",
+            #[cfg(bloodstone_timestamp)]
+            Self::Timestamp(_) => "std::time::timestamp",
             Self::ClassRef(_) => "class",
             Self::Type(_) => "type",
             Self::Object(value) => value.borrow().class,
@@ -1307,6 +1365,8 @@ impl BloodstoneValue {
             Self::U64(value) => value.to_string(),
             Self::F32(value) => format!("{value:?}"),
             Self::F64(value) => format!("{value:?}"),
+            #[cfg(bloodstone_timestamp)]
+            Self::Timestamp(value) => value.to_string(),
             Self::Array(values) => format!(
                 "[{}]",
                 values
@@ -1359,6 +1419,12 @@ impl BloodstoneValue {
             Self::U64(value) => format!("{value}u64"),
             Self::F32(value) => format!("{value:?}f32"),
             Self::F64(value) => format!("{value:?}f64"),
+            #[cfg(bloodstone_timestamp)]
+            Self::Timestamp(value) => format!(
+                "std::time::timestamp.new({}, {})",
+                value.as_second(),
+                value.subsec_nanosecond()
+            ),
             Self::Array(values) => format!(
                 "[{}]",
                 values

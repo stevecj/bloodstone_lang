@@ -1,10 +1,10 @@
 # Bloodstone
 
-Bloodstone is a small, compiled programming language. The compiler translates
-`.bls` source files into Rust and invokes `rustc` to produce native programs.
-The current and only cross-compiler implementation is **Basic**, which
-prioritizes clarity and ease of modification. An optimizing **Release**
-implementation is planned for later.
+Bloodstone is a small, compiled programming language. The compiler
+translates `.bls` source files into Rust and builds native programs with
+the Rust toolchain. The current and only cross-compiler implementation is
+**Basic**, which prioritizes clarity and ease of modification. An
+optimizing **Release** implementation is planned for later.
 
 The current language supports strings, numbers, `bool` values, generic
 variables, functions, classes, and the built-in `println` function, plus
@@ -28,7 +28,9 @@ yet implemented.
 ## Requirements
 
 Install the Rust toolchain, including `cargo` and `rustc`. `rustc` must be on
-`PATH` when compiling a Bloodstone program.
+`PATH` when compiling a Bloodstone program. Programs using
+`std::time::timestamp` also require `cargo` and access to Jiff 1.1.1 through
+the Cargo cache or a configured registry.
 
 ## Usage
 
@@ -42,6 +44,10 @@ By default, the executable is written alongside the source file, without the
 `.bls` extension. Use `-o PATH` to specify another output path. Use
 `--emit-rust` to write the generated Rust source to standard output instead
 of compiling it.
+
+Generated Rust for programs using timestamps depends on Jiff 1.1.1 with the
+`std` feature and default features disabled; build it with Cargo rather than
+invoking `rustc` directly. Other generated programs remain self-contained.
 
 ## Language
 
@@ -178,12 +184,19 @@ Types are optional: write `name: type = value` for a variable or member,
 parameters for its return value. Supported types are `any`, `null_type`,
 `bool`, `string`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`,
 `f32`, `f64`, `func`, `class`, `type`, `array<type>`, the map types
-described below, and programmer-defined class and mixin names. Numeric
-values convert automatically when
-the target can represent every value of the known source type exactly. For
-example, `i8`
+described below, `std::time::timestamp`, and programmer-defined class and
+mixin names. Numeric values convert automatically when the target can
+represent every value of the known source type exactly. For example, `i8`
 converts to `i16` or `f32`, but not to `u8`. `i32` converts to `f64` but
 not to `f32`. Only `any` or `null_type` accepts `null`.
+
+`std::time::timestamp.new(second, nanosecond)` constructs an instant from
+signed Unix-epoch seconds and fractional nanoseconds. Both arguments are
+integers; `nanosecond` must be between -999,999,999 and 999,999,999.
+Their signs may differ. Out-of-range timestamps are runtime errors.
+Printing a timestamp or calling `$.str()` formats it in UTC, for example
+`1970-01-01T00:00:00.5Z`. Timestamps do not retain a time zone or offset
+and do not represent leap seconds.
 
 Type names can also be used as values. Class objects describe their
 instance types; mixin names describe their included-instance types. The
@@ -191,6 +204,7 @@ instance types; mixin names describe their included-instance types. The
 variables can shadow built-in type names; use `$b`, as in `$b.i8`, to
 select the built-in type explicitly. This also works in annotations and
 collection type expressions such as `$b.array<$b.i8>`.
+Built-in type names generally use snake_case, including in namespaces.
 
 Reassignable variables, parameters, and ordinary function return values
 default to `any`, which accepts any value. The executable entrypoint

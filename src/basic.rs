@@ -18,22 +18,34 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Compile a Bloodstone source file into a self-contained Rust program.
+/// Compile a Bloodstone source file into a Rust program.
 ///
 /// The source is the executable's main module and must declare a
 /// zero-argument `main` function returning `null`.
 pub fn compile(source: &str) -> Result<String, Error> {
-    let statements = Parser::new(source).parse(true)?;
+    let mut parser = Parser::new(source);
+    let statements = parser.parse(true)?;
     let classes = class_map(&statements);
     let mixins = mixin_map(&statements);
     let mut output = String::new();
+    if parser.uses_timestamp {
+        output.push_str("// bloodstone: requires jiff 1.1.1\n");
+    }
     output.push_str("#[allow(dead_code)]\nmod arguments {\n");
     output.push_str(include_str!("arguments.rs"));
     output.push_str("\n}\n");
     output.push_str("mod numeric {\n");
     output.push_str(include_str!("numeric.rs"));
     output.push_str("\n}\n");
-    output.push_str(include_str!("runtime.rs"));
+    let runtime = include_str!("runtime.rs").replace(
+        "#[cfg(bloodstone_timestamp)]",
+        if parser.uses_timestamp {
+            ""
+        } else {
+            "#[cfg(any())]"
+        },
+    );
+    output.push_str(&runtime);
     output.push('\n');
     output.push_str("#[allow(dead_code)]\nfn _bloodstone_named_value(name: &str) -> BloodstoneValue {\n    match name {\n");
     for statement in &statements {
@@ -2665,6 +2677,7 @@ struct Parser<'a> {
     grouping_depth: usize,
     next_variable_id: usize,
     closure_frames: Vec<ClosureFrame>,
+    uses_timestamp: bool,
 }
 
 fn invalid_member_name(name: &str) -> bool {
@@ -2738,6 +2751,7 @@ impl<'a> Parser<'a> {
             grouping_depth: 0,
             next_variable_id: 0,
             closure_frames: Vec::new(),
+            uses_timestamp: false,
         }
     }
 
@@ -2825,7 +2839,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse(mut self, executable: bool) -> Result<Vec<Statement>, Error> {
+    fn parse(&mut self, executable: bool) -> Result<Vec<Statement>, Error> {
         let mut statements = self.block(false, false)?;
         if executable {
             let entrypoint = statements.iter_mut().find(
@@ -4515,7 +4529,9 @@ impl<'a> Parser<'a> {
     }
 
     fn type_name(&mut self) -> Result<String, Error> {
-        let name = if self.peek() == Some('$') {
+        let name = if self.source[self.offset..].starts_with("std::") {
+            self.timestamp_name()?
+        } else if self.peek() == Some('$') {
             let name = self.builtin_name()?;
             if !is_builtin_type(name) && !is_builtin_collection_type(name) {
                 return Err(self.error(format!("undefined built-in type '{name}'")));
@@ -4542,6 +4558,21 @@ impl<'a> Parser<'a> {
         } else {
             Ok(name)
         }
+    }
+
+    fn timestamp_name(&mut self) -> Result<String, Error> {
+        let mut parts = vec![self.identifier()?.to_owned()];
+        while self.source[self.offset..].starts_with("::") {
+            self.advance();
+            self.advance();
+            parts.push(self.identifier()?.to_owned());
+        }
+        let name = parts.join("::");
+        if name != "std::time::timestamp" {
+            return Err(self.error(format!("unknown standard type '{name}'")));
+        }
+        self.uses_timestamp = true;
+        Ok(name)
     }
 
     fn identifier(&mut self) -> Result<&'a str, Error> {
@@ -4933,6 +4964,9 @@ impl<'a> Parser<'a> {
 
     fn primary(&mut self) -> Result<Expression, Error> {
         match self.peek() {
+            Some('s') if self.source[self.offset..].starts_with("std::") => {
+                Ok(Expression::TypeValue(self.timestamp_name()?))
+            }
             Some('$') if self.source[self.offset..].starts_with("$b") => {
                 let name = self.builtin_name()?;
                 self.skip_inline_space();

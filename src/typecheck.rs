@@ -210,6 +210,7 @@ impl Checker {
                 | "class"
                 | "func"
                 | "type"
+                | "std::time::timestamp"
         ) || self.classes.contains_key(name)
             || self.mixins.contains(name)
         {
@@ -732,6 +733,50 @@ impl Checker {
                 }
             }
             Expression::Method(receiver, name, arguments) => {
+                if matches!(receiver.as_ref(), Expression::TypeValue(ty) if ty == "std::time::timestamp")
+                    && name == "new"
+                {
+                    for argument in arguments {
+                        if let Expression::Keyword(name, value) = argument {
+                            if name == "$context" {
+                                let actual = self.expression(value, variables, class)?;
+                                self.compatible("context", &actual)?;
+                            }
+                        }
+                    }
+                    let parameters = ["second", "nanosecond"].map(|name| arguments::Parameter {
+                        name,
+                        keyword_only: false,
+                        has_default: false,
+                        variadic: false,
+                        callback: false,
+                    });
+                    let bound = arguments::bind(
+                        &parameters,
+                        arguments.iter().filter_map(|arg| match arg {
+                            Expression::Keyword(name, _) if name == "$context" => None,
+                            Expression::Keyword(name, value) => {
+                                Some((Some(name.as_str()), value.as_ref()))
+                            }
+                            value => Some((None, value)),
+                        }),
+                    )
+                    .map_err(|error| self.error(format!("timestamp.new: {error}")))?;
+                    for value in bound.values.into_iter().flatten() {
+                        let ty = self.expression(value, variables, class)?;
+                        if ty != "any"
+                            && !matches!(
+                                ty.as_str(),
+                                "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+                            )
+                        {
+                            return Err(self.error(format!(
+                                "timestamp.new requires integer arguments, got {ty}"
+                            )));
+                        }
+                    }
+                    return Ok("std::time::timestamp".into());
+                }
                 let class_side = match receiver.as_ref() {
                     Expression::ClassRef(class) => Some(class.as_str()),
                     Expression::ClassSelfRef => class,

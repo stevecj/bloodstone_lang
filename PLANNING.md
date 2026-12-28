@@ -157,8 +157,12 @@ formatting behavior, including errors, must be defined by Bloodstone.
 Parsing a zoned input as a timestamp may produce its instant, but callers
 that need to preserve its named zone should parse it as a zoned date-time.
 
-Jiff is a candidate implementation backend, and its API patterns may
-inform Bloodstone's design. Jiff types and version-specific behavior must
+Basic uses Jiff for `std::time::timestamp`; its constructor and string
+representation are implemented. Jiff's API patterns may inform further
+date and time design. Expose timestamp limits derived from Jiff's `MIN`
+and `MAX`. Timestamp parsing should accept a second of `60` and clamp it
+to `59`, matching Jiff rather than representing leap seconds. Jiff types
+and version-specific behavior must
 not define the language contract or leak through Bloodstone APIs,
 generated interfaces, or Rust facades. A compiler release should use a
 controlled Jiff version; backend upgrades must preserve Bloodstone's

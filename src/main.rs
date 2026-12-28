@@ -4,8 +4,10 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const USAGE: &str = "Usage: bloodstone [--emit-rust | -o OUTPUT] SOURCE.bls";
+const JIFF_MARKER: &str = "// bloodstone: requires jiff 1.1.1\n";
 
 fn main() {
     if let Err(error) = run(env::args_os().skip(1)) {
@@ -68,6 +70,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
     if same_file(&source, &output) {
         return Err("output path must not be the source file".into());
     }
+    if rust.starts_with(JIFF_MARKER) {
+        return compile_with_jiff(&rust, &output);
+    }
     let mut child = Command::new("rustc")
         .args(["--edition=2021", "--crate-name", "bloodstone_program", "-o"])
         .arg(&output)
@@ -88,6 +93,64 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
         return Err(format!("rustc failed with {status}"));
     }
     Ok(())
+}
+
+fn compile_with_jiff(rust: &str, output: &Path) -> Result<(), String> {
+    let project = TemporaryProject::new()?;
+    let manifest = project.0.join("Cargo.toml");
+    let source = project.0.join("main.rs");
+    fs::write(
+        &manifest,
+        "[package]\nname = \"bloodstone_program\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\
+         [[bin]]\nname = \"bloodstone_program\"\npath = \"main.rs\"\n\
+         [dependencies]\njiff = { version = \"=1.1.1\", default-features = false, features = [\"std\"] }\n",
+    )
+    .map_err(|error| format!("cannot write Cargo manifest: {error}"))?;
+    fs::write(source, rust).map_err(|error| format!("cannot write Rust source: {error}"))?;
+    let target = project.0.join("target");
+    let status = Command::new("cargo")
+        .args(["build", "--quiet", "--manifest-path"])
+        .arg(&manifest)
+        .arg("--target-dir")
+        .arg(&target)
+        .status()
+        .map_err(|error| format!("cannot start cargo: {error}"))?;
+    if !status.success() {
+        return Err(format!("cargo failed with {status}"));
+    }
+    let executable = target
+        .join("debug")
+        .join(format!("bloodstone_program{}", env::consts::EXE_SUFFIX));
+    fs::copy(&executable, output)
+        .map_err(|error| format!("cannot write {}: {error}", output.display()))?;
+    Ok(())
+}
+
+struct TemporaryProject(PathBuf);
+
+impl TemporaryProject {
+    fn new() -> Result<Self, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..1000 {
+            let path = env::temp_dir().join(format!(
+                "bloodstone-cargo-{}-{}",
+                process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(format!("cannot create temporary project: {error}")),
+            }
+        }
+        Err("cannot create temporary project: no available directory".into())
+    }
+}
+
+impl Drop for TemporaryProject {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn same_file(source: &Path, output: &Path) -> bool {
