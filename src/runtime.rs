@@ -14,6 +14,7 @@ enum BloodstoneValue {
     U64(u64),
     F32(f32),
     F64(f64),
+    Progression(Box<BloodstoneProgression>),
     #[cfg(bloodstone_timestamp)]
     Timestamp(jiff::Timestamp),
     Array(BloodstoneElements),
@@ -25,6 +26,26 @@ enum BloodstoneValue {
     Function(std::rc::Rc<BloodstoneFunction>),
     Context(std::rc::Rc<BloodstoneContext>),
     Super(std::rc::Rc<BloodstoneContext>),
+}
+
+#[derive(Clone)]
+struct BloodstoneProgression {
+    start: BloodstoneValue,
+    stop: BloodstoneValue,
+    step: BloodstoneValue,
+    endless: bool,
+}
+
+impl BloodstoneProgression {
+    fn repr(&self) -> String {
+        format!(
+            "progression.new({}, {}, {}, endless = {})",
+            self.start.clone().repr(),
+            self.stop.clone().repr(),
+            self.step.clone().repr(),
+            self.endless
+        )
+    }
 }
 
 macro_rules! bloodstone_elements {
@@ -734,6 +755,9 @@ fn _bloodstone_new_collection(ty: &str, arguments: Vec<BloodstoneValue>) -> Bloo
     if ty == "std::time::timestamp" {
         return _bloodstone_new_timestamp(arguments);
     }
+    if ty == "progression" {
+        return _bloodstone_new_progression(arguments);
+    }
     if ty.starts_with("array<") {
         let mut values = Vec::new();
         let mut keyword = false;
@@ -806,6 +830,80 @@ fn _bloodstone_new_collection(ty: &str, arguments: Vec<BloodstoneValue>) -> Bloo
     }
     eprintln!("bloodstone: {ty} is not a collection type");
     std::process::exit(1);
+}
+
+fn _bloodstone_new_progression(arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    let parameters = ["start", "stop", "step", "endless"].map(|name| arguments::Parameter {
+        name,
+        keyword_only: false,
+        has_default: name != "start",
+        variadic: false,
+        callback: false,
+    });
+    let mut bound = arguments::bind(
+        &parameters,
+        arguments.into_iter().map(|value| match value {
+            BloodstoneValue::Keyword(name, value) => (Some(name), *value),
+            value => (None, value),
+        }),
+    )
+    .unwrap_or_else(|error| _bloodstone_math_error(&format!("progression.new: {error}")))
+    .values
+    .into_iter();
+    let start = bound.next().flatten().expect("required start");
+    let stop = bound
+        .next()
+        .flatten()
+        .filter(|v| !matches!(v, BloodstoneValue::Null));
+    let step = bound.next().flatten();
+    let endless = match bound.next().flatten() {
+        Some(BloodstoneValue::Bool(value)) => value,
+        Some(value) => _bloodstone_math_error(&format!(
+            "progression.new: endless must be bool, got {}",
+            value.type_name()
+        )),
+        None => stop.is_none(),
+    };
+    let integer = |name: &str, value: &BloodstoneValue| {
+        _bloodstone_integer(value).unwrap_or_else(|| {
+            _bloodstone_math_error(&format!(
+                "progression.new: {name} must be an integer, got {}",
+                value.type_name()
+            ))
+        })
+    };
+    let start_number = integer("start", &start);
+    let stop_number = stop.as_ref().map(|value| integer("stop", value));
+    let step_number = step
+        .as_ref()
+        .map(|value| integer("step", value))
+        .unwrap_or(1);
+    if step_number == 0 {
+        _bloodstone_math_error("progression.new: step must not be zero");
+    }
+    if endless {
+        if stop_number.is_some_and(|stop| stop != start_number) {
+            _bloodstone_math_error("progression.new: endless stop must be null or equal to start");
+        }
+    } else if stop_number.is_none() {
+        _bloodstone_math_error("progression.new: finite progression requires a stop");
+    }
+    let mut ty = start.type_name();
+    for value in stop.iter().chain(step.iter()) {
+        ty = numeric::result_type(numeric::Op::Add, ty, value.type_name())
+            .unwrap_or_else(|error| _bloodstone_math_error(&format!("progression.new: {error}")));
+    }
+    let convert = |value| _bloodstone_try_integer(value, ty).expect("common integer type");
+    BloodstoneValue::Progression(Box::new(BloodstoneProgression {
+        start: convert(start_number),
+        stop: convert(if endless {
+            start_number
+        } else {
+            stop_number.expect("finite stop")
+        }),
+        step: convert(step_number),
+        endless,
+    }))
 }
 
 #[cfg(bloodstone_timestamp)]
@@ -1023,6 +1121,7 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
         | ("u64", BloodstoneValue::U64(_))
         | ("f32", BloodstoneValue::F32(_))
         | ("f64", BloodstoneValue::F64(_)) => true,
+        ("progression", BloodstoneValue::Progression(_)) => true,
         (name, BloodstoneValue::Object(object)) => _bloodstone_is_a(object.borrow().class, name),
         ("class", BloodstoneValue::ClassRef(_)) => true,
         ("type", BloodstoneValue::Type(_) | BloodstoneValue::ClassRef(_)) => true,
@@ -1488,6 +1587,7 @@ impl BloodstoneValue {
             Self::U64(_) => "u64",
             Self::F32(_) => "f32",
             Self::F64(_) => "f64",
+            Self::Progression(_) => "progression",
             #[cfg(bloodstone_timestamp)]
             Self::Timestamp(_) => "std::time::timestamp",
             Self::Array(_) => "array",
@@ -1509,6 +1609,7 @@ impl BloodstoneValue {
             Self::String(_) => "string",
             Self::Array(_) => "array",
             Self::Map(_) => "map",
+            Self::Progression(_) => "progression",
             Self::F32(_) | Self::F64(_) => "float",
             #[cfg(bloodstone_timestamp)]
             Self::Timestamp(_) => "std::time::timestamp",
@@ -1537,6 +1638,7 @@ impl BloodstoneValue {
             Self::U64(value) => value.to_string(),
             Self::F32(value) => format!("{value:?}"),
             Self::F64(value) => format!("{value:?}"),
+            Self::Progression(value) => value.repr(),
             #[cfg(bloodstone_timestamp)]
             Self::Timestamp(value) => value.to_string(),
             Self::Array(values) => format!(
@@ -1591,6 +1693,7 @@ impl BloodstoneValue {
             Self::U64(value) => format!("{value}u64"),
             Self::F32(value) => format!("{value:?}f32"),
             Self::F64(value) => format!("{value:?}f64"),
+            Self::Progression(value) => value.repr(),
             #[cfg(bloodstone_timestamp)]
             Self::Timestamp(value) => format!(
                 "std::time::timestamp.new({}, {})",
@@ -1653,6 +1756,16 @@ impl BloodstoneValue {
         match self {
             Self::Type(ty) if ty == "f32" && name == "NAN" => Self::F32(f32::NAN),
             Self::Type(ty) if ty == "f64" && name == "NAN" => Self::F64(f64::NAN),
+            Self::Progression(value) => match name {
+                "start" => value.start,
+                "stop" => value.stop,
+                "step" => value.step,
+                "endless" => Self::Bool(value.endless),
+                _ => {
+                    eprintln!("bloodstone: undefined member '{name}' for progression");
+                    std::process::exit(1);
+                }
+            },
             Self::Context(context) => match name {
                 "self" => context.receiver.clone(),
                 "super" if context.origin.is_some() => Self::Super(context),
@@ -1691,6 +1804,10 @@ impl BloodstoneValue {
 
     fn set_field(self, name: &str, value: Self) -> Self {
         match self {
+            Self::Progression(_) => {
+                eprintln!("bloodstone: progression properties are immutable");
+                std::process::exit(1);
+            }
             Self::Context(_) => {
                 eprintln!("bloodstone: context members are immutable");
                 std::process::exit(1);

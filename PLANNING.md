@@ -63,6 +63,79 @@ Consider a way to construct function contexts explicitly, particularly for
 unit tests. The syntax, validation, and interaction with `super` remain to
 be designed. Context members are currently immutable.
 
+## Ranges and progressions
+
+Separate a range of ordered values from a progression that visits values
+in a particular order. A range describes bounds and membership; its
+values need not be iterable. A progression describes a starting value,
+a step, and an optional stopping condition. An iterable range may produce
+a progression, but whether ranges themselves should be directly iterable
+remains open. An integer progression with a step larger than one can skip
+values that lie within its bounds. For a bounded range, the lower bound
+must not exceed the upper bound; descending order belongs to progressions,
+not to range bounds.
+
+The current built-in `progression` supports integer construction and
+read-only `start`, `stop`, `step`, and `endless` properties, but does not
+yet support iteration, indexing, or length. Its finite stop is exclusive.
+An endless progression exposes its start as its stop; `endless` must be
+checked to distinguish it from an empty finite progression. The integer
+properties are statically `any` because their widths vary. See the README
+for the current constructor and numeric conversion rules. The name and
+representation may evolve as non-integer values are supported.
+
+For finite progressions, validate direction when the endpoint ordering
+and step direction can be determined: a positive step must not point
+away from a smaller stop, nor a negative step from a larger stop. Equal
+endpoints can describe an empty finite progression. This check is not yet
+implemented for integers. When direction cannot be checked, correct use
+is the programmer's responsibility.
+
+An optional step direction capability should preferably return enum values
+such as `increasing`, `decreasing`, `zero`, and `unknown`. Treat `unknown`
+the same as a type that does not expose a direction. A known-zero step is
+allowed for an endless progression, producing a repeated value, but not
+for a finite one. This includes integer zero, which the current
+constructor rejects even for endless progressions. The enum and its
+protocol need design. Direction must be meaningful
+relative to the endpoint ordering; it cannot by itself guarantee progress
+or termination.
+
+Support for non-numeric progressions needs a way to advance values
+without requiring addition. A successor operation could support forward
+iteration, while reverse iteration requires a predecessor or equivalent.
+The relationship between a step, repeated successor operations, custom
+increment operations, endpoint comparison, and exception handling remains
+open. Define contracts for monotonicity, stalling, overflow, and failures;
+even strictly advancing values can approach a bound without reaching it.
+
+A progression could expose a bounds range, which is not generally an
+equivalent set of visited values. For example, a descending progression
+starting at `5`, with exclusive stop `1` and step `-2`, visits `5` and
+`3`, while its bounds `(1, 5]` also contain other values. Swapping bounds
+for a descending progression must also swap endpoint inclusivity. Empty
+and endless progressions need explicit conversion rules, including how
+unbounded ranges are represented.
+
+For operations requiring total ordering, reject NaN rather than pretending
+it has an order, including in range bounds and membership queries.
+Ordinary numeric comparisons retain their existing IEEE behavior. Define
+which operations require total ordering, how orderability is expressed for
+user types, and how signed zero and infinities behave. Bloodstone currently
+reports runtime errors; exception handling is planned for later.
+
+Consider Ruby-like range literals: `a..b` includes both endpoints and
+`a...b` excludes the upper endpoint. The literal's resulting type,
+precedence, open-ended and exclusive-lower-bound forms, and whether both
+forms are wanted remain open. The lexer must distinguish `1..5` from a
+float without breaking existing literals such as `1.`.
+
+Also decide how empty ranges are represented, whether bounds ranges must
+be tight, and how inclusivity interacts with progressions. Iteration
+protocols, finite and endless indexing and length, membership semantics,
+type parameters and static property types, mutable endpoints, equality,
+and the behavior of user-defined stepping operations remain open.
+
 ## String interpolation and deferred rendering
 
 Consider two forms of interpolated strings, both provisional. A lowercase

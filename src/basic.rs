@@ -601,6 +601,7 @@ fn is_builtin_type(name: &str) -> bool {
             | "u64"
             | "f32"
             | "f64"
+            | "progression"
             | "class"
             | "func"
             | "type"

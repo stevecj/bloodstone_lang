@@ -207,6 +207,7 @@ impl Checker {
                 | "u64"
                 | "f32"
                 | "f64"
+                | "progression"
                 | "class"
                 | "func"
                 | "type"
@@ -733,6 +734,9 @@ impl Checker {
                     .unwrap_or_else(|| "any".into())
                 } else {
                     let receiver = self.expression(receiver, variables, class)?;
+                    if receiver == "progression" && name == "endless" {
+                        return Ok("bool".into());
+                    }
                     self.classes
                         .get(&receiver)
                         .and_then(|info| {
@@ -745,6 +749,75 @@ impl Checker {
                 }
             }
             Expression::Method(receiver, name, arguments) => {
+                if matches!(receiver.as_ref(), Expression::TypeValue(ty) if ty == "progression")
+                    && name == "new"
+                {
+                    for argument in arguments {
+                        if let Expression::Keyword(name, value) = argument {
+                            if name == "$context" {
+                                let actual = self.expression(value, variables, class)?;
+                                self.compatible("context", &actual)?;
+                            }
+                        }
+                    }
+                    let parameters =
+                        ["start", "stop", "step", "endless"].map(|name| arguments::Parameter {
+                            name,
+                            keyword_only: false,
+                            has_default: name != "start",
+                            variadic: false,
+                            callback: false,
+                        });
+                    let bound = arguments::bind(
+                        &parameters,
+                        arguments.iter().filter_map(|arg| match arg {
+                            Expression::Keyword(name, _) if name == "$context" => None,
+                            Expression::Keyword(name, value) => {
+                                Some((Some(name.as_str()), value.as_ref()))
+                            }
+                            value => Some((None, value)),
+                        }),
+                    )
+                    .map_err(|error| self.error(format!("progression.new: {error}")))?;
+                    let mut common: Option<String> = None;
+                    let mut unknown = false;
+                    for (index, value) in bound.values.into_iter().enumerate() {
+                        let Some(value) = value else { continue };
+                        let ty = self.expression(value, variables, class)?;
+                        let valid = if index == 3 {
+                            ty == "bool" || ty == "any"
+                        } else {
+                            ty == "any"
+                                || (index == 1 && ty == "null_type")
+                                || matches!(
+                                    ty.as_str(),
+                                    "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+                                )
+                        };
+                        if !valid {
+                            return Err(self.error(format!(
+                                "progression.new: invalid {} argument of type {ty}",
+                                parameters[index].name
+                            )));
+                        }
+                        if index < 3 && ty != "null_type" {
+                            if ty == "any" {
+                                unknown = true;
+                            } else if !unknown {
+                                common = Some(if let Some(previous) = &common {
+                                    numeric::result_type(numeric::Op::Add, previous, &ty)
+                                        .map_err(|error| {
+                                            self.error(format!("progression.new: {error}"))
+                                        })?
+                                        .to_owned()
+                                } else {
+                                    ty
+                                });
+                            }
+                        }
+                    }
+                    return Ok("progression".into());
+                }
                 if matches!(receiver.as_ref(), Expression::TypeValue(ty) if ty == "std::time::timestamp")
                     && matches!(
                         name.as_str(),
@@ -1053,6 +1126,9 @@ impl Checker {
                     let receiver_type = self.expression(receiver, variables, class)?;
                     if receiver_type == "context" {
                         return Err(self.error("context members are immutable"));
+                    }
+                    if receiver_type == "progression" {
+                        return Err(self.error("progression properties are immutable"));
                     }
                     let actual = self.expression(value, variables, class)?;
                     let expected = if let Some(class_name) = class_side.as_deref() {

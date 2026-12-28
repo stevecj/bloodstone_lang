@@ -80,6 +80,125 @@ end
 }
 
 #[test]
+fn progression_construction_and_properties() {
+    let dir = TestDir::new();
+    let source = dir.path("progression.bls");
+    fs::write(
+        &source,
+        r#"def describe(value: progression)
+  println(value.start.$.repr())
+  println(value.stop.$.repr())
+  println(value.step.$.repr())
+  println(value.endless)
+end
+def main()
+  finite: progression = progression.new(1i8, 8i16, -2i32)
+  describe(finite)
+  infinite = progression.new(start = 5u8)
+  describe(infinite)
+  describe(progression.new(stop = null, start = 6i16, step = -1i16))
+  describe(progression.new(7, 7, endless = true))
+  describe(progression.new(7, 7, endless = false))
+  describe(progression.new(18446744073709551615u64))
+  restored = progression.new(infinite.start, infinite.stop, infinite.step, infinite.endless)
+  println(restored.$.repr())
+  kind: type = progression
+  constructor: func = kind.new
+  describe(constructor(3, 5))
+  progression = 'shadowed'
+  println(progression)
+  println($b.progression.new(2).endless)
+  values: array<$b.progression> = [finite]
+  println(values.length())
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("progression")),
+        b"1i32\n8i32\n-2i32\nfalse\n5u8\n5u8\n1u8\ntrue\n6i16\n6i16\n-1i16\ntrue\n7i8\n7i8\n1i8\ntrue\n7i8\n7i8\n1i8\nfalse\n18446744073709551615u64\n18446744073709551615u64\n1u64\ntrue\nprogression.new(5u8, 5u8, 1u8, endless = true)\n3i8\n5i8\n1i8\nfalse\nshadowed\ntrue\n1\n"
+    );
+}
+
+#[test]
+fn progression_rejects_invalid_construction_and_writes() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_progression.bls");
+    for expression in [
+        "progression.new()",
+        "progression.new('bad')",
+        "progression.new(1, 'bad')",
+        "progression.new(1, 2, 1.0)",
+        "progression.new(1, endless = 1)",
+        "progression.new(1i8, 2u8)",
+        "progression.new(1, unknown = 1)",
+        "progression.new(1, 2, 3, false, 5)",
+    ] {
+        fs::write(
+            &source,
+            format!("def main()\n println({expression})\nend\n"),
+        )
+        .unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{expression}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("progression.new"),
+            "{expression}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for (expression, message) in [
+        ("progression.new(1, 2, 0)", "zero"),
+        ("progression.new(1, 2, endless = true)", "equal to start"),
+        ("progression.new(1, endless = false)", "requires a stop"),
+        (
+            "progression.new(1, null, endless = false)",
+            "requires a stop",
+        ),
+        ("dynamic(1i8, 2u8, 1i8, false)", "signed operand"),
+        ("dynamic('bad', 2, 1, false)", "start must be an integer"),
+        ("dynamic(1, 2, 1, 'bad')", "endless must be bool"),
+    ] {
+        fs::write(
+            &source,
+            format!("def dynamic(a, b, c, d)\n  progression.new(a, b, c, d)\nend\ndef main()\n  println({expression})\nend\n"),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("invalid_progression"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{expression}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{expression}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    fs::write(
+        &source,
+        "def main()\n  p = progression.new(1)\n  p.stop = 3\n  return\nend\n",
+    )
+    .unwrap();
+    let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("immutable"));
+
+    fs::write(
+        &source,
+        "def modify(value)\n  value.endless = false\nend\ndef main()\n  modify(progression.new(1))\n  return\nend\n",
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = Command::new(dir.path("invalid_progression"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("immutable"));
+}
+
+#[test]
 fn timestamp_rejects_invalid_constructor_arguments() {
     let dir = TestDir::new();
     let source = dir.path("invalid_timestamp.bls");

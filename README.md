@@ -190,12 +190,12 @@ Types are optional: write `name: type = value` for a variable or member,
 `argument: type` for a parameter, and `-> type` after a function's
 parameters for its return value. Supported types are `any`, `null_type`,
 `bool`, `string`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`,
-`f32`, `f64`, `func`, `class`, `type`, `array<type>`, the map types
-described below, `std::time::timestamp`, and programmer-defined class and
-mixin names. Numeric values convert automatically when the target can
-represent every value of the known source type exactly. For example, `i8`
-converts to `i16` or `f32`, but not to `u8`. `i32` converts to `f64` but
-not to `f32`. Only `any` or `null_type` accepts `null`.
+`f32`, `f64`, `func`, `class`, `type`, `progression`, `array<type>`, the
+map types described below, `std::time::timestamp`, and programmer-defined
+class and mixin names. Numeric values convert automatically when the
+target can represent every value of the known source type exactly. For
+example, `i8` converts to `i16` or `f32`, but not to `u8`. `i32` converts
+to `f64` but not to `f32`. Only `any` or `null_type` accepts `null`.
 
 `std::time::timestamp.new(second, nanosecond)` constructs an instant from
 signed Unix-epoch seconds and fractional nanoseconds. Both arguments are
@@ -220,6 +220,22 @@ variables can shadow built-in type names; use `$b`, as in `$b.i8`, to
 select the built-in type explicitly. This also works in annotations and
 collection type expressions such as `$b.array<$b.i8>`.
 Built-in type names generally use snake_case, including in namespaces.
+
+`progression.new(start, stop, step, endless)` describes an integer
+progression. `start` is required; `stop` is exclusive, `step` defaults to
+one, and a zero step is an error. Arguments can also be supplied by
+keyword. Integer arguments use arithmetic's type-promotion rules; all
+three exposed integer properties have the resulting type. Their static
+type is `any` because `progression` does not specify an integer width.
+
+Omitting `stop` or setting it to `null` makes the progression endless by
+default; otherwise it is finite by default. An explicit `endless = false`
+requires an integer `stop`. With `endless = true`, `stop` must be omitted,
+`null`, or equal to `start`. The read-only `start`, `stop`, `step`, and
+`endless` properties describe the progression; for an endless progression,
+`stop` equals `start`, so inspect `endless` to distinguish it from an
+empty finite progression. Currently only construction and these properties
+are supported; indexing, length, and iteration are not yet available.
 
 Reassignable variables, parameters, and ordinary function return values
 default to `any`, which accepts any value. The executable entrypoint
