@@ -138,13 +138,22 @@ wrappers. Their implementation representation is not part of the source
 contract.
 
 The type model should distinguish a calendar date, a wall-clock time, a
-local date-time, an instant (`Timestamp`), and a date-time associated with
-a named time zone (`ZonedDateTime`). These names illustrate the concepts;
-the exact type set and names remain open. A timestamp identifies an instant
-and does not retain the input time zone. A zoned date-time retains its
-named-zone context. Local date-times do not imply a time zone or a unique
-instant. Time-zone conversion must account for ambiguous and nonexistent
-local times rather than silently choosing an interpretation.
+local date-time, an instant (`Timestamp`), a date-time with a fixed UTC
+offset (`OffsetDateTime`), and a date-time associated with a named time
+zone (`ZonedDateTime`). These names illustrate the concepts; the exact type
+set and names remain open. A timestamp identifies an instant and does not
+retain the input offset or time zone. An offset date-time retains both an
+instant and its fixed offset; the offset does not identify a named zone or
+its daylight-saving rules. A zoned date-time retains its named-zone context.
+Local date-times do not imply a time zone or a unique instant. Time-zone
+conversion must account for ambiguous and nonexistent local times rather
+than silently choosing an interpretation.
+
+A UTC offset (`UtcOffset`) should be distinct from a general span of time,
+not a subtype of it. Explicit conversions should allow an offset to be
+expressed as a span and validate a span when converting it to an offset.
+An offset is a fixed displacement from UTC; supported range and precision,
+and which spans can be converted without context, remain to be specified.
 
 Calendar arithmetic should remain distinct from elapsed-time arithmetic.
 The exact operations and types for representing durations and periods
@@ -154,8 +163,12 @@ Parsing should be explicit and type-directed, for example
 `Timestamp.parse(text)` or `ZonedDateTime.parse(text)`, rather than
 depending on Rust-style trait inference from `text.parse()`. Parsing and
 formatting behavior, including errors, must be defined by Bloodstone.
-Parsing a zoned input as a timestamp may produce its instant, but callers
-that need to preserve its named zone should parse it as a zoned date-time.
+Parsing an offset-bearing input as a timestamp may produce its instant;
+callers that need the supplied offset should be able to parse it once as
+an offset date-time and access both the timestamp and offset. Formatting an
+offset date-time should produce a local date-time with its offset, without
+promising exact textual round-tripping. Callers that need to preserve a
+named zone should parse the input as a zoned date-time.
 
 Basic uses Jiff for `std::time::timestamp`; its constructor and string
 representation are implemented. Jiff's API patterns may inform further
