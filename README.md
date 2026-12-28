@@ -103,7 +103,8 @@ and an `f32` or `f64` suffix. The default type is `f64`. As in Rust, the
 literal must start with a digit; underscores can appear after digits or
 before exponent digits, including repeated and trailing underscores.
 Values too large for their type are errors; sufficiently small values round
-to zero.
+to zero. `f32.NAN` and `f64.NAN` provide NaN values of the corresponding
+types.
 
 ```ruby
 1.          # f64

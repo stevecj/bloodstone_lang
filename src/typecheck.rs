@@ -704,6 +704,13 @@ impl Checker {
                 }
             }
             Expression::Member(receiver, name, _) => {
+                if name == "NAN" {
+                    if let Expression::TypeValue(ty) = receiver.as_ref() {
+                        if matches!(ty.as_str(), "f32" | "f64") {
+                            return Ok(ty.clone());
+                        }
+                    }
+                }
                 let class_side = match receiver.as_ref() {
                     Expression::ClassRef(class) => Some(class.as_str()),
                     Expression::ClassSelfRef => class,

@@ -3514,6 +3514,73 @@ fn numeric_inequalities_reject_invalid_operands() {
 }
 
 #[test]
+fn float_nan_constants_support_type_values_and_shadowing() {
+    let dir = TestDir::new();
+    let source = dir.path("float_nan.bls");
+    fs::write(
+        &source,
+        r#"def main()
+  small: f32 = f32.NAN
+  large: f64 = f64.NAN
+  println(small.$.repr())
+  println(large.$.repr())
+  println(small != small)
+  println(large < 0)
+  println((small + 1f32).$.repr())
+  println(read_nan(f32).$.repr())
+  println(read_nan(f64).$.repr())
+  println(read_in_method().$.repr())
+  f32 = f64
+  println(f32.NAN.$.repr())
+  println($b.f32.NAN.$.repr())
+end
+def read_nan(kind: type)
+  kind.NAN
+end
+def read_in_method() -> f32
+  Holder.new().read()
+end
+class Holder
+  def read() -> f32
+    result = f32.NAN
+    result
+  end
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("float_nan")),
+        b"NaNf32\nNaNf64\ntrue\nfalse\nNaNf32\nNaNf32\nNaNf64\nNaNf32\nNaNf64\nNaNf32\n"
+    );
+}
+
+#[test]
+fn float_nan_constants_reject_invalid_types_and_assignment() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_float_nan.bls");
+    fs::write(&source, "def main()\n  value: f32 = f64.NAN\nend\n").unwrap();
+    let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("type mismatch"));
+
+    for expression in ["println(i32.NAN)", "f32.NAN = 1f32"] {
+        fs::write(
+            &source,
+            format!("def main()\n  {expression}\n  return\nend\n"),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("invalid_float_nan"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{expression}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("NAN"));
+    }
+}
+
+#[test]
 fn arithmetic_rejects_invalid_known_types() {
     let dir = TestDir::new();
     let source = dir.path("arithmetic_static_errors.bls");

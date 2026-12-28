@@ -1651,6 +1651,8 @@ impl BloodstoneValue {
 
     fn get_field(self, name: &str) -> Self {
         match self {
+            Self::Type(ty) if ty == "f32" && name == "NAN" => Self::F32(f32::NAN),
+            Self::Type(ty) if ty == "f64" && name == "NAN" => Self::F64(f64::NAN),
             Self::Context(context) => match name {
                 "self" => context.receiver.clone(),
                 "super" if context.origin.is_some() => Self::Super(context),
