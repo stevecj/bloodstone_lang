@@ -396,6 +396,69 @@ bloodstone_builtin_method!(
     "class or type"
 );
 
+#[cfg(bloodstone_timestamp)]
+bloodstone_builtin_method!(
+    _bloodstone_builtin_timestamp_parse,
+    "parse",
+    BloodstoneValue::Type(_),
+    "type"
+);
+#[cfg(bloodstone_timestamp)]
+bloodstone_builtin_method!(
+    _bloodstone_builtin_timestamp_from_second,
+    "from_second",
+    BloodstoneValue::Type(_),
+    "type"
+);
+#[cfg(bloodstone_timestamp)]
+bloodstone_builtin_method!(
+    _bloodstone_builtin_timestamp_from_millisecond,
+    "from_millisecond",
+    BloodstoneValue::Type(_),
+    "type"
+);
+#[cfg(bloodstone_timestamp)]
+bloodstone_builtin_method!(
+    _bloodstone_builtin_timestamp_from_microsecond,
+    "from_microsecond",
+    BloodstoneValue::Type(_),
+    "type"
+);
+#[cfg(bloodstone_timestamp)]
+bloodstone_builtin_method!(
+    _bloodstone_builtin_timestamp_from_nanosecond,
+    "from_nanosecond",
+    BloodstoneValue::Type(_),
+    "type"
+);
+#[cfg(bloodstone_timestamp)]
+bloodstone_builtin_method!(
+    _bloodstone_builtin_timestamp_now,
+    "now",
+    BloodstoneValue::Type(_),
+    "type"
+);
+
+fn _bloodstone_timestamp_method(
+    receiver: &BloodstoneValue,
+    name: &str,
+) -> Option<fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue> {
+    #[cfg(bloodstone_timestamp)]
+    if matches!(receiver, BloodstoneValue::Type(ty) if ty == "std::time::timestamp") {
+        return match name {
+            "parse" => Some(_bloodstone_builtin_timestamp_parse),
+            "from_second" => Some(_bloodstone_builtin_timestamp_from_second),
+            "from_millisecond" => Some(_bloodstone_builtin_timestamp_from_millisecond),
+            "from_microsecond" => Some(_bloodstone_builtin_timestamp_from_microsecond),
+            "from_nanosecond" => Some(_bloodstone_builtin_timestamp_from_nanosecond),
+            "now" => Some(_bloodstone_builtin_timestamp_now),
+            _ => None,
+        };
+    }
+    let _ = (receiver, name);
+    None
+}
+
 fn _bloodstone_builtin_special(
     context: std::rc::Rc<BloodstoneContext>,
     arguments: Vec<BloodstoneValue>,
@@ -789,6 +852,97 @@ fn _bloodstone_new_timestamp(arguments: Vec<BloodstoneValue>) -> BloodstoneValue
             std::process::exit(1)
         }),
     )
+}
+
+#[allow(unreachable_code)]
+fn _bloodstone_timestamp_construct(name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    #[cfg(bloodstone_timestamp)]
+    {
+        let parameter = match name {
+            "parse" => Some("text"),
+            "from_second" => Some("second"),
+            "from_millisecond" => Some("millisecond"),
+            "from_microsecond" => Some("microsecond"),
+            "from_nanosecond" => Some("nanosecond"),
+            "now" => None,
+            _ => unreachable!(),
+        };
+        let parameters: Vec<_> = parameter
+            .into_iter()
+            .map(|name| arguments::Parameter {
+                name,
+                keyword_only: false,
+                has_default: false,
+                variadic: false,
+                callback: false,
+            })
+            .collect();
+        let bound = arguments::bind(
+            &parameters,
+            arguments.into_iter().map(|value| match value {
+                BloodstoneValue::Keyword(name, value) => (Some(name), *value),
+                value => (None, value),
+            }),
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("bloodstone: timestamp.{name}: {error}");
+            std::process::exit(1)
+        });
+        if name == "now" {
+            return BloodstoneValue::Timestamp(
+                jiff::Timestamp::try_from(std::time::SystemTime::now()).unwrap_or_else(|error| {
+                    eprintln!("bloodstone: timestamp.now: {error}");
+                    std::process::exit(1)
+                }),
+            );
+        }
+        let value = bound
+            .values
+            .into_iter()
+            .next()
+            .flatten()
+            .expect("required argument");
+        let result = if name == "parse" {
+            match value {
+                BloodstoneValue::String(text) => text.parse::<jiff::Timestamp>(),
+                other => {
+                    eprintln!(
+                        "bloodstone: timestamp.parse requires a string, got {}",
+                        other.type_name()
+                    );
+                    std::process::exit(1)
+                }
+            }
+        } else {
+            let integer = _bloodstone_integer(&value).unwrap_or_else(|| {
+                eprintln!(
+                    "bloodstone: timestamp.{name} requires an integer, got {}",
+                    value.type_name()
+                );
+                std::process::exit(1)
+            });
+            if name == "from_nanosecond" {
+                jiff::Timestamp::from_nanosecond(integer)
+            } else {
+                let integer = i64::try_from(integer).unwrap_or_else(|_| {
+                    eprintln!("bloodstone: timestamp.{name} argument is out of range");
+                    std::process::exit(1)
+                });
+                match name {
+                    "from_second" => jiff::Timestamp::from_second(integer),
+                    "from_millisecond" => jiff::Timestamp::from_millisecond(integer),
+                    "from_microsecond" => jiff::Timestamp::from_microsecond(integer),
+                    _ => unreachable!(),
+                }
+            }
+        };
+        return BloodstoneValue::Timestamp(result.unwrap_or_else(|error| {
+            eprintln!("bloodstone: timestamp.{name}: {error}");
+            std::process::exit(1)
+        }));
+    }
+    let _ = (name, arguments);
+    unreachable!()
 }
 
 #[allow(dead_code)]

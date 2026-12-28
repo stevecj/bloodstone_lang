@@ -1063,7 +1063,7 @@ fn _bloodstone_get_member(receiver: BloodstoneValue, name: &str) -> BloodstoneVa
     output.push_str(r#"            _ => {}
         }
     }
-    let call: Option<fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue> = match (&receiver, name) {
+    let call: Option<fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue> = _bloodstone_timestamp_method(&receiver, name).or_else(|| match (&receiver, name) {
         (BloodstoneValue::String(_), "concat") => Some(_bloodstone_builtin_concat),
         (BloodstoneValue::String(_), "fmt") => Some(_bloodstone_builtin_fmt),
         (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "length") => Some(_bloodstone_builtin_length),
@@ -1073,7 +1073,7 @@ fn _bloodstone_get_member(receiver: BloodstoneValue, name: &str) -> BloodstoneVa
         (_, "$str") => Some(_bloodstone_builtin_str),
         (_, "$repr") => Some(_bloodstone_builtin_repr),
         _ => None,
-    };
+    });
     if let Some(call) = call {
         return BloodstoneValue::Function(std::rc::Rc::new(BloodstoneFunction {
             target: BloodstoneFunctionTarget::Native(call), context: _bloodstone_receiver_context(receiver)
@@ -1293,6 +1293,9 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
     if let BloodstoneValue::Type(ty) = &receiver {
         if name == "new" {
             return _bloodstone_new_collection(ty, arguments);
+        }
+        if _bloodstone_timestamp_method(&receiver, name).is_some() {
+            return _bloodstone_timestamp_construct(name, arguments);
         }
     }
     if let BloodstoneValue::Object(object) = &receiver {

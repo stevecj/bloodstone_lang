@@ -170,9 +170,10 @@ offset date-time should produce a local date-time with its offset, without
 promising exact textual round-tripping. Callers that need to preserve a
 named zone should parse the input as a zoned date-time.
 
-Basic uses Jiff for `std::time::timestamp`; its constructor and string
-representation are implemented. Jiff's API patterns may inform further
-date and time design. Expose timestamp limits derived from Jiff's `MIN`
+Basic uses Jiff for `std::time::timestamp`; parsing, epoch constructors,
+the system clock, and string representation are implemented. Jiff's API
+patterns may inform further date and time design. Expose timestamp limits
+derived from Jiff's `MIN`
 and `MAX`. Timestamp parsing should accept a second of `60` and clamp it
 to `59`, matching Jiff rather than representing leap seconds. Jiff types
 and version-specific behavior must

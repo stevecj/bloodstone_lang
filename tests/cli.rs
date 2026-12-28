@@ -111,6 +111,109 @@ fn timestamp_rejects_invalid_constructor_arguments() {
 }
 
 #[test]
+fn timestamp_parsing_and_epoch_constructors() {
+    let dir = TestDir::new();
+    let source = dir.path("timestamp_constructors.bls");
+    fs::write(
+        &source,
+        r#"
+def main()
+  println(std::time::timestamp.parse('1970-01-01T01:00:00+01:00'))
+  println(std::time::timestamp.parse(text = '2016-12-31T23:59:60Z'))
+  println(std::time::timestamp.from_second(second = -1))
+  println(std::time::timestamp.from_millisecond(-1))
+  println(std::time::timestamp.from_microsecond(-1))
+  println(std::time::timestamp.from_nanosecond(-1))
+  println(std::time::timestamp.from_nanosecond(18_446_744_073_709_551_615u64))
+  timestamp_type: type = std::time::timestamp
+  parse: func = timestamp_type.parse
+  from_ms: func = timestamp_type.from_millisecond
+  println(parse('1970-01-01T00:00:00.123456789Z'))
+  println(from_ms(millisecond = 1234))
+  current: std::time::timestamp = std::time::timestamp.now()
+  println(current)
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = String::from_utf8(run_program(&dir.path("timestamp_constructors"))).unwrap();
+    let mut lines = output.lines();
+    assert_eq!(lines.next(), Some("1970-01-01T00:00:00Z"));
+    assert_eq!(lines.next(), Some("2016-12-31T23:59:59Z"));
+    assert_eq!(lines.next(), Some("1969-12-31T23:59:59Z"));
+    assert_eq!(lines.next(), Some("1969-12-31T23:59:59.999Z"));
+    assert_eq!(lines.next(), Some("1969-12-31T23:59:59.999999Z"));
+    assert_eq!(lines.next(), Some("1969-12-31T23:59:59.999999999Z"));
+    assert_eq!(lines.next(), Some("2554-07-21T23:34:33.709551615Z"));
+    assert_eq!(lines.next(), Some("1970-01-01T00:00:00.123456789Z"));
+    assert_eq!(lines.next(), Some("1970-01-01T00:00:01.234Z"));
+    assert!(lines.next().is_some_and(|line| line.ends_with('Z')));
+    assert_eq!(lines.next(), None);
+}
+
+#[test]
+fn timestamp_construction_rejects_invalid_inputs() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_timestamp_methods.bls");
+    for (expression, method) in [
+        ("std::time::timestamp.parse(1)", "parse"),
+        ("std::time::timestamp.parse()", "parse"),
+        ("std::time::timestamp.parse(wrong = 'x')", "parse"),
+        ("std::time::timestamp.from_second('x')", "from_second"),
+        (
+            "std::time::timestamp.from_millisecond(1, 2)",
+            "from_millisecond",
+        ),
+        ("std::time::timestamp.now(0)", "now"),
+    ] {
+        fs::write(
+            &source,
+            format!("def main()\n  println({expression})\nend\n"),
+        )
+        .unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{expression}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&format!("timestamp.{method}")),
+            "{expression}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for (expression, method) in [
+        ("std::time::timestamp.parse('not a timestamp')", "parse"),
+        ("std::time::timestamp.parse('1970-01-01T00:00:00')", "parse"),
+        (
+            "std::time::timestamp.from_second(18_446_744_073_709_551_615u64)",
+            "from_second",
+        ),
+        (
+            "std::time::timestamp.from_millisecond(9_223_372_036_854_775_807i64)",
+            "from_millisecond",
+        ),
+        ("dynamic_parse(1)", "parse"),
+        ("dynamic_from_second('x')", "from_second"),
+        ("dynamic_bad_keyword()", "from_second"),
+    ] {
+        fs::write(
+            &source,
+            format!("def dynamic_parse(value)\n  result = std::time::timestamp.parse(value)\n  result\nend\ndef dynamic_from_second(value)\n  result = std::time::timestamp.from_second(value)\n  result\nend\ndef dynamic_bad_keyword()\n  timestamp_type: type = std::time::timestamp\n  make: func = timestamp_type.from_second\n  result = make(wrong = 1)\n  result\nend\ndef main()\n  println({expression})\nend\n"),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("invalid_timestamp_methods"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{expression}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&format!("timestamp.{method}")),
+            "{expression}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn first_class_functions_and_context_forwarding() {
     let dir = TestDir::new();
     let source = dir.path("functions_as_values.bls");

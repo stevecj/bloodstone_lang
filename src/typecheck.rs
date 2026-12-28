@@ -734,7 +734,16 @@ impl Checker {
             }
             Expression::Method(receiver, name, arguments) => {
                 if matches!(receiver.as_ref(), Expression::TypeValue(ty) if ty == "std::time::timestamp")
-                    && name == "new"
+                    && matches!(
+                        name.as_str(),
+                        "new"
+                            | "parse"
+                            | "from_second"
+                            | "from_millisecond"
+                            | "from_microsecond"
+                            | "from_nanosecond"
+                            | "now"
+                    )
                 {
                     for argument in arguments {
                         if let Expression::Keyword(name, value) = argument {
@@ -744,13 +753,26 @@ impl Checker {
                             }
                         }
                     }
-                    let parameters = ["second", "nanosecond"].map(|name| arguments::Parameter {
-                        name,
-                        keyword_only: false,
-                        has_default: false,
-                        variadic: false,
-                        callback: false,
-                    });
+                    let names: &[&str] = match name.as_str() {
+                        "new" => &["second", "nanosecond"],
+                        "parse" => &["text"],
+                        "from_second" => &["second"],
+                        "from_millisecond" => &["millisecond"],
+                        "from_microsecond" => &["microsecond"],
+                        "from_nanosecond" => &["nanosecond"],
+                        "now" => &[],
+                        _ => unreachable!(),
+                    };
+                    let parameters: Vec<_> = names
+                        .iter()
+                        .map(|name| arguments::Parameter {
+                            name,
+                            keyword_only: false,
+                            has_default: false,
+                            variadic: false,
+                            callback: false,
+                        })
+                        .collect();
                     let bound = arguments::bind(
                         &parameters,
                         arguments.iter().filter_map(|arg| match arg {
@@ -761,17 +783,23 @@ impl Checker {
                             value => Some((None, value)),
                         }),
                     )
-                    .map_err(|error| self.error(format!("timestamp.new: {error}")))?;
+                    .map_err(|error| self.error(format!("timestamp.{name}: {error}")))?;
                     for value in bound.values.into_iter().flatten() {
                         let ty = self.expression(value, variables, class)?;
-                        if ty != "any"
+                        if name == "parse" {
+                            if ty != "any" && ty != "string" {
+                                return Err(self.error(format!(
+                                    "timestamp.parse requires a string, got {ty}"
+                                )));
+                            }
+                        } else if ty != "any"
                             && !matches!(
                                 ty.as_str(),
                                 "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
                             )
                         {
                             return Err(self.error(format!(
-                                "timestamp.new requires integer arguments, got {ty}"
+                                "timestamp.{name} requires integer arguments, got {ty}"
                             )));
                         }
                     }

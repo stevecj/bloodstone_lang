@@ -194,6 +194,14 @@ not to `f32`. Only `any` or `null_type` accepts `null`.
 signed Unix-epoch seconds and fractional nanoseconds. Both arguments are
 integers; `nanosecond` must be between -999,999,999 and 999,999,999.
 Their signs may differ. Out-of-range timestamps are runtime errors.
+`std::time::timestamp.parse(text)` parses a timestamp with a UTC offset
+and converts it to an instant. A leap second of `:60` is accepted and
+clamped to `:59`. Invalid text is a runtime error.
+`std::time::timestamp.from_second(second)`, `from_millisecond(millisecond)`,
+`from_microsecond(microsecond)`, and `from_nanosecond(nanosecond)` construct
+an instant from an integer count of the corresponding unit since the Unix
+epoch. Counts may be negative; values outside the supported range are
+runtime errors. `std::time::timestamp.now()` reads the system clock.
 Printing a timestamp or calling `$.str()` formats it in UTC, for example
 `1970-01-01T00:00:00.5Z`. Timestamps do not retain a time zone or offset
 and do not represent leap seconds.
