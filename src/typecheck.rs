@@ -529,20 +529,25 @@ impl Checker {
                             )));
                         }
                     }
-                    if *op == numeric::Op::Power {
+                    if op.is_comparison() {
+                        "bool".into()
+                    } else if *op == numeric::Op::Power {
                         "f64".into()
                     } else {
                         "any".into()
                     }
                 } else {
-                    numeric::result_type(*op, &left, &right)
-                        .map_err(|message| {
-                            self.error(format!(
-                                "operator '{}' with {left} and {right}: {message}",
-                                op.symbol()
-                            ))
-                        })?
-                        .into()
+                    let result = numeric::result_type(*op, &left, &right).map_err(|message| {
+                        self.error(format!(
+                            "operator '{}' with {left} and {right}: {message}",
+                            op.symbol()
+                        ))
+                    })?;
+                    if op.is_comparison() {
+                        "bool".into()
+                    } else {
+                        result.into()
+                    }
                 }
             }
             Expression::Variable(variable) => variables

@@ -3403,6 +3403,117 @@ end
 }
 
 #[test]
+fn numeric_inequalities_support_precedence_types_and_nan() {
+    let dir = TestDir::new();
+    let source = dir.path("numeric_comparisons.bls");
+    fs::write(
+        &source,
+        r#"def main()
+  println(1 < 2)
+  println(2 < 2)
+  println(2 <= 2)
+  println(3 <= 2)
+  println(3 > 2)
+  println(2 > 2)
+  println(2 >= 2)
+  println(1 >= 2)
+  println(1 != 2)
+  println(2 != 2)
+  println(1 + 2 * 3 > 6)
+  println(-128i8 < 127i16)
+  println(255u8 <= 255i16)
+  println(18446744073709551615u64 > 9223372036854775808u64)
+  println(1.5f32 < 2i64)
+  println(2f32 >= 2f64)
+  println(16777217i32 > 16777216f32)
+  println(-0.0 >= 0.0)
+  var infinity = 1e308 * 1e308
+  var nan = infinity - infinity
+  println(infinity > 1e308)
+  println(nan < 0)
+  println(nan <= 0)
+  println(nan > 0)
+  println(nan >= 0)
+  println(nan != nan)
+  println(compare(2, 1))
+  println(left() < right())
+  if 3 >= 2
+    println('yes')
+  end
+  value: bool = compare(1, 2)
+  println(value)
+  values: array<array<i8>> = array<array<i8>>.new()
+  println(values.length())
+  values2 = array<element_type(1 > 0)>.new()
+  println(values2.length())
+end
+def compare(a, b) -> bool
+  a > b
+end
+def left()
+  println('left')
+  1
+end
+def right()
+  println('right')
+  2
+end
+def element_type(condition) -> type
+  i8
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("numeric_comparisons")),
+        b"true\nfalse\ntrue\nfalse\ntrue\nfalse\ntrue\nfalse\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\nfalse\nfalse\nfalse\nfalse\ntrue\ntrue\nleft\nright\ntrue\nyes\nfalse\n0\n0\n"
+    );
+}
+
+#[test]
+fn numeric_inequalities_reject_invalid_operands() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_comparisons.bls");
+    for expression in [
+        "'a' < 'b'",
+        "true != false",
+        "1i8 < 1u8",
+        "1i64 >= 1u64",
+        "1 < 2 < 3",
+        "1 < false",
+    ] {
+        fs::write(
+            &source,
+            format!("def compare(a)\n a < 1\nend\ndef main()\n println({expression})\nend\n"),
+        )
+        .unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "accepted {expression}");
+    }
+    for (expression, error) in [
+        ("compare('bad', 1)", "numeric"),
+        ("compare(1u8, 1i8)", "signed operand"),
+    ] {
+        fs::write(
+            &source,
+            format!("def compare(a, b)\n a < b\nend\ndef main()\n println({expression})\nend\n"),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("invalid_comparisons"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "accepted {expression}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(error),
+            "{expression}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn arithmetic_rejects_invalid_known_types() {
     let dir = TestDir::new();
     let source = dir.path("arithmetic_static_errors.bls");

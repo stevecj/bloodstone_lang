@@ -4608,7 +4608,7 @@ impl<'a> Parser<'a> {
         self.skip_space();
         let mut arguments = Vec::new();
         while self.peek() != Some('>') {
-            arguments.push(self.expression()?);
+            arguments.push(self.additive()?);
             self.skip_space();
             if self.peek() != Some(',') {
                 break;
@@ -4622,6 +4622,33 @@ impl<'a> Parser<'a> {
     }
 
     fn expression(&mut self) -> Result<Expression, Error> {
+        let mut left = self.additive()?;
+        loop {
+            self.skip_expression_space();
+            let remaining = &self.source[self.offset..];
+            let (op, length) = if remaining.starts_with("<=") {
+                (numeric::Op::LessEqual, 2)
+            } else if remaining.starts_with(">=") {
+                (numeric::Op::GreaterEqual, 2)
+            } else if remaining.starts_with("!=") {
+                (numeric::Op::NotEqual, 2)
+            } else if remaining.starts_with('<') && !remaining.starts_with("<-") {
+                (numeric::Op::Less, 1)
+            } else if remaining.starts_with('>') {
+                (numeric::Op::Greater, 1)
+            } else {
+                return Ok(left);
+            };
+            for _ in 0..length {
+                self.advance();
+            }
+            self.skip_space();
+            let right = self.additive()?;
+            left = Expression::Binary(op, Box::new(left), Box::new(right));
+        }
+    }
+
+    fn additive(&mut self) -> Result<Expression, Error> {
         let mut left = self.multiplicative()?;
         loop {
             self.skip_expression_space();

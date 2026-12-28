@@ -1360,6 +1360,24 @@ fn _bloodstone_binary(
         numeric::result_type(op, left.type_name(), right.type_name()).unwrap_or_else(|message| {
             _bloodstone_math_error(&format!("operator '{}': {message}", op.symbol()))
         });
+    if op.is_comparison() {
+        let ordering = if ty == "f32" {
+            _bloodstone_float32(&left).partial_cmp(&_bloodstone_float32(&right))
+        } else if ty == "f64" {
+            _bloodstone_float64(&left).partial_cmp(&_bloodstone_float64(&right))
+        } else {
+            _bloodstone_integer(&left).partial_cmp(&_bloodstone_integer(&right))
+        };
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        return BloodstoneValue::Bool(match op {
+            Op::Less => ordering == Some(Less),
+            Op::LessEqual => matches!(ordering, Some(Less | Equal)),
+            Op::Greater => ordering == Some(Greater),
+            Op::GreaterEqual => matches!(ordering, Some(Greater | Equal)),
+            Op::NotEqual => ordering != Some(Equal),
+            _ => unreachable!(),
+        });
+    }
     if op == Op::Power {
         let a = _bloodstone_float64(&left);
         let b = _bloodstone_float64(&right);

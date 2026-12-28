@@ -135,6 +135,12 @@ println(-7 % 3)       # 2
 println(2 ** -2)      # 0.25
 ```
 
+Numeric inequalities `<`, `<=`, `>`, `>=`, and `!=` return `bool`.
+They have lower precedence than arithmetic and use the same operand type
+rules. When comparing an integer with a float, the integer is converted to
+that float type and may round. Comparisons with NaN are false except for
+`!=`, which is true. Chained comparisons are not supported.
+
 `bool` literals are `true` and `false`. They can be printed, assigned,
 rebound, and used as class member defaults.
 

@@ -15,6 +15,11 @@ pub(crate) enum Op {
     FloorDivide,
     Modulo,
     Power,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    NotEqual,
 }
 
 impl Op {
@@ -27,7 +32,19 @@ impl Op {
             Self::FloorDivide => "//",
             Self::Modulo => "%",
             Self::Power => "**",
+            Self::Less => "<",
+            Self::LessEqual => "<=",
+            Self::Greater => ">",
+            Self::GreaterEqual => ">=",
+            Self::NotEqual => "!=",
         }
+    }
+
+    pub(crate) fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Less | Self::LessEqual | Self::Greater | Self::GreaterEqual | Self::NotEqual
+        )
     }
 }
 
