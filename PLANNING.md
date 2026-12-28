@@ -122,7 +122,8 @@ it has an order, including in range bounds and membership queries.
 Ordinary numeric comparisons retain their existing IEEE behavior. Define
 which operations require total ordering, how orderability is expressed for
 user types, and how signed zero and infinities behave. Bloodstone currently
-reports runtime errors; exception handling is planned for later.
+reports runtime errors; see the README for the current scope of exception
+handling.
 
 Consider Ruby-like range literals: `a..b` includes both endpoints and
 `a...b` excludes the upper endpoint. The literal's resulting type,
@@ -135,6 +136,16 @@ be tight, and how inclusivity interacts with progressions. Iteration
 protocols, finite and endless indexing and length, membership semantics,
 type parameters and static property types, mutable endpoints, equality,
 and the behavior of user-defined stepping operations remain open.
+
+## Exceptions
+
+Exception handling is implemented; see the README for the current behavior.
+Once warnings are implemented, warn when a dynamically evaluated value
+supplied to `catch` is not a `standard_exception` type, whether supplied
+directly or as an array element. Also warn when converting a standard
+exception's message fails and the fallback text is used.
+
+Consider a `signal` subclass of `exception` for operating-system signals.
 
 ## String interpolation and deferred rendering
 

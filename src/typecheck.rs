@@ -65,6 +65,14 @@ fn primitive_key_type(name: &str) -> bool {
     )
 }
 
+fn builtin_exception_parent(name: &str) -> Option<&'static str> {
+    match name {
+        "standard_exception" => Some("exception"),
+        "error" => Some("standard_exception"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Signature {
     parameters: Vec<(ParameterSpec, String)>,
@@ -208,6 +216,9 @@ impl Checker {
                 | "f32"
                 | "f64"
                 | "progression"
+                | "exception"
+                | "standard_exception"
+                | "error"
                 | "class"
                 | "func"
                 | "type"
@@ -274,9 +285,60 @@ impl Checker {
             current = self
                 .classes
                 .get(name)
-                .and_then(|info| info.parent.as_deref());
+                .and_then(|info| info.parent.as_deref())
+                .or_else(|| builtin_exception_parent(name));
         }
         false
+    }
+
+    fn validate_catch_selector(
+        &self,
+        selector: &Expression,
+        catches_any: bool,
+    ) -> Result<(), Error> {
+        match selector {
+            Expression::Array(values) => {
+                for value in values {
+                    self.validate_catch_selector(value, catches_any)?;
+                }
+            }
+            Expression::NamedValue(name) if self.classes.contains_key(name) => {
+                let expected = if catches_any {
+                    "exception"
+                } else {
+                    "standard_exception"
+                };
+                if !self.is_subclass(name, expected) {
+                    return Err(self.error(format!(
+                        "catch type '{name}' is not a subtype of '{expected}'"
+                    )));
+                }
+            }
+            Expression::TypeValue(name)
+                if matches!(name.as_str(), "exception" | "standard_exception" | "error") =>
+            {
+                let expected = if catches_any {
+                    "exception"
+                } else {
+                    "standard_exception"
+                };
+                if !self.is_subclass(name, expected) {
+                    return Err(self.error(format!(
+                        "catch type '{name}' is not a subtype of '{expected}'"
+                    )));
+                }
+            }
+            Expression::TypeValue(name) => {
+                return Err(self.error(format!("catch selector '{name}' is not an exception type")));
+            }
+            Expression::NamedValue(name)
+                if self.functions.contains_key(name) || self.mixins.contains(name) =>
+            {
+                return Err(self.error(format!("catch selector '{name}' is not an exception type")));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn varying_method(&self, class: &str, name: &str, class_side: bool) -> bool {
@@ -745,10 +807,43 @@ impl Checker {
                                 .cloned()
                                 .or_else(|| info.methods.contains_key(name).then(|| "func".into()))
                         })
+                        .or_else(|| {
+                            (matches!(receiver.as_str(), "standard_exception" | "error")
+                                && name == "message")
+                                .then(|| "any".into())
+                        })
                         .unwrap_or_else(|| "any".into())
                 }
             }
             Expression::Method(receiver, name, arguments) => {
+                if name == "new" {
+                    if let Expression::TypeValue(ty) = receiver.as_ref() {
+                        if matches!(ty.as_str(), "exception" | "standard_exception" | "error") {
+                            let parameters = if ty == "exception" {
+                                Vec::new()
+                            } else {
+                                vec![(
+                                    ParameterSpec {
+                                        name: "message".into(),
+                                        default: None,
+                                        keyword_only: false,
+                                        variadic: false,
+                                        mutable: false,
+                                        callback: false,
+                                        id: usize::MAX,
+                                    },
+                                    "any".into(),
+                                )]
+                            };
+                            let signature = Signature {
+                                parameters,
+                                result: ty.clone(),
+                            };
+                            self.arguments(arguments, &signature, variables, class)?;
+                            return Ok(ty.clone());
+                        }
+                    }
+                }
                 if matches!(receiver.as_ref(), Expression::TypeValue(ty) if ty == "progression")
                     && name == "new"
                 {
@@ -1190,6 +1285,60 @@ impl Checker {
                     self.body(else_body, variables, class, return_type, is_last)?;
                     continue;
                 }
+                Statement::Try {
+                    body,
+                    catches,
+                    else_body,
+                    finally_body,
+                } => {
+                    let position = self.position.get();
+                    self.body(body, variables, class, return_type, false)?;
+                    for clause in catches {
+                        self.position.set(position);
+                        self.validate_catch_selector(&clause.selector, clause.catches_any)?;
+                        let selector_type = self.expression(&clause.selector, variables, class)?;
+                        if selector_type != "any"
+                            && selector_type != "type"
+                            && selector_type != "class"
+                            && !matches!(
+                                selector_type.as_str(),
+                                "array<class>" | "array<type>" | "array<any>"
+                            )
+                        {
+                            return Err(self.error(format!(
+                                "catch selector must be an exception type or array of types, got {selector_type}"
+                            )));
+                        }
+                        if let Some(variable) = clause.variable {
+                            variables.insert(
+                                variable.id,
+                                if clause.catches_any {
+                                    "any".into()
+                                } else {
+                                    "standard_exception".into()
+                                },
+                            );
+                        }
+                        self.body(&mut clause.body, variables, class, return_type, false)?;
+                        if let Some(variable) = clause.variable {
+                            variables.remove(&variable.id);
+                        }
+                    }
+                    self.position.set(position);
+                    self.body(else_body, variables, class, return_type, false)?;
+                    self.position.set(position);
+                    self.body(finally_body, variables, class, return_type, false)?;
+                    "any".into()
+                }
+                Statement::Raise(value) => {
+                    let actual = self.expression(value, variables, class)?;
+                    if actual != "any" && !self.is_subclass(&actual, "exception") {
+                        return Err(
+                            self.error(format!("raise requires an exception, got {actual}"))
+                        );
+                    }
+                    continue;
+                }
                 Statement::Function { .. } | Statement::Class(_) | Statement::Mixin(_) => continue,
             };
             if is_last {
@@ -1229,6 +1378,17 @@ fn class_info(
             hierarchy_methods: HashMap::new(),
         });
     info.parent = class.parent.clone();
+    let mut parent = class.parent.as_deref();
+    while let Some(name) = parent {
+        if matches!(name, "standard_exception" | "error") {
+            info.fields.insert("message".into(), "any".into());
+            break;
+        }
+        parent = definitions
+            .get(name)
+            .and_then(|parent| parent.parent.as_deref())
+            .or_else(|| builtin_exception_parent(name));
+    }
     let mut seen = HashSet::new();
     info.mixins.extend(
         super::basic::included_mixins(mixins, &class.includes, &mut seen)
@@ -1428,6 +1588,23 @@ fn collect_positions(
                     collect_positions(body, positions, output);
                 }
                 collect_positions(else_body, positions, output);
+            }
+            Statement::Try {
+                body,
+                catches,
+                else_body,
+                finally_body,
+            } => {
+                collect_positions(body, positions, output);
+                for clause in catches {
+                    collect_expression_positions(&clause.selector, positions, output);
+                    collect_positions(&clause.body, positions, output);
+                }
+                collect_positions(else_body, positions, output);
+                collect_positions(finally_body, positions, output);
+            }
+            Statement::Raise(value) => {
+                collect_expression_positions(value, positions, output);
             }
             _ => {}
         }

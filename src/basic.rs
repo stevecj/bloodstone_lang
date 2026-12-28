@@ -79,6 +79,87 @@ fn _bloodstone_implicit_type_value(context: std::rc::Rc<BloodstoneContext>, owne
 }
 "#,
     );
+    output.push_str(
+        r#"fn _bloodstone_optional_exception_message(arguments: &[BloodstoneValue]) -> BloodstoneValue {
+    arguments.iter().find_map(|argument| match argument {
+        BloodstoneValue::Keyword("message", value) => Some((**value).clone()),
+        BloodstoneValue::Keyword(..) => None,
+        value => Some(value.clone()),
+    }).unwrap_or(BloodstoneValue::Null)
+}
+fn _bloodstone_standard_exception_message(arguments: &[BloodstoneValue]) -> BloodstoneValue {
+    let message = _bloodstone_optional_exception_message(arguments);
+    if arguments.len() != 1 {
+        _bloodstone_arity("new", 1, arguments.len());
+    }
+    if let Some(BloodstoneValue::Keyword(name, _)) = arguments.first() {
+        if *name != "message" {
+            eprintln!("bloodstone: standard_exception.new: unknown keyword '{name}'");
+            std::process::exit(1);
+        }
+    }
+    message
+}
+fn _bloodstone_new_exception(name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    let mut fields = std::collections::HashMap::new();
+    if matches!(name, "standard_exception" | "error") {
+        let message = _bloodstone_standard_exception_message(&arguments);
+        fields.insert("message", BloodstoneField {
+            mutable: false,
+            value: message,
+            type_name: None,
+        });
+    } else {
+        _bloodstone_arity("new", 0, arguments.len());
+    }
+    BloodstoneValue::Object(std::rc::Rc::new(std::cell::RefCell::new(BloodstoneObject {
+        class: match name {
+            "exception" => "exception",
+            "standard_exception" => "standard_exception",
+            "error" => "error",
+            _ => unreachable!("only built-in exception types use this constructor"),
+        },
+        fields,
+    })))
+}
+fn _bloodstone_try_exception_message(value: BloodstoneValue) -> Option<String> {
+    match value {
+        value @ BloodstoneValue::Object(_) => {
+            match _bloodstone_invoke(value, "$str", Vec::new()) {
+                BloodstoneValue::String(text) => Some(text),
+                _ => None,
+            }
+        }
+        value => Some(value.text()),
+    }
+}
+fn _bloodstone_exception_string(value: BloodstoneValue) -> String {
+    let BloodstoneValue::Object(object) = value else {
+        unreachable!("standard exceptions are objects")
+    };
+    let (class, message) = {
+        let object = object.borrow();
+        (
+            object.class,
+            object.fields.get("message").map(|field| field.value.clone())
+                .unwrap_or(BloodstoneValue::Null),
+        )
+    };
+    let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        _bloodstone_try_exception_message(message)
+    }));
+    let message = match converted {
+        Ok(Some(message)) => message,
+        Ok(None) => "exception message object could not be converted".into(),
+        Err(payload) if _bloodstone_take_raised(&*payload).is_some() => {
+            "exception message object could not be converted".into()
+        }
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
+    format!("{class}: {message}")
+}
+"#,
+    );
     emit_dispatch(&mut output, &statements, &classes, &mixins);
     for statement in &statements {
         match statement {
@@ -170,14 +251,30 @@ fn _bloodstone_implicit_type_value(context: std::rc::Rc<BloodstoneContext>, owne
             _ => {}
         }
     }
-    output.push_str("fn main() {\n");
+    output.push_str("fn main() {\n    let _bloodstone_panic_hook = std::panic::take_hook();\n    std::panic::set_hook(Box::new(move |info| {\n        if !info.payload().is::<BloodstonePanic>() {\n            _bloodstone_panic_hook(info);\n        }\n    }));\n");
     if statements
         .iter()
         .any(|statement| matches!(statement, Statement::Class(_)))
     {
         output.push_str("    _bloodstone_init_class_fields();\n");
     }
-    output.push_str("    let _ = _bloodstone_function_main(_bloodstone_empty_context());\n");
+    output.push_str(
+        r#"    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        _bloodstone_function_main(_bloodstone_empty_context())
+    }));
+    if let Err(payload) = outcome {
+        if let Some(exception) = _bloodstone_take_raised(&*payload) {
+            eprintln!("bloodstone: uncaught exception: {}", exception.text());
+            std::process::exit(1);
+        }
+        if _bloodstone_take_returned(&*payload).is_some() {
+            eprintln!("bloodstone: uncaught return");
+            std::process::exit(1);
+        }
+        std::panic::resume_unwind(payload);
+    }
+"#,
+    );
     output.push_str("}\n");
     Ok(output)
 }
@@ -358,7 +455,7 @@ fn emit_function(
         output.push_str("    let _bloodstone_result = (|| -> BloodstoneValue {\n");
     }
     for (index, statement) in body.iter().enumerate() {
-        emit_statement(output, statement, index + 1 == body.len());
+        emit_statement(output, statement, index + 1 == body.len(), false);
     }
     if body.is_empty() {
         output.push_str("    BloodstoneValue::Null\n");
@@ -439,7 +536,12 @@ fn emit_closure(closure: &Closure) -> String {
         output.push_str("let _bloodstone_result = (|| -> BloodstoneValue {\n");
     }
     for (index, statement) in closure.body.iter().enumerate() {
-        emit_statement(&mut output, statement, index + 1 == closure.body.len());
+        emit_statement(
+            &mut output,
+            statement,
+            index + 1 == closure.body.len(),
+            false,
+        );
     }
     if closure.body.is_empty() {
         output.push_str("BloodstoneValue::Null\n");
@@ -555,6 +657,21 @@ pub(super) fn closure_bindings(body: &[Statement]) -> Vec<usize> {
                     }
                     statements(else_body, bindings);
                 }
+                Statement::Try {
+                    body,
+                    catches,
+                    else_body,
+                    finally_body,
+                } => {
+                    statements(body, bindings);
+                    for clause in catches {
+                        expression(&clause.selector, bindings);
+                        statements(&clause.body, bindings);
+                    }
+                    statements(else_body, bindings);
+                    statements(finally_body, bindings);
+                }
+                Statement::Raise(value) => expression(value, bindings),
                 _ => {}
             }
         }
@@ -602,6 +719,9 @@ fn is_builtin_type(name: &str) -> bool {
             | "f32"
             | "f64"
             | "progression"
+            | "exception"
+            | "standard_exception"
+            | "error"
             | "class"
             | "func"
             | "type"
@@ -610,6 +730,31 @@ fn is_builtin_type(name: &str) -> bool {
 
 fn is_builtin_collection_type(name: &str) -> bool {
     matches!(name, "array" | "map_fixed" | "map_fixed_mut" | "map_mut")
+}
+
+fn builtin_exception_parent(name: &str) -> Option<&'static str> {
+    match name {
+        "standard_exception" => Some("exception"),
+        "error" => Some("standard_exception"),
+        _ => None,
+    }
+}
+
+fn exception_base<'a>(classes: &HashMap<String, &'a Class>, name: &'a str) -> Option<&'a str> {
+    let mut current = name;
+    loop {
+        if matches!(current, "exception" | "standard_exception" | "error") {
+            return Some(current);
+        }
+        current = classes.get(current)?.parent.as_deref()?;
+    }
+}
+
+fn inherits_standard_exception(classes: &HashMap<String, &Class>, name: &str) -> bool {
+    matches!(
+        exception_base(classes, name),
+        Some("standard_exception" | "error")
+    )
 }
 
 fn class_chain<'a>(classes: &'a HashMap<String, &'a Class>, name: &str) -> Vec<&'a Class> {
@@ -843,7 +988,11 @@ fn resolve_class_fields(
     let class = classes
         .get(class_name)
         .expect("class definitions are known");
-    let mut fields = if let Some(parent) = &class.parent {
+    let mut fields = if let Some(parent) = class
+        .parent
+        .as_ref()
+        .filter(|parent| classes.contains_key(parent.as_str()))
+    {
         resolve_class_fields(parent, classes, mixins, class_side, cache)?
     } else {
         ResolvedFields::default()
@@ -949,8 +1098,10 @@ fn emit_constructor(
 ) {
     output.push_str(&format!("#[allow(dead_code, non_snake_case)]\nfn _bloodstone_construct_{}(arguments: Vec<BloodstoneValue>) -> BloodstoneValue {{\n", class.name));
     let chain = class_chain(classes, &class.name);
+    let inherits_standard = inherits_standard_exception(classes, &class.name);
+    let has_initializer = find_class_method(classes, mixins, &class.name, "init").is_some();
     let fields = chain.iter().rev().flat_map(|owner| &owner.fields);
-    if chain.iter().all(|owner| owner.fields.is_empty()) {
+    if chain.iter().all(|owner| owner.fields.is_empty()) && !inherits_standard {
         output.push_str("    let fields = std::collections::HashMap::new();\n");
     } else {
         output.push_str("    let mut fields = std::collections::HashMap::new();\n");
@@ -970,10 +1121,20 @@ fn emit_constructor(
             mutable = member.mutable,
         ));
     }
+    if inherits_standard {
+        let message = if has_initializer {
+            "_bloodstone_optional_exception_message(&arguments)"
+        } else {
+            "_bloodstone_standard_exception_message(&arguments)"
+        };
+        output.push_str(&format!(
+            "    fields.insert(\"message\", BloodstoneField {{ mutable: false, value: {message}, type_name: None }});\n"
+        ));
+    }
     output.push_str(&format!("    let instance = BloodstoneValue::Object(std::rc::Rc::new(std::cell::RefCell::new(BloodstoneObject {{ class: {:?}, fields }})));\n", class.name));
-    if find_class_method(classes, mixins, &class.name, "init").is_some() {
+    if has_initializer {
         output.push_str("    let _ = _bloodstone_invoke(instance.clone(), \"init\", arguments);\n");
-    } else {
+    } else if !inherits_standard {
         output.push_str("    _bloodstone_arity(\"new\", 0, arguments.len());\n");
     }
     output.push_str("    instance\n}\n");
@@ -1205,7 +1366,14 @@ fn emit_dispatch(
     mixins: &HashMap<String, &Mixin>,
 ) {
     emit_member_lookup(output, statements, classes, mixins);
-    output.push_str("fn _bloodstone_is_a(actual: &str, expected: &str) -> bool {\n    match (actual, expected) {\n");
+    output.push_str("fn _bloodstone_is_a(actual: &str, expected: &str) -> bool {\n    if actual == expected { return true; }\n    match (actual, expected) {\n");
+    for (name, parent) in [
+        ("standard_exception", "exception"),
+        ("error", "standard_exception"),
+        ("error", "exception"),
+    ] {
+        output.push_str(&format!("        ({name:?}, {parent:?}) => true,\n"));
+    }
     for (name, _) in statements.iter().filter_map(|statement| match statement {
         Statement::Class(class) => Some((class.name.as_str(), class)),
         _ => None,
@@ -1215,6 +1383,17 @@ fn emit_dispatch(
             output.push_str(&format!("        ({name:?}, {:?}) => true,\n", parent.name));
             for mixin in included_mixins(mixins, &parent.includes, &mut seen_mixins) {
                 output.push_str(&format!("        ({name:?}, {:?}) => true,\n", mixin.name));
+            }
+        }
+        let mut parent = classes[name].parent.as_deref();
+        while let Some(parent_name) = parent {
+            if matches!(parent_name, "exception" | "standard_exception" | "error") {
+                output.push_str(&format!("        ({name:?}, {parent_name:?}) => true,\n"));
+                parent = builtin_exception_parent(parent_name);
+            } else if let Some(parent_class) = classes.get(parent_name) {
+                parent = parent_class.parent.as_deref();
+            } else {
+                break;
             }
         }
     }
@@ -1336,6 +1515,9 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
     }
     output.push_str(r##"            (_, "$str" | "$repr") => {
                 _bloodstone_arity(name, 0, arguments.len());
+                if name == "$str" && _bloodstone_is_a(class, "standard_exception") {
+                    return BloodstoneValue::String(_bloodstone_exception_string(receiver.clone()));
+                }
                 return BloodstoneValue::String(format!("#<{}>", class));
             }
             _ => {
@@ -1947,7 +2129,83 @@ fn _bloodstone_implicit_class_call_value(receiver: BloodstoneValue, name: &str) 
     );
 }
 
-fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
+fn emit_block_body(body: &[Statement], inside_try: bool) -> String {
+    if body.is_empty() {
+        return "BloodstoneValue::Null".into();
+    }
+    let mut output = String::new();
+    for (index, statement) in body.iter().enumerate() {
+        emit_statement(&mut output, statement, index + 1 == body.len(), inside_try);
+    }
+    output
+}
+
+fn emit_try_expression(
+    body: &[Statement],
+    catches: &[CatchClause],
+    else_body: &[Statement],
+    finally_body: &[Statement],
+    inside_try: bool,
+) -> String {
+    let mut output = String::from("{\n    let _bloodstone_try_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n        let _bloodstone_try_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n");
+    output.push_str(&emit_block_body(body, true));
+    output.push_str(
+        "\n        }));\n        match _bloodstone_try_result {\n            Ok(value) => {\n",
+    );
+    if else_body.is_empty() {
+        output.push_str("                value\n");
+    } else {
+        output.push_str("                let _ = value;\n");
+        output.push_str(&emit_block_body(else_body, true));
+        output.push('\n');
+    }
+    output.push_str("            }\n            Err(_bloodstone_payload) => {\n                if let Some(_bloodstone_exception) = _bloodstone_take_raised(&*_bloodstone_payload) {\n");
+    for (index, clause) in catches.iter().enumerate() {
+        output.push_str(if index == 0 {
+            "                    if "
+        } else {
+            "                    else if "
+        });
+        output.push_str(&format!(
+            "_bloodstone_exception_matches(&_bloodstone_exception, &{}, {}) {{\n",
+            clause.selector.bloodstone_rust(),
+            clause.catches_any
+        ));
+        if let Some(variable) = clause.variable {
+            output.push_str(&format!(
+                "                        let _bloodstone_{} = _bloodstone_exception.clone();\n",
+                variable.id
+            ));
+        }
+        output.push_str(&emit_block_body(&clause.body, true));
+        output.push('\n');
+        output.push_str("                    }\n");
+    }
+    if catches.is_empty() {
+        output.push_str("                    _bloodstone_restore_raised(_bloodstone_exception);\n                    std::panic::resume_unwind(_bloodstone_payload)\n");
+    } else {
+        output.push_str("                    else {\n                        _bloodstone_restore_raised(_bloodstone_exception);\n                        std::panic::resume_unwind(_bloodstone_payload)\n                    }\n");
+    }
+    output.push_str("                } else {\n                    std::panic::resume_unwind(_bloodstone_payload)\n                }\n            }\n        }\n    }));\n");
+    output.push_str("    let _bloodstone_finally_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n");
+    output.push_str(&emit_block_body(finally_body, true));
+    output.push_str("\n    }));\n    match _bloodstone_finally_outcome {\n        Ok(_) => match _bloodstone_try_outcome {\n            Ok(value) => value,\n            Err(_bloodstone_payload) => {\n                if let Some(_bloodstone_returned) = _bloodstone_take_returned(&*_bloodstone_payload) {\n");
+    if inside_try {
+        output.push_str("                    _bloodstone_return(_bloodstone_returned)\n");
+    } else {
+        output.push_str("                    return _bloodstone_returned;\n");
+    }
+    output.push_str("                }\n                std::panic::resume_unwind(_bloodstone_payload)\n            }\n        },\n        Err(_bloodstone_payload) => {\n            if let Some(_bloodstone_returned) = _bloodstone_take_returned(&*_bloodstone_payload) {\n");
+    if inside_try {
+        output.push_str("                _bloodstone_return(_bloodstone_returned)\n");
+    } else {
+        output.push_str("                return _bloodstone_returned;\n");
+    }
+    output.push_str("            }\n            std::panic::resume_unwind(_bloodstone_payload)\n        }\n    }\n}");
+    output
+}
+
+fn emit_statement(output: &mut String, statement: &Statement, is_last: bool, inside_try: bool) {
     match statement {
         Statement::Assign {
             variable,
@@ -2007,6 +2265,13 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
                 output.push_str(&format!("    let _ = {};\n", value.rust()));
             }
         }
+        Statement::Return(value) if inside_try => {
+            let value = value
+                .as_ref()
+                .map(Expression::bloodstone_rust)
+                .unwrap_or_else(|| "BloodstoneValue::Null".into());
+            output.push_str(&format!("    _bloodstone_return({value});\n"));
+        }
         Statement::Return(value) => match value {
             Some(value) => output.push_str(&format!("    return {};\n", value.bloodstone_rust())),
             None => output.push_str("    return BloodstoneValue::Null;\n"),
@@ -2057,7 +2322,12 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
                 } else {
                     let mut emitted = String::new();
                     for (index, statement) in body.iter().enumerate() {
-                        emit_statement(&mut emitted, statement, index + 1 == body.len());
+                        emit_statement(
+                            &mut emitted,
+                            statement,
+                            index + 1 == body.len(),
+                            inside_try,
+                        );
                     }
                     branch.push_str(&emitted);
                 }
@@ -2077,6 +2347,29 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool) {
                 output.push_str(&format!("    {expression}\n"));
             } else {
                 output.push_str(&format!("    let _ = {expression};\n"));
+            }
+        }
+        Statement::Try {
+            body,
+            catches,
+            else_body,
+            finally_body,
+        } => {
+            let expression =
+                emit_try_expression(body, catches, else_body, finally_body, inside_try);
+            if is_last {
+                output.push_str(&format!("    {expression}\n"));
+            } else {
+                output.push_str(&format!("    let _ = {expression};\n"));
+            }
+        }
+        Statement::Raise(value) => {
+            output.push_str(&format!(
+                "    _bloodstone_raise({});\n",
+                value.bloodstone_rust()
+            ));
+            if is_last {
+                output.push_str("    BloodstoneValue::Null\n");
             }
         }
         Statement::Function { .. } | Statement::Class(_) | Statement::Mixin(_) => {
@@ -2146,6 +2439,21 @@ pub(crate) enum Statement {
         elifs: Vec<(Expression, Vec<Statement>)>,
         else_body: Vec<Statement>,
     },
+    Try {
+        body: Vec<Statement>,
+        catches: Vec<CatchClause>,
+        else_body: Vec<Statement>,
+        finally_body: Vec<Statement>,
+    },
+    Raise(Expression),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CatchClause {
+    pub(crate) selector: Expression,
+    pub(crate) catches_any: bool,
+    pub(crate) variable: Option<Variable>,
+    pub(crate) body: Vec<Statement>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2222,6 +2530,14 @@ pub(crate) struct Member {
 enum ConditionalDelimiter {
     Elif,
     Else,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TryDelimiter {
+    Catch(bool),
+    Else,
+    Finally,
     End,
 }
 
@@ -2703,6 +3019,12 @@ fn invalid_member_name(name: &str) -> bool {
             | "if"
             | "elif"
             | "else"
+            | "try"
+            | "catch"
+            | "catch_excep"
+            | "finally"
+            | "raise"
+            | "as"
     )
 }
 
@@ -2885,7 +3207,12 @@ impl<'a> Parser<'a> {
             let class_definitions: Vec<&Class> = classes.values().copied().collect();
             for class in &class_definitions {
                 if let Some(parent) = &class.parent {
-                    if is_builtin_type(parent) {
+                    if is_builtin_type(parent)
+                        && !matches!(
+                            parent.as_str(),
+                            "exception" | "standard_exception" | "error"
+                        )
+                    {
                         return Err(Error {
                             line: class.position.0,
                             column: class.position.1,
@@ -2895,7 +3222,12 @@ impl<'a> Parser<'a> {
                             ),
                         });
                     }
-                    if !classes.contains_key(parent) {
+                    if !classes.contains_key(parent)
+                        && !matches!(
+                            parent.as_str(),
+                            "exception" | "standard_exception" | "error"
+                        )
+                    {
                         return Err(Error {
                             line: class.position.0,
                             column: class.position.1,
@@ -3033,6 +3365,7 @@ impl<'a> Parser<'a> {
                 .expect("method belongs to a class");
             if find_class_field(&classes, &definition.name, name).is_none()
                 && find_class_method(&classes, &mixins, &definition.name, name).is_none()
+                && !(name == "message" && inherits_standard_exception(&classes, &definition.name))
             {
                 return Err(Error {
                     line: *line,
@@ -3080,6 +3413,7 @@ impl<'a> Parser<'a> {
                     || find_class_method(&classes, &mixins, class, name).is_some()
             };
             if !member
+                && !(name == "message" && inherits_standard_exception(&classes, class))
                 && name != "println"
                 && !self.functions.contains_key(name)
                 && !classes.contains_key(name.as_str())
@@ -3256,11 +3590,25 @@ impl<'a> Parser<'a> {
                 .and_then(|entry| match entry.method {
                     Statement::Function {
                         parameter_specs, ..
-                    } => Some(parameter_specs.as_slice()),
+                    } => Some(parameter_specs.clone()),
                     _ => None,
                 })
-                .unwrap_or(&[]);
-            check_call(specs, names, &format!("class '{name}'"), "constructor ").map_err(
+                .unwrap_or_else(|| {
+                    if inherits_standard_exception(&classes, &class.name) {
+                        vec![ParameterSpec {
+                            name: "message".into(),
+                            default: None,
+                            keyword_only: false,
+                            variadic: false,
+                            mutable: false,
+                            callback: false,
+                            id: usize::MAX,
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                });
+            check_call(&specs, names, &format!("class '{name}'"), "constructor ").map_err(
                 |message| Error {
                     line: *line,
                     column: *column,
@@ -3474,6 +3822,148 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn try_block(&mut self) -> Result<(Vec<Statement>, TryDelimiter), Error> {
+        let mut statements = Vec::new();
+        loop {
+            self.skip_space();
+            while self.peek() == Some(';') {
+                self.advance();
+                self.skip_space();
+            }
+            if self.at_keyword("catch_excep") {
+                return Ok((statements, TryDelimiter::Catch(true)));
+            }
+            if self.at_keyword("catch") {
+                return Ok((statements, TryDelimiter::Catch(false)));
+            }
+            if self.at_keyword("else") {
+                return Ok((statements, TryDelimiter::Else));
+            }
+            if self.at_keyword("finally") {
+                return Ok((statements, TryDelimiter::Finally));
+            }
+            if self.at_keyword("end") {
+                return Ok((statements, TryDelimiter::End));
+            }
+            if self.peek().is_none() {
+                return Err(self.error("expected 'end' to close try statement"));
+            }
+            statements.push(self.statement()?);
+            self.skip_inline_space();
+            if !matches!(self.peek(), None | Some('\n' | ';')) {
+                return Err(self.error("expected a newline or ';' after the statement"));
+            }
+        }
+    }
+
+    fn try_statement(&mut self) -> Result<Statement, Error> {
+        self.conditional_separator()?;
+        let (body, mut delimiter) = self.try_block()?;
+        let mut catches = Vec::new();
+        let mut else_body = Vec::new();
+        let mut finally_body = Vec::new();
+        let mut has_finally = false;
+
+        while let TryDelimiter::Catch(catches_any) = delimiter {
+            let keyword_len = if catches_any { 11 } else { 5 };
+            for _ in 0..keyword_len {
+                self.advance();
+            }
+            self.skip_inline_space();
+            let selector = self.postfix()?;
+            self.skip_inline_space();
+            let variable = if self.at_keyword("as") {
+                self.advance();
+                self.advance();
+                self.skip_inline_space();
+                let name = self.identifier()?.to_owned();
+                if matches!(
+                    name.as_str(),
+                    "null" | "self" | "super" | "true" | "false" | "var"
+                ) {
+                    return Err(self.error(format!("cannot declare catch variable '{name}'")));
+                }
+                let variable = Variable {
+                    id: self.next_variable_id,
+                    value_type: ValueType::Dynamic,
+                    mutable: false,
+                };
+                self.next_variable_id += 1;
+                let previous_variable = self.variables.insert(name.clone(), variable);
+                let was_mutable = self.mutable_variables.remove(&name);
+                self.conditional_separator()?;
+                let (catch_body, next_delimiter) = self.try_block()?;
+                catches.push(CatchClause {
+                    selector,
+                    catches_any,
+                    variable: Some(variable),
+                    body: catch_body,
+                });
+                if let Some(previous) = previous_variable {
+                    self.variables.insert(name.clone(), previous);
+                } else {
+                    self.variables.remove(&name);
+                }
+                if was_mutable {
+                    self.mutable_variables.insert(name);
+                }
+                delimiter = next_delimiter;
+                continue;
+            } else {
+                self.conditional_separator()?;
+                None
+            };
+            let (catch_body, next_delimiter) = self.try_block()?;
+            catches.push(CatchClause {
+                selector,
+                catches_any,
+                variable,
+                body: catch_body,
+            });
+            delimiter = next_delimiter;
+        }
+
+        if matches!(delimiter, TryDelimiter::Else) {
+            if catches.is_empty() {
+                return Err(self.error("'else' requires at least one catch clause"));
+            }
+            for _ in 0..4 {
+                self.advance();
+            }
+            self.conditional_separator()?;
+            let (body, next_delimiter) = self.try_block()?;
+            else_body = body;
+            delimiter = next_delimiter;
+        }
+
+        if matches!(delimiter, TryDelimiter::Finally) {
+            has_finally = true;
+            for _ in 0..7 {
+                self.advance();
+            }
+            self.conditional_separator()?;
+            let (body, next_delimiter) = self.try_block()?;
+            finally_body = body;
+            delimiter = next_delimiter;
+        }
+
+        if !matches!(delimiter, TryDelimiter::End) {
+            return Err(self.error("expected 'end' to close try statement"));
+        }
+        if catches.is_empty() && !has_finally {
+            return Err(self.error("try statement requires a catch or finally clause"));
+        }
+        for _ in 0..3 {
+            self.advance();
+        }
+        Ok(Statement::Try {
+            body,
+            catches,
+            else_body,
+            finally_body,
+        })
+    }
+
     fn statement(&mut self) -> Result<Statement, Error> {
         self.statement_positions.push((self.line, self.column));
         if !self.in_function
@@ -3490,6 +3980,19 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
             return self.conditional();
+        }
+        if self.at_keyword("try") {
+            for _ in 0..3 {
+                self.advance();
+            }
+            return self.try_statement();
+        }
+        if self.at_keyword("raise") {
+            for _ in 0..5 {
+                self.advance();
+            }
+            self.skip_inline_space();
+            return Ok(Statement::Raise(self.expression()?));
         }
         if self.at_keyword("class") {
             if self.in_function {

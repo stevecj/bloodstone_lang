@@ -28,6 +28,116 @@ enum BloodstoneValue {
     Super(std::rc::Rc<BloodstoneContext>),
 }
 
+#[allow(dead_code)]
+enum BloodstonePanic {
+    Raised,
+    Returned,
+}
+
+#[derive(Default)]
+struct BloodstonePending {
+    raised: Option<BloodstoneValue>,
+    returned: Option<BloodstoneValue>,
+}
+
+std::thread_local! {
+    static BLOODSTONE_PENDING: std::cell::RefCell<BloodstonePending> =
+        std::cell::RefCell::new(BloodstonePending::default());
+}
+
+fn _bloodstone_raise(value: BloodstoneValue) -> ! {
+    let BloodstoneValue::Object(object) = &value else {
+        eprintln!("bloodstone: raise requires an exception object");
+        std::process::exit(1);
+    };
+    if !_bloodstone_is_a(object.borrow().class, "exception") {
+        eprintln!("bloodstone: raise requires an exception object");
+        std::process::exit(1);
+    }
+    BLOODSTONE_PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        pending.returned = None;
+        pending.raised = Some(value);
+    });
+    std::panic::panic_any(BloodstonePanic::Raised)
+}
+
+fn _bloodstone_return(value: BloodstoneValue) -> ! {
+    BLOODSTONE_PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        pending.raised = None;
+        pending.returned = Some(value);
+    });
+    std::panic::panic_any(BloodstonePanic::Returned)
+}
+
+fn _bloodstone_take_raised(payload: &(dyn std::any::Any + Send)) -> Option<BloodstoneValue> {
+    if !matches!(payload.downcast_ref::<BloodstonePanic>(), Some(BloodstonePanic::Raised)) {
+        return None;
+    }
+    BLOODSTONE_PENDING.with(|pending| pending.borrow_mut().raised.take())
+}
+
+fn _bloodstone_take_returned(payload: &(dyn std::any::Any + Send)) -> Option<BloodstoneValue> {
+    if !matches!(
+        payload.downcast_ref::<BloodstonePanic>(),
+        Some(BloodstonePanic::Returned)
+    ) {
+        return None;
+    }
+    BLOODSTONE_PENDING.with(|pending| pending.borrow_mut().returned.take())
+}
+
+fn _bloodstone_restore_raised(value: BloodstoneValue) {
+    BLOODSTONE_PENDING.with(|pending| pending.borrow_mut().raised = Some(value));
+}
+
+fn _bloodstone_selector_type(value: &BloodstoneValue, catches_any: bool) -> &str {
+    let name = match value {
+        BloodstoneValue::ClassRef(name) => *name,
+        BloodstoneValue::Type(name) => name.as_str(),
+        _ => {
+            eprintln!("bloodstone: catch selector must be an exception type");
+            std::process::exit(1);
+        }
+    };
+    let expected = if catches_any {
+        "exception"
+    } else {
+        "standard_exception"
+    };
+    if !_bloodstone_is_a(name, expected) {
+        eprintln!("bloodstone: catch type '{name}' is not a subtype of '{expected}'");
+        std::process::exit(1);
+    }
+    name
+}
+
+fn _bloodstone_exception_matches(
+    exception: &BloodstoneValue,
+    selector: &BloodstoneValue,
+    catches_any: bool,
+) -> bool {
+    let BloodstoneValue::Object(exception) = exception else {
+        return false;
+    };
+    let actual = exception.borrow().class;
+    match selector {
+        BloodstoneValue::Array(types) => {
+            let mut matches = false;
+            for ty in types.clone().into_values() {
+                let expected = _bloodstone_selector_type(&ty, catches_any);
+                matches |= _bloodstone_is_a(actual, expected);
+            }
+            matches
+        }
+        value => _bloodstone_is_a(
+            actual,
+            _bloodstone_selector_type(value, catches_any),
+        ),
+    }
+}
+
 #[derive(Clone)]
 struct BloodstoneProgression {
     start: BloodstoneValue,
@@ -751,6 +861,9 @@ fn _bloodstone_parameterized_type(name: &str, arguments: Vec<BloodstoneValue>) -
 }
 
 fn _bloodstone_new_collection(ty: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
+    if matches!(ty, "exception" | "standard_exception" | "error") {
+        return _bloodstone_new_exception(ty, arguments);
+    }
     #[cfg(bloodstone_timestamp)]
     if ty == "std::time::timestamp" {
         return _bloodstone_new_timestamp(arguments);

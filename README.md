@@ -486,6 +486,44 @@ overriding its default. Apart from `$b` and the forms described above,
 identifiers beginning with `$` are reserved. There is currently no public
 constructor for contexts.
 
+### Exceptions
+
+`exception` has no constructor arguments or instance members.
+`standard_exception` subclasses it and takes one `message` argument of type
+`any`; `error` subclasses `standard_exception`. Exception classes can be
+subclassed in Bloodstone. Standard exceptions stringify as
+`<class-name>: <message>`. If a message cannot be converted to a string,
+the representation uses `exception message object could not be converted`.
+
+Use `raise` to throw an exception. A `catch` clause handles only
+`standard_exception` and its subclasses; `catch_excep` can handle any
+exception. Each clause takes a type or an array of types. Add `as name` to
+bind the caught object. A statically known invalid type in `catch` is a
+compile error; an invalid type selected dynamically is a runtime error.
+Exceptions outside the `standard_exception` hierarchy pass through `catch`.
+The optional `else` body runs when the `try` body completes without throwing,
+and `finally` runs on normal completion, exceptions, and returns.
+
+```ruby
+class ParseFailure < standard_exception
+end
+
+def main()
+  try
+    raise ParseFailure.new('invalid input')
+  catch [ParseFailure, error] as problem
+    println(problem)
+  else
+    println('success')
+  finally
+    println('finished')
+  end
+end
+```
+
+Runtime failures reported by the compiler's existing checks are not yet
+catchable; `raise` is currently the source of Bloodstone exceptions.
+
 Classes use `class` and `end`. Assignments in the class body declare
 immutable per-instance members and defaults. Prefix declarations with `var`
 to allow reassignment. Defaults must be string, numeric, boolean, or `null`
@@ -524,7 +562,8 @@ Classes can inherit from one programmer-defined class with
 `class Employee < Person`. Subclasses inherit fields, methods, and `init`;
 their methods override inherited methods, and method calls dispatch to the
 most-derived implementation. A subclass instance can be used where its
-parent type is expected. Built-in types cannot be inherited.
+parent type is expected. Built-in types cannot be inherited, except for the
+`exception`, `standard_exception`, and `error` hierarchy described above.
 
 Members are accessed directly as `instance.name` or
 `instance.name = value`; they must have been declared in the class body
