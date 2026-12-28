@@ -48,6 +48,29 @@ fn run_program(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn enclosed_comments_compile_and_run() {
+    let dir = TestDir::new();
+    let source = dir.path("comments.bls");
+    fs::write(
+        &source,
+        "def main()\n\
+         println(8 / 2) /# #/ not the end\n\
+         /# not nested\n\
+         #\\/\n\
+         this is not valid code\n\
+         #/  \r\n\
+         println('/# #/') # line comment\n\
+         println(1 + /# comment\n\
+         #/\n\
+         2)\n\
+         end\n",
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(run_program(&dir.path("comments")), b"4.0\n/# #/\n3\n");
+}
+
+#[test]
 fn timestamp_constructor_and_string_representation() {
     let dir = TestDir::new();
     let source = dir.path("timestamp.bls");

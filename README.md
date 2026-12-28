@@ -72,11 +72,28 @@ Libraries and multi-module builds are planned, not yet supported.
 Unless an example includes `def main`, it illustrates declarations or
 function-body fragments rather than a complete executable. Parentheses
 are required for function and method calls. Separate statements with
-newlines or semicolons. Whitespace and `#` comments are allowed between
+newlines or semicolons. Whitespace and comments are allowed between
 tokens, and strings may span multiple lines. Source files and string
 values must be valid UTF-8. As in Rust, source files use LF or CRLF line
 endings; CRLF is one line break. Source positions count Unicode scalar
 values rather than UTF-8 bytes.
+
+`#` starts a comment that continues to the end of the line. `/#` starts
+an enclosed comment, which can span multiple lines and ends at `#/` only
+when the rest of that line contains whitespace or is empty. Enclosed
+comments do not nest; an unterminated comment is an error. Comment markers
+inside strings are treated as string content. Write `#\/` to escape the
+slash and prevent a closing marker from ending an enclosed comment.
+
+```ruby
+println('hello') # a line comment
+/# An enclosed comment
+   can include #/ followed by more text.
+   /# A commented-out enclosed comment
+   #\/
+#/
+println('world')
+```
 
 Integer literals are decimal, optionally preceded by `-`. Single underscores
 between digits are ignored, as in `1_000`. An unsuffixed literal uses the

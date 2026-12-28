@@ -3125,34 +3125,66 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn skip_inline_space(&mut self) {
+    fn skip_enclosed_comment(&mut self) -> Result<(), Error> {
+        let (line, column) = (self.line, self.column);
+        self.advance();
+        self.advance();
+        loop {
+            let remaining = &self.source[self.offset..];
+            if let Some(after_close) = remaining.strip_prefix("#/") {
+                let trailing = after_close.split('\n').next().unwrap();
+                if trailing.chars().all(char::is_whitespace) {
+                    self.advance();
+                    self.advance();
+                    while !matches!(self.peek(), None | Some('\n')) {
+                        self.advance();
+                    }
+                    return Ok(());
+                }
+            }
+            if self.advance().is_none() {
+                return Err(Error {
+                    line,
+                    column,
+                    message: "unterminated enclosed comment".into(),
+                });
+            }
+        }
+    }
+
+    fn skip_inline_space(&mut self) -> Result<(), Error> {
         loop {
             match self.peek() {
                 Some(' ' | '\t' | '\r') => {
                     self.advance();
                 }
                 Some('#') => self.skip_comment(),
+                Some('/') if self.source[self.offset..].starts_with("/#") => {
+                    self.skip_enclosed_comment()?;
+                }
                 _ => break,
             }
         }
+        Ok(())
     }
 
-    fn skip_space(&mut self) {
+    fn skip_space(&mut self) -> Result<(), Error> {
         loop {
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             if self.peek() == Some('\n') {
                 self.advance();
             } else {
                 break;
             }
         }
+        Ok(())
     }
 
-    fn skip_expression_space(&mut self) {
+    fn skip_expression_space(&mut self) -> Result<(), Error> {
         if self.grouping_depth > 0 {
-            self.skip_space();
+            self.skip_space()
         } else {
-            self.skip_inline_space();
+            self.skip_inline_space()
         }
     }
 
@@ -3688,10 +3720,10 @@ impl<'a> Parser<'a> {
     fn block(&mut self, in_function: bool, braced: bool) -> Result<Vec<Statement>, Error> {
         let mut statements = Vec::new();
         loop {
-            self.skip_space();
+            self.skip_space()?;
             while self.peek() == Some(';') {
                 self.advance();
-                self.skip_space();
+                self.skip_space()?;
             }
             if self.peek().is_none() {
                 return if in_function {
@@ -3719,7 +3751,7 @@ impl<'a> Parser<'a> {
             }
 
             statements.push(self.statement()?);
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             if !matches!(self.peek(), None | Some('\n' | ';'))
                 && !(braced && self.peek() == Some('}'))
             {
@@ -3735,13 +3767,13 @@ impl<'a> Parser<'a> {
     }
 
     fn conditional_separator(&mut self) -> Result<(), Error> {
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         if self.peek() == Some('\n') {
             self.advance();
             Ok(())
         } else if self.peek() == Some(';') {
             self.advance();
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             Ok(())
         } else {
             Err(self.error("expected a newline or ';' after conditional header"))
@@ -3751,10 +3783,10 @@ impl<'a> Parser<'a> {
     fn conditional_block(&mut self) -> Result<(Vec<Statement>, ConditionalDelimiter), Error> {
         let mut statements = Vec::new();
         loop {
-            self.skip_space();
+            self.skip_space()?;
             while self.peek() == Some(';') {
                 self.advance();
-                self.skip_space();
+                self.skip_space()?;
             }
             if self.at_keyword("elif") {
                 return Ok((statements, ConditionalDelimiter::Elif));
@@ -3769,7 +3801,7 @@ impl<'a> Parser<'a> {
                 return Err(self.error("expected 'end' to close conditional"));
             }
             statements.push(self.statement()?);
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             if !matches!(self.peek(), None | Some('\n' | ';')) {
                 return Err(self.error("expected a newline or ';' after the statement"));
             }
@@ -3777,7 +3809,7 @@ impl<'a> Parser<'a> {
     }
 
     fn conditional(&mut self) -> Result<Statement, Error> {
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         let condition = self.expression()?;
         self.conditional_separator()?;
 
@@ -3790,7 +3822,7 @@ impl<'a> Parser<'a> {
             for _ in 0..4 {
                 self.advance();
             }
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             let elif_condition = self.expression()?;
             self.conditional_separator()?;
             let (body, next_delimiter) = self.conditional_block()?;
@@ -3825,10 +3857,10 @@ impl<'a> Parser<'a> {
     fn try_block(&mut self) -> Result<(Vec<Statement>, TryDelimiter), Error> {
         let mut statements = Vec::new();
         loop {
-            self.skip_space();
+            self.skip_space()?;
             while self.peek() == Some(';') {
                 self.advance();
-                self.skip_space();
+                self.skip_space()?;
             }
             if self.at_keyword("catch_excep") {
                 return Ok((statements, TryDelimiter::Catch(true)));
@@ -3849,7 +3881,7 @@ impl<'a> Parser<'a> {
                 return Err(self.error("expected 'end' to close try statement"));
             }
             statements.push(self.statement()?);
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             if !matches!(self.peek(), None | Some('\n' | ';')) {
                 return Err(self.error("expected a newline or ';' after the statement"));
             }
@@ -3869,13 +3901,13 @@ impl<'a> Parser<'a> {
             for _ in 0..keyword_len {
                 self.advance();
             }
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             let selector = self.postfix()?;
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             let variable = if self.at_keyword("as") {
                 self.advance();
                 self.advance();
-                self.skip_inline_space();
+                self.skip_inline_space()?;
                 let name = self.identifier()?.to_owned();
                 if matches!(
                     name.as_str(),
@@ -3991,7 +4023,7 @@ impl<'a> Parser<'a> {
             for _ in 0..5 {
                 self.advance();
             }
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             return Ok(Statement::Raise(self.expression()?));
         }
         if self.at_keyword("class") {
@@ -4029,7 +4061,7 @@ impl<'a> Parser<'a> {
             for _ in 0..6 {
                 self.advance();
             }
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             let value = if matches!(self.peek(), None | Some('\n' | ';' | '}')) {
                 None
             } else {
@@ -4040,16 +4072,16 @@ impl<'a> Parser<'a> {
         if self.source[self.offset..].starts_with("$_") {
             self.advance();
             self.advance();
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             self.expect('=')?;
-            self.skip_space();
+            self.skip_space()?;
             return Ok(Statement::Discard(self.expression()?));
         }
         if self.at_keyword("var") {
             for _ in 0..3 {
                 self.advance();
             }
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             let name = self.identifier()?.to_owned();
             if matches!(
                 name.as_str(),
@@ -4071,10 +4103,10 @@ impl<'a> Parser<'a> {
             if self.variables.contains_key(&name) {
                 return Err(self.error(format!("variable '{name}' is already defined")));
             }
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             let annotation = self.type_annotation()?;
             self.expect('=')?;
-            self.skip_space();
+            self.skip_space()?;
             let value = self.expression()?;
             let variable = Variable {
                 id: self.next_variable_id,
@@ -4095,7 +4127,7 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
             let position = (self.offset, self.line, self.column);
             let name = self.identifier()?;
-            self.skip_space();
+            self.skip_space()?;
             if matches!(self.peek(), Some('=' | ':')) {
                 if matches!(
                     name,
@@ -4115,7 +4147,7 @@ impl<'a> Parser<'a> {
                 }
                 let annotation = self.type_annotation()?;
                 self.expect('=')?;
-                self.skip_space();
+                self.skip_space()?;
                 let value = self.expression()?;
                 let (variable, declaration) = if let Some(variable) = self.variables.get_mut(name) {
                     if annotation.is_some() {
@@ -4181,7 +4213,7 @@ impl<'a> Parser<'a> {
                     _ => None,
                 };
                 self.advance();
-                self.skip_space();
+                self.skip_space()?;
                 let value = self.expression()?;
                 if let Some(class) = class_receiver {
                     self.class_member_writes
@@ -4212,7 +4244,7 @@ impl<'a> Parser<'a> {
             }
             if let Expression::Index(receiver, index) = expression {
                 self.advance();
-                self.skip_space();
+                self.skip_space()?;
                 let value = self.expression()?;
                 return Ok(Statement::SetIndex {
                     receiver: *receiver,
@@ -4230,7 +4262,7 @@ impl<'a> Parser<'a> {
     }
 
     fn class(&mut self) -> Result<Statement, Error> {
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         let position = (self.line, self.column);
         let name = self.identifier()?.to_owned();
         if !matches!(name.chars().next(), Some('A'..='Z')) {
@@ -4239,15 +4271,15 @@ impl<'a> Parser<'a> {
         if self.mixin_names.contains(&name) || !self.class_names.insert(name.clone()) {
             return Err(self.error(format!("class '{name}' is already defined")));
         }
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         let parent = if self.peek() == Some('<') {
             self.advance();
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             Some(self.identifier()?.to_owned())
         } else {
             None
         };
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         if !matches!(self.peek(), Some('\n' | ';')) {
             return Err(self.error("expected a newline or ';' after class header"));
         }
@@ -4260,10 +4292,10 @@ impl<'a> Parser<'a> {
         let mut class_includes = Vec::new();
         let mut has_metaclass_block = false;
         loop {
-            self.skip_space();
+            self.skip_space()?;
             while self.peek() == Some(';') {
                 self.advance();
-                self.skip_space();
+                self.skip_space()?;
             }
             if self.peek().is_none() {
                 return Err(self.error("expected 'end' to close class"));
@@ -4315,7 +4347,7 @@ impl<'a> Parser<'a> {
                     for _ in 0..3 {
                         self.advance();
                     }
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                     true
                 } else {
                     false
@@ -4346,10 +4378,10 @@ impl<'a> Parser<'a> {
                 if fields.iter().any(|existing| existing.name == field) {
                     return Err(self.error(format!("member '{field}' is already defined")));
                 }
-                self.skip_inline_space();
+                self.skip_inline_space()?;
                 let annotation = self.type_annotation()?;
                 self.expect('=')?;
-                self.skip_space();
+                self.skip_space()?;
                 let value = self.primary()?;
                 if !is_literal(&value) {
                     return Err(self.error("class member defaults must be literals"));
@@ -4362,7 +4394,7 @@ impl<'a> Parser<'a> {
                     position,
                 });
             }
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             if !matches!(self.peek(), Some('\n' | ';')) {
                 return Err(self.error("expected a newline or ';' after class member"));
             }
@@ -4382,7 +4414,7 @@ impl<'a> Parser<'a> {
     }
 
     fn mixin(&mut self) -> Result<Statement, Error> {
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         let position = (self.line, self.column);
         let name = self.identifier()?.to_owned();
         if !matches!(name.chars().next(), Some('A'..='Z')) {
@@ -4391,7 +4423,7 @@ impl<'a> Parser<'a> {
         if self.class_names.contains(&name) || !self.mixin_names.insert(name.clone()) {
             return Err(self.error(format!("mixin '{name}' is already defined")));
         }
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         if !matches!(self.peek(), Some('\n' | ';')) {
             return Err(self.error("expected a newline or ';' after mixin header"));
         }
@@ -4400,10 +4432,10 @@ impl<'a> Parser<'a> {
         let mut methods = Vec::new();
         let mut includes = Vec::new();
         loop {
-            self.skip_space();
+            self.skip_space()?;
             while self.peek() == Some(';') {
                 self.advance();
-                self.skip_space();
+                self.skip_space()?;
             }
             if self.peek().is_none() {
                 return Err(self.error("expected 'end' to close mixin"));
@@ -4444,7 +4476,7 @@ impl<'a> Parser<'a> {
                 for _ in 0..3 {
                     self.advance();
                 }
-                self.skip_inline_space();
+                self.skip_inline_space()?;
                 true
             } else {
                 false
@@ -4460,10 +4492,10 @@ impl<'a> Parser<'a> {
             {
                 return Err(self.error(format!("member '{field}' is already defined")));
             }
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             let annotation = self.type_annotation()?;
             self.expect('=')?;
-            self.skip_space();
+            self.skip_space()?;
             let value = self.primary()?;
             if !is_literal(&value) {
                 return Err(self.error("mixin member defaults must be literals"));
@@ -4492,7 +4524,7 @@ impl<'a> Parser<'a> {
         for _ in 0..7 {
             self.advance();
         }
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         let name = self.identifier()?.to_owned();
         if !matches!(name.chars().next(), Some('A'..='Z')) {
             return Err(self.error("mixin names must start with an uppercase ASCII letter"));
@@ -4501,7 +4533,7 @@ impl<'a> Parser<'a> {
     }
 
     fn require_line_end(&mut self, context: &str) -> Result<(), Error> {
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         if matches!(self.peek(), Some('\n' | ';')) {
             Ok(())
         } else {
@@ -4519,15 +4551,15 @@ impl<'a> Parser<'a> {
         for _ in 0..9 {
             self.advance();
         }
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         if !matches!(self.peek(), Some('\n' | ';')) {
             return Err(self.error("expected a newline or ';' after 'metaclass'"));
         }
         loop {
-            self.skip_space();
+            self.skip_space()?;
             while self.peek() == Some(';') {
                 self.advance();
-                self.skip_space();
+                self.skip_space()?;
             }
             if self.peek().is_none() {
                 return Err(self.error("expected 'end' to close metaclass block"));
@@ -4566,7 +4598,7 @@ impl<'a> Parser<'a> {
                     for _ in 0..3 {
                         self.advance();
                     }
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                     true
                 } else {
                     false
@@ -4576,18 +4608,18 @@ impl<'a> Parser<'a> {
                     for _ in 0..5 {
                         self.advance();
                     }
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                     self.expect('.')?;
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                     if !self.at_keyword("class") {
                         return Err(self.error("expected 'class' after 'class.'"));
                     }
                     for _ in 0..5 {
                         self.advance();
                     }
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                     self.expect('.')?;
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                     true
                 } else {
                     false
@@ -4596,9 +4628,9 @@ impl<'a> Parser<'a> {
                     for _ in 0..4 {
                         self.advance();
                     }
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                     self.expect('.')?;
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                 }
                 let field = self.identifier()?.to_owned();
                 if matches!(
@@ -4630,10 +4662,10 @@ impl<'a> Parser<'a> {
                 if fields.iter().any(|existing| existing.name == field) {
                     return Err(self.error(format!("member '{field}' is already defined")));
                 }
-                self.skip_inline_space();
+                self.skip_inline_space()?;
                 let annotation = self.type_annotation()?;
                 self.expect('=')?;
-                self.skip_space();
+                self.skip_space()?;
                 let value = self.primary()?;
                 if !is_literal(&value) {
                     return Err(self.error("class member defaults must be literals"));
@@ -4646,7 +4678,7 @@ impl<'a> Parser<'a> {
                     position,
                 });
             }
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             if !matches!(self.peek(), Some('\n' | ';')) {
                 return Err(self.error("expected a newline or ';' after metaclass member"));
             }
@@ -4662,7 +4694,7 @@ impl<'a> Parser<'a> {
             .statement_positions
             .last()
             .expect("function declaration has a source position");
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         let mut method_kind = self.current_method_kind.unwrap_or(MethodKind::Function);
         let mut name = if nested && self.source[self.offset..].starts_with("$_") {
             self.advance();
@@ -4673,9 +4705,9 @@ impl<'a> Parser<'a> {
                 return Err(self.error("special methods must be defined inside a class or mixin"));
             }
             self.advance();
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             self.expect('.')?;
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             format!("${}", self.identifier()?)
         } else {
             self.identifier()?.to_owned()
@@ -4685,12 +4717,12 @@ impl<'a> Parser<'a> {
                 return Err(self.error("class-side methods must be defined inside a class"));
             }
             self.advance();
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             name = self.identifier()?.to_owned();
             method_kind = MethodKind::Class;
             if name == "class" && self.peek() == Some('.') {
                 self.advance();
-                self.skip_inline_space();
+                self.skip_inline_space()?;
                 name = self.identifier()?.to_owned();
                 method_kind = MethodKind::Hierarchy;
             }
@@ -4727,12 +4759,12 @@ impl<'a> Parser<'a> {
         }
         let outer_method_kind = self.current_method_kind.replace(method_kind);
         self.in_function = true;
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         let parenthesized = self.peek() == Some('(');
         if parenthesized {
             self.advance();
             self.grouping_depth += 1;
-            self.skip_space();
+            self.skip_space()?;
         }
         let mut parameters = HashMap::new();
         let mut parameter_types = Vec::new();
@@ -4753,7 +4785,7 @@ impl<'a> Parser<'a> {
                     for _ in 0..3 {
                         self.advance();
                     }
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                     true
                 } else {
                     false
@@ -4766,7 +4798,7 @@ impl<'a> Parser<'a> {
                         ));
                     }
                     self.advance();
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                     if self.peek() == Some(',') {
                         if mutable {
                             return Err(self.error("solitary '*' cannot be mutable"));
@@ -4774,9 +4806,9 @@ impl<'a> Parser<'a> {
                         keyword_only = true;
                         self.advance();
                         if parenthesized {
-                            self.skip_space();
+                            self.skip_space()?;
                         } else {
-                            self.skip_inline_space();
+                            self.skip_inline_space()?;
                         }
                         if matches!(self.peek(), None | Some(')' | '\n' | ';')) {
                             return Err(self.error("solitary '*' must be followed by a parameter"));
@@ -4791,7 +4823,7 @@ impl<'a> Parser<'a> {
                         return Err(self.error("a variadic parameter cannot be a callback"));
                     }
                     self.advance();
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                     if callback_seen {
                         return Err(self.error("only one callback parameter is allowed"));
                     }
@@ -4828,7 +4860,7 @@ impl<'a> Parser<'a> {
                 ) {
                     return Err(self.error(format!("invalid parameter name '{param}'")));
                 }
-                self.skip_inline_space();
+                self.skip_inline_space()?;
                 let annotation = self.type_annotation()?;
                 if callback && annotation.as_deref().is_some_and(|ty| ty != "func") {
                     return Err(self.error("callback parameters must have type func"));
@@ -4848,7 +4880,7 @@ impl<'a> Parser<'a> {
                         return Err(self.error("variadic parameter cannot have a default"));
                     }
                     self.advance();
-                    self.skip_expression_space();
+                    self.skip_expression_space()?;
                     Some(self.expression()?)
                 } else {
                     None
@@ -4895,35 +4927,35 @@ impl<'a> Parser<'a> {
                     self.mutable_variables.insert(param);
                 }
                 if parenthesized {
-                    self.skip_space();
+                    self.skip_space()?;
                 } else {
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                 }
                 if self.peek() != Some(',') {
                     break;
                 }
                 self.advance();
                 if parenthesized {
-                    self.skip_space();
+                    self.skip_space()?;
                     if self.peek() == Some(')') {
                         break;
                     }
                 } else {
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                 }
             }
         }
         if parenthesized {
             self.expect(')')?;
             self.grouping_depth -= 1;
-            self.skip_inline_space();
+            self.skip_inline_space()?;
         }
         let return_type = if self.peek() == Some('-') {
             self.advance();
             self.expect('>')?;
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             let name = self.type_name()?;
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             Some(name)
         } else {
             None
@@ -4957,7 +4989,7 @@ impl<'a> Parser<'a> {
 
     fn closure(&mut self) -> Result<(String, Expression), Error> {
         let position = (self.offset, self.line, self.column);
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         let prospective_name = if self.source[self.offset..].starts_with("$_") {
             "$_".to_owned()
         } else {
@@ -5024,14 +5056,14 @@ impl<'a> Parser<'a> {
     }
 
     fn type_annotation(&mut self) -> Result<Option<String>, Error> {
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         if self.peek() != Some(':') {
             return Ok(None);
         }
         self.advance();
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         let name = self.type_name()?;
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         Ok(Some(name))
     }
 
@@ -5047,20 +5079,20 @@ impl<'a> Parser<'a> {
         } else {
             self.identifier()?.to_owned()
         };
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         if self.peek() == Some('<') {
             self.advance();
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             let mut arguments = vec![self.type_name()?];
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             while self.peek() == Some(',') {
                 self.advance();
-                self.skip_inline_space();
+                self.skip_inline_space()?;
                 arguments.push(self.type_name()?);
-                self.skip_inline_space();
+                self.skip_inline_space()?;
             }
             self.expect('>')?;
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             Ok(format!("{name}<{}>", arguments.join(", ")))
         } else {
             Ok(name)
@@ -5100,25 +5132,25 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
             return Err(self.error("invalid reserved identifier"));
         }
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         self.expect('.')?;
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         self.identifier()
     }
 
     fn parameterized_type(&mut self, name: &str) -> Result<Expression, Error> {
         self.expect('<')?;
         self.grouping_depth += 1;
-        self.skip_space();
+        self.skip_space()?;
         let mut arguments = Vec::new();
         while self.peek() != Some('>') {
             arguments.push(self.additive()?);
-            self.skip_space();
+            self.skip_space()?;
             if self.peek() != Some(',') {
                 break;
             }
             self.advance();
-            self.skip_space();
+            self.skip_space()?;
         }
         self.expect('>')?;
         self.grouping_depth -= 1;
@@ -5128,7 +5160,7 @@ impl<'a> Parser<'a> {
     fn expression(&mut self) -> Result<Expression, Error> {
         let mut left = self.additive()?;
         loop {
-            self.skip_expression_space();
+            self.skip_expression_space()?;
             let remaining = &self.source[self.offset..];
             let (op, length) = if remaining.starts_with("<=") {
                 (numeric::Op::LessEqual, 2)
@@ -5146,7 +5178,7 @@ impl<'a> Parser<'a> {
             for _ in 0..length {
                 self.advance();
             }
-            self.skip_space();
+            self.skip_space()?;
             let right = self.additive()?;
             left = Expression::Binary(op, Box::new(left), Box::new(right));
         }
@@ -5155,14 +5187,14 @@ impl<'a> Parser<'a> {
     fn additive(&mut self) -> Result<Expression, Error> {
         let mut left = self.multiplicative()?;
         loop {
-            self.skip_expression_space();
+            self.skip_expression_space()?;
             let op = match self.peek() {
                 Some('+') => numeric::Op::Add,
                 Some('-') => numeric::Op::Subtract,
                 _ => return Ok(left),
             };
             self.advance();
-            self.skip_space();
+            self.skip_space()?;
             let right = self.multiplicative()?;
             left = Expression::Binary(op, Box::new(left), Box::new(right));
         }
@@ -5171,7 +5203,7 @@ impl<'a> Parser<'a> {
     fn multiplicative(&mut self) -> Result<Expression, Error> {
         let mut left = self.cast()?;
         loop {
-            self.skip_expression_space();
+            self.skip_expression_space()?;
             let (op, length) = if self.source[self.offset..].starts_with("//") {
                 (numeric::Op::FloorDivide, 2)
             } else {
@@ -5185,7 +5217,7 @@ impl<'a> Parser<'a> {
             for _ in 0..length {
                 self.advance();
             }
-            self.skip_space();
+            self.skip_space()?;
             let right = self.cast()?;
             left = Expression::Binary(op, Box::new(left), Box::new(right));
         }
@@ -5194,13 +5226,13 @@ impl<'a> Parser<'a> {
     fn cast(&mut self) -> Result<Expression, Error> {
         let mut value = self.unary()?;
         loop {
-            self.skip_expression_space();
+            self.skip_expression_space()?;
             if !self.at_keyword("as") {
                 return Ok(value);
             }
             self.advance();
             self.advance();
-            self.skip_expression_space();
+            self.skip_expression_space()?;
             let target = if self.peek() == Some('$') {
                 let name = self.builtin_name()?;
                 if !is_builtin_type(name) {
@@ -5215,7 +5247,7 @@ impl<'a> Parser<'a> {
     }
 
     fn unary(&mut self) -> Result<Expression, Error> {
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         if self.peek() == Some('-')
             && matches!(
                 self.source[self.offset + 1..].chars().next(),
@@ -5224,7 +5256,7 @@ impl<'a> Parser<'a> {
         {
             let position = (self.offset, self.line, self.column);
             let parsed = self.number();
-            self.skip_expression_space();
+            self.skip_expression_space()?;
             let power_follows = self.source[self.offset..].starts_with("**");
             (self.offset, self.line, self.column) = position;
             parsed?;
@@ -5234,7 +5266,7 @@ impl<'a> Parser<'a> {
         }
         if matches!(self.peek(), Some('+' | '-')) {
             let negative = self.advance() == Some('-');
-            self.skip_space();
+            self.skip_space()?;
             return Ok(Expression::Unary(negative, Box::new(self.unary()?)));
         }
         self.power()
@@ -5242,11 +5274,11 @@ impl<'a> Parser<'a> {
 
     fn power(&mut self) -> Result<Expression, Error> {
         let left = self.postfix()?;
-        self.skip_expression_space();
+        self.skip_expression_space()?;
         if self.source[self.offset..].starts_with("**") {
             self.advance();
             self.advance();
-            self.skip_space();
+            self.skip_space()?;
             let right = self.unary()?;
             Ok(Expression::Binary(
                 numeric::Op::Power,
@@ -5260,7 +5292,7 @@ impl<'a> Parser<'a> {
 
     fn call_arguments(&mut self) -> Result<Vec<Expression>, Error> {
         self.grouping_depth += 1;
-        self.skip_space();
+        self.skip_space()?;
         let mut arguments = Vec::new();
         let mut names = HashSet::new();
         let mut saw_keyword = false;
@@ -5270,10 +5302,10 @@ impl<'a> Parser<'a> {
                 for _ in 0..8 {
                     self.advance();
                 }
-                self.skip_inline_space();
+                self.skip_inline_space()?;
                 if self.peek() == Some('=') {
                     self.advance();
-                    self.skip_space();
+                    self.skip_space()?;
                     Some("$context".to_owned())
                 } else {
                     (self.offset, self.line, self.column) = position;
@@ -5281,10 +5313,10 @@ impl<'a> Parser<'a> {
                 }
             } else if matches!(self.peek(), Some(c) if c.is_ascii_alphabetic() || c == '_') {
                 let name = self.identifier()?.to_owned();
-                self.skip_inline_space();
+                self.skip_inline_space()?;
                 if self.peek() == Some('=') && !self.source[self.offset..].starts_with("=>") {
                     self.advance();
-                    self.skip_space();
+                    self.skip_space()?;
                     Some(name)
                 } else {
                     (self.offset, self.line, self.column) = position;
@@ -5305,20 +5337,20 @@ impl<'a> Parser<'a> {
                 }
                 arguments.push(self.expression()?);
             }
-            self.skip_space();
+            self.skip_space()?;
             if self.peek() != Some(',') {
                 break;
             }
             self.advance();
-            self.skip_space();
+            self.skip_space()?;
         }
         self.expect(')')?;
         self.grouping_depth -= 1;
-        self.skip_inline_space();
+        self.skip_inline_space()?;
         if self.source[self.offset..].starts_with("<-") {
             self.advance();
             self.advance();
-            self.skip_space();
+            self.skip_space()?;
             arguments.push(Expression::Keyword(
                 "$callback".into(),
                 Box::new(self.expression()?),
@@ -5330,7 +5362,7 @@ impl<'a> Parser<'a> {
     fn postfix(&mut self) -> Result<Expression, Error> {
         let mut receiver = self.primary()?;
         loop {
-            self.skip_expression_space();
+            self.skip_expression_space()?;
             if self.peek() == Some('(') {
                 self.advance();
                 receiver = Expression::Invoke(Box::new(receiver), self.call_arguments()?);
@@ -5339,9 +5371,9 @@ impl<'a> Parser<'a> {
             if self.peek() == Some('[') {
                 self.advance();
                 self.grouping_depth += 1;
-                self.skip_space();
+                self.skip_space()?;
                 let index = self.expression()?;
-                self.skip_space();
+                self.skip_space()?;
                 self.expect(']')?;
                 self.grouping_depth -= 1;
                 receiver = Expression::Index(Box::new(receiver), Box::new(index));
@@ -5351,15 +5383,15 @@ impl<'a> Parser<'a> {
                 return Ok(receiver);
             }
             self.advance();
-            self.skip_space();
+            self.skip_space()?;
             let (line, column) = (self.line, self.column);
             if self.peek() == Some('$') {
                 self.advance();
-                self.skip_inline_space();
+                self.skip_inline_space()?;
                 self.expect('.')?;
-                self.skip_inline_space();
+                self.skip_inline_space()?;
                 let method = self.identifier()?.to_owned();
-                self.skip_inline_space();
+                self.skip_inline_space()?;
                 if self.peek() != Some('(') {
                     receiver = Expression::Member(Box::new(receiver), format!("${method}"), false);
                     continue;
@@ -5384,7 +5416,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let method = self.identifier()?;
-            self.skip_inline_space();
+            self.skip_inline_space()?;
             if self.peek() != Some('(') {
                 let class_receiver =
                     matches!(receiver, Expression::ClassRef(_) | Expression::ClassSelfRef);
@@ -5503,7 +5535,7 @@ impl<'a> Parser<'a> {
             }
             Some('$') if self.source[self.offset..].starts_with("$b") => {
                 let name = self.builtin_name()?;
-                self.skip_inline_space();
+                self.skip_inline_space()?;
                 if name == "println" {
                     Ok(Expression::FunctionValue(name.to_owned()))
                 } else if is_builtin_type(name) {
@@ -5532,16 +5564,16 @@ impl<'a> Parser<'a> {
             Some('[') => {
                 self.advance();
                 self.grouping_depth += 1;
-                self.skip_space();
+                self.skip_space()?;
                 let mut values = Vec::new();
                 while self.peek() != Some(']') {
                     values.push(self.expression()?);
-                    self.skip_space();
+                    self.skip_space()?;
                     if self.peek() != Some(',') {
                         break;
                     }
                     self.advance();
-                    self.skip_space();
+                    self.skip_space()?;
                 }
                 self.expect(']')?;
                 self.grouping_depth -= 1;
@@ -5550,23 +5582,23 @@ impl<'a> Parser<'a> {
             Some('{') => {
                 self.advance();
                 self.grouping_depth += 1;
-                self.skip_space();
+                self.skip_space()?;
                 let mut entries = Vec::new();
                 while self.peek() != Some('}') {
                     let key = self.expression()?;
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                     self.expect('=')?;
-                    self.skip_inline_space();
+                    self.skip_inline_space()?;
                     self.expect('>')?;
-                    self.skip_space();
+                    self.skip_space()?;
                     let value = self.expression()?;
                     entries.push((key, value));
-                    self.skip_space();
+                    self.skip_space()?;
                     if self.peek() != Some(',') {
                         break;
                     }
                     self.advance();
-                    self.skip_space();
+                    self.skip_space()?;
                 }
                 self.expect('}')?;
                 self.grouping_depth -= 1;
@@ -5575,9 +5607,9 @@ impl<'a> Parser<'a> {
             Some('(') => {
                 self.advance();
                 self.grouping_depth += 1;
-                self.skip_space();
+                self.skip_space()?;
                 let value = self.expression()?;
-                self.skip_space();
+                self.skip_space()?;
                 self.expect(')')?;
                 self.grouping_depth -= 1;
                 Ok(value)
@@ -5627,7 +5659,7 @@ impl<'a> Parser<'a> {
                 let line = self.line;
                 let column = self.column;
                 let name = self.identifier()?;
-                self.skip_inline_space();
+                self.skip_inline_space()?;
                 if name == "def" && self.in_function {
                     let (_, value) = self.closure()?;
                     return Ok(value);
@@ -6683,5 +6715,62 @@ mod tests {
         assert_eq!((error.line, error.column), (3, 12));
         assert!(Parser::new("").parse(false).unwrap().is_empty());
         assert!(compile("").unwrap_err().message.contains("'main'"));
+    }
+
+    #[test]
+    fn enclosed_comments_and_line_comments() {
+        assert_eq!(
+            parsed(
+                "# line comment\n\
+                 /# first #/ not a closing marker\n\
+                 /# not nested\n\
+                 #/ \t\r\n\
+                 println('/# #/ #') /# after statement #/\n\
+                 println(\n\
+                   /# inside grouping #/  \n\
+                   \"text\" # line comment\n\
+                 )\n\
+                 /# at end #/"
+            ),
+            ["/# #/ #", "text"]
+        );
+        assert!(compile("def main()\nprintln(8 / 2)\nend\n/# end #/").is_ok());
+        assert!(compile("def main()\nprintln(8 /# comment #/\n 2)\nend").is_err());
+    }
+
+    #[test]
+    fn enclosed_comment_errors_and_positions() {
+        for source in [
+            "def main()\n/# no end",
+            "def main()\n/# #/ not the end\nend",
+            "def main()\nprintln(-1 /# no end",
+        ] {
+            let error = compile(source).unwrap_err();
+            assert_eq!(error.message, "unterminated enclosed comment");
+            assert_eq!(error.line, 2);
+            assert_eq!(
+                error.column,
+                if source.contains("println") { 12 } else { 1 }
+            );
+        }
+        let error = compile("def main()\r\n/# é\r\n#/ \t\r\nprintln('x') ?\r\nend").unwrap_err();
+        assert_eq!((error.line, error.column), (4, 14));
+    }
+
+    #[test]
+    fn escaped_enclosed_comment_closer() {
+        assert_eq!(
+            parsed(
+                "/# outer\n\
+                 /# commented-out comment\n\
+                 #\\/\r\n\
+                 this is not code\n\
+                 #/ \n\
+                 println('after')"
+            ),
+            ["after"]
+        );
+        let error = compile("def main()\n/# comment\n#\\/").unwrap_err();
+        assert_eq!(error.message, "unterminated enclosed comment");
     }
 }
