@@ -1256,6 +1256,12 @@ fn _bloodstone_get_member(receiver: BloodstoneValue, name: &str) -> BloodstoneVa
         (BloodstoneValue::String(_), "concat") => Some(_bloodstone_builtin_concat),
         (BloodstoneValue::String(_), "fmt") => Some(_bloodstone_builtin_fmt),
         (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "length") => Some(_bloodstone_builtin_length),
+        (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "each") => Some(_bloodstone_builtin_each),
+        (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "each_with_index") => Some(_bloodstone_builtin_each_with_index),
+        (BloodstoneValue::Array(_), "each_index") => Some(_bloodstone_builtin_each_index),
+        (BloodstoneValue::Map(_), "each_pair") => Some(_bloodstone_builtin_each_pair),
+        (BloodstoneValue::Map(_), "each_key") => Some(_bloodstone_builtin_each_key),
+        (BloodstoneValue::Map(_), "each_value") => Some(_bloodstone_builtin_each_value),
         (BloodstoneValue::Map(_), "insert") => Some(_bloodstone_builtin_insert),
         (BloodstoneValue::Map(_), "remove") => Some(_bloodstone_builtin_remove),
         (BloodstoneValue::ClassRef(_) | BloodstoneValue::Type(_), "new") => Some(_bloodstone_builtin_new),
@@ -1581,6 +1587,18 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
                 std::process::exit(1);
             }
         }
+    }
+    let iterator: Option<fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue> = match (&receiver, name) {
+        (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "each") => Some(_bloodstone_builtin_each),
+        (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "each_with_index") => Some(_bloodstone_builtin_each_with_index),
+        (BloodstoneValue::Array(_), "each_index") => Some(_bloodstone_builtin_each_index),
+        (BloodstoneValue::Map(_), "each_pair") => Some(_bloodstone_builtin_each_pair),
+        (BloodstoneValue::Map(_), "each_key") => Some(_bloodstone_builtin_each_key),
+        (BloodstoneValue::Map(_), "each_value") => Some(_bloodstone_builtin_each_value),
+        _ => None,
+    };
+    if let Some(iterator) = iterator {
+        return _bloodstone_call_bound(iterator, _bloodstone_receiver_context(receiver), arguments);
     }
     if arguments.iter().any(|value| matches!(value, BloodstoneValue::Keyword(..))) {
         eprintln!("bloodstone: method '{name}' does not accept keyword arguments");
@@ -5168,11 +5186,15 @@ impl<'a> Parser<'a> {
                 }
                 self.skip_inline_space()?;
                 let annotation = self.type_annotation()?;
-                if callback && annotation.as_deref().is_some_and(|ty| ty != "func") {
-                    return Err(self.error("callback parameters must have type func"));
+                if callback
+                    && annotation
+                        .as_deref()
+                        .is_some_and(|ty| !matches!(ty, "func" | "callable"))
+                {
+                    return Err(self.error("callback parameters must have type callable or func"));
                 }
                 let annotation = if callback {
-                    Some("func".to_owned())
+                    Some(annotation.unwrap_or_else(|| "callable".to_owned()))
                 } else {
                     annotation
                 };

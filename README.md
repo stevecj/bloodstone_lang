@@ -342,6 +342,27 @@ new.
 was absent. `.length()` returns the entry count as a `u64`. Looking up a
 missing key is an error.
 
+Arrays provide `each`, `each_index`, and `each_with_index`. Maps provide
+`each`, `each_pair`, `each_key`, `each_value`, and `each_with_index`.
+Each requires an `&callable` argument and returns the collection. Array
+callbacks receive the element, its `u64` index, or both, respectively. Map
+`each` and `each_pair` pass the key and value as separate arguments;
+`each_key` and `each_value` pass one argument. Map `each_with_index` passes
+a two-element `[key, value]` array and a `u64` index.
+
+Maps are visited in insertion order. During iteration, existing values may
+be replaced and entries may be removed; removed entries not yet visited
+are skipped, and later callbacks see updated values. Adding a new key is an
+error until all active iterations over that map finish. Iterators do not
+yet return an Enumerator when called without a callback.
+
+```ruby
+numbers = [10, 20]
+numbers.each_with_index() <- def $_(value, index){
+  println(''.concat(index, ': ', value))
+}
+```
+
 Map types can likewise be constructed with type expressions, for example
 `map_mut<string, value_type>.new(...)`. Supply alternating key and value
 arguments, one existing map, or `values = pairs`, where `pairs` is an
@@ -448,8 +469,9 @@ def main()
 end
 ```
 
-A function may designate one callback parameter with `&`; its type is
-`func`. It accepts an ordinary positional or named argument, or an
+A function may designate one callback parameter with `&`; its default type
+is `callable`. An explicit `func` annotation restricts it to functions.
+It accepts an ordinary positional or named argument, or an
 expression following `<-` after the call's closing parenthesis:
 
 ```ruby
@@ -468,7 +490,7 @@ the designated parameter, so additional positional arguments go to
 and by arrow is an error. A positional callback must be the last positional
 parameter, before any `*name` or `*`; a keyword-only callback must have a
 default like other keyword-only parameters. Calling with `<-` requires a
-designated callback parameter and a function value.
+designated callback parameter and a compatible callable value.
 
 Functions are values of type `func`. They can be stored, passed, returned,
 and called through variables or other expressions. Built-ins such as

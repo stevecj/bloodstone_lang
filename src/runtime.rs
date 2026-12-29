@@ -549,6 +549,107 @@ bloodstone_builtin_method!(
     BloodstoneValue::Map(_),
     "map"
 );
+
+macro_rules! bloodstone_iterator {
+    ($function:ident, $name:literal) => {
+        fn $function(
+            context: std::rc::Rc<BloodstoneContext>,
+            arguments: Vec<BloodstoneValue>,
+        ) -> BloodstoneValue {
+            _bloodstone_iterate(context.receiver.clone(), $name, arguments)
+        }
+    };
+}
+
+bloodstone_iterator!(_bloodstone_builtin_each, "each");
+bloodstone_iterator!(_bloodstone_builtin_each_index, "each_index");
+bloodstone_iterator!(_bloodstone_builtin_each_with_index, "each_with_index");
+bloodstone_iterator!(_bloodstone_builtin_each_pair, "each_pair");
+bloodstone_iterator!(_bloodstone_builtin_each_key, "each_key");
+bloodstone_iterator!(_bloodstone_builtin_each_value, "each_value");
+
+struct BloodstoneMapIteration(std::rc::Rc<std::cell::RefCell<BloodstoneMap>>);
+
+impl Drop for BloodstoneMapIteration {
+    fn drop(&mut self) {
+        self.0.borrow_mut().iterations -= 1;
+    }
+}
+
+fn _bloodstone_iterate(
+    receiver: BloodstoneValue,
+    name: &str,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    let parameters = [arguments::Parameter {
+        name: "callable",
+        keyword_only: false,
+        has_default: false,
+        variadic: false,
+        callback: true,
+    }];
+    let mut bound = arguments::bind(
+        &parameters,
+        arguments.into_iter().map(|value| match value {
+            BloodstoneValue::Keyword(name, value) => (Some(name), *value),
+            value => (None, value),
+        }),
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("bloodstone: {name}: {error}");
+        std::process::exit(1);
+    });
+    let callback =
+        _bloodstone_check_type(bound.values[0].take().expect("argument bound"), "callable");
+    match &receiver {
+        BloodstoneValue::Array(values) => {
+            for index in 0..values.len() {
+                let value = values.get(index).expect("index in bounds");
+                let args = match name {
+                    "each" => vec![value],
+                    "each_index" => vec![BloodstoneValue::U64(index as u64)],
+                    "each_with_index" => vec![value, BloodstoneValue::U64(index as u64)],
+                    _ => unreachable!(),
+                };
+                _bloodstone_apply(callback.clone(), args);
+            }
+        }
+        BloodstoneValue::Map(map) => {
+            let keys = {
+                let mut map = map.borrow_mut();
+                map.iterations += 1;
+                (0..map.keys.len())
+                    .map(|index| map.keys.get(index).expect("index in bounds"))
+                    .collect::<Vec<_>>()
+            };
+            let _iteration = BloodstoneMapIteration(map.clone());
+            let mut index = 0u64;
+            for key in keys {
+                let value = {
+                    let map = map.borrow();
+                    map.position(&key)
+                        .and_then(|position| map.values.get(position))
+                };
+                let Some(value) = value else { continue };
+                let args = match name {
+                    "each" | "each_pair" => vec![key, value],
+                    "each_key" => vec![key],
+                    "each_value" => vec![value],
+                    "each_with_index" => vec![
+                        BloodstoneValue::Array(vec![key, value].into()),
+                        BloodstoneValue::U64(index),
+                    ],
+                    _ => unreachable!(),
+                };
+                _bloodstone_apply(callback.clone(), args);
+                index += 1;
+            }
+        }
+        _ => unreachable!(),
+    }
+    receiver
+}
+
 bloodstone_builtin_method!(
     _bloodstone_builtin_new,
     "new",
@@ -776,6 +877,7 @@ enum BloodstoneMapKind {
 
 struct BloodstoneMap {
     kind: BloodstoneMapKind,
+    iterations: usize,
     key_type: String,
     value_type: String,
     keys: BloodstoneElements,
@@ -864,6 +966,7 @@ fn _bloodstone_map_literal(entries: Vec<(BloodstoneValue, BloodstoneValue)>) -> 
     let (keys, values): (Vec<_>, Vec<_>) = unique.into_iter().unzip();
     BloodstoneValue::Map(std::rc::Rc::new(std::cell::RefCell::new(BloodstoneMap {
         kind: BloodstoneMapKind::Literal,
+        iterations: 0,
         key_type: "any".into(),
         value_type: "any".into(),
         keys: keys.into(),
@@ -1408,6 +1511,10 @@ fn _bloodstone_map_set(
     if let Some(index) = map.position(&key) {
         map.values.replace(index, value.clone());
     } else if kind == BloodstoneMapKind::Mutable {
+        if map.iterations != 0 {
+            eprintln!("bloodstone: cannot add a map key during iteration");
+            std::process::exit(1);
+        }
         map.keys.push(key);
         map.values.push(value.clone());
     } else {
@@ -1440,6 +1547,10 @@ fn _bloodstone_map_insert(
     if let Some(index) = map.position(&key) {
         map.values.replace(index, value)
     } else {
+        if map.iterations != 0 {
+            eprintln!("bloodstone: cannot add a map key during iteration");
+            std::process::exit(1);
+        }
         map.keys.push(key);
         map.values.push(value);
         BloodstoneValue::Null

@@ -4948,6 +4948,143 @@ end
 }
 
 #[test]
+fn iterator_methods_and_callable_callbacks() {
+    let dir = TestDir::new();
+    let source = dir.path("iterators.bls");
+    fs::write(
+        &source,
+        r#"class Item
+  var value = 0
+  def init(value){ @value = value }
+end
+def apply(value, &callback){ callback(value) }
+def apply_function(value, &callback: func){ callback(value) }
+def main()
+  item = apply(7) <- Item
+  println(item.value)
+  println(apply(8) <- array<i8>)
+  println(apply_function(9) <- def $_(value){ value })
+  numbers = [10, 20]
+  println(numbers.each() <- def $_(x){ println(x) })
+  numbers.each_index(callable = def $_(i){ println(i) })
+  [].each() <- Item
+  numbers.each() <- Item
+  saved = numbers.each_with_index
+  saved() <- def $_(x, i){ println(''.concat(x, ':', i)) }
+  map: map_mut<string, i8> = {'a' => 1, 'b' => 2, 'c' => 3}
+  var first = true
+  map.each() <- def $_(key, value){
+    println(key)
+    println(value)
+    if first
+      first = false
+      map['b'] = 9
+      map.remove('c')
+    end
+  }
+  map.each_pair() <- def $_(key, value){ println(key.concat(value)) }
+  map.each_key() <- def $_(key){ println(key) }
+  map.each_value() <- def $_(value){ println(value) }
+  println(map.each_with_index() <- def $_(pair, index){
+    println(pair[0].concat(pair[1], ':', index))
+  })
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("iterators")),
+        b"7\n[8i8]\n9\n10\n20\n[10i8, 20i8]\n0\n1\n10:0\n20:1\na\n1\nb\n9\na1\nb9\na\nb\n1\n9\na1:0\nb9:1\n{\"a\" => 1i8, \"b\" => 9i8}\n"
+    );
+}
+
+#[test]
+fn iterator_methods_validate_and_release_map_iteration() {
+    let dir = TestDir::new();
+    let source = dir.path("iterator_errors.bls");
+    for (call, expected) in [
+        ("[1].each()", "missing argument"),
+        ("[1].each() <- 1", "expected callable"),
+        ("[1].each(callable = println) <- println", "multiple values"),
+        ("[1].each(println, println)", "too many positional"),
+    ] {
+        fs::write(&source, format!("def main()\n {call}\n return\nend\n")).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{call}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{call}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fs::write(
+        &source,
+        r#"def identity(value){ value }
+def main()
+  [].each() <- identity(1)
+  return
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = Command::new(dir.path("iterator_errors")).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expected callable"));
+
+    fs::write(
+        &source,
+        r#"def main()
+  map: map_mut<string, i8> = {'a' => 1}
+  try
+    map.each() <- def $_(key, value){ raise error('stop') }
+  catch error
+    map.insert('b', 2)
+  end
+  println(map.length())
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(run_program(&dir.path("iterator_errors")), b"2\n");
+
+    for insertion in ["map['b'] = 2", "map.insert('b', 2)"] {
+        fs::write(
+            &source,
+            format!("def main()\n map: map_mut<string, i8> = {{'a' => 1}}\n map.each() <- def $_(key, value){{ {insertion} }}\n return\nend\n"),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("iterator_errors")).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("cannot add a map key during iteration"));
+    }
+    fs::write(
+        &source,
+        r#"def main()
+  map: map_mut<string, i8> = {'a' => 1}
+  map.each() <- def $_(key, value){
+    map.each_key() <- def $_(inner){}
+    map.insert('b', 2)
+  }
+  return
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = Command::new(dir.path("iterator_errors")).output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cannot add a map key during iteration")
+    );
+}
+
+#[test]
 fn callback_arguments_work_across_call_targets() {
     let dir = TestDir::new();
     let source = dir.path("callback_arguments.bls");
@@ -5060,7 +5197,7 @@ fn callback_arguments_validate_signatures_and_types() {
         ),
         (
             "def f(&callback: string){}\ndef main(){}",
-            "callback parameters must have type func",
+            "callback parameters must have type callable or func",
         ),
         (
             "def f(a){}\ndef main(){ f(1) <- def $_(){} }",
@@ -5072,7 +5209,7 @@ fn callback_arguments_validate_signatures_and_types() {
         ),
         (
             "def f(&callback){}\ndef main(){ f() <- 1 }",
-            "expected func",
+            "expected callable",
         ),
     ] {
         fs::write(&source, program).unwrap();
@@ -5096,7 +5233,7 @@ fn callback_arguments_validate_signatures_and_types() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("no designated callback"));
 
     for (call, expected) in [
-        ("callback() <- 1", "expected func"),
+        ("callback() <- 1", "expected callable"),
         (
             "callback(callback = def $_(){}) <- def $_(){}",
             "multiple values for argument 'callback'",

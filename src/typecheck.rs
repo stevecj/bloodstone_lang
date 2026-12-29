@@ -1025,6 +1025,53 @@ impl Checker {
                 } else {
                     self.expression(receiver, variables, class)?
                 };
+                let iterator = if receiver_type.starts_with("array<") {
+                    matches!(name.as_str(), "each" | "each_index" | "each_with_index")
+                } else if map_type(&receiver_type).is_some() {
+                    matches!(
+                        name.as_str(),
+                        "each" | "each_pair" | "each_key" | "each_value" | "each_with_index"
+                    )
+                } else {
+                    false
+                };
+                if iterator {
+                    let parameters = [arguments::Parameter {
+                        name: "callable",
+                        keyword_only: false,
+                        has_default: false,
+                        variadic: false,
+                        callback: true,
+                    }];
+                    arguments::bind(
+                        &parameters,
+                        arguments.iter().filter_map(|argument| match argument {
+                            Expression::Keyword(name, _) if name == "$context" => None,
+                            Expression::Keyword(name, value) => {
+                                Some((Some(name.as_str()), value.as_ref()))
+                            }
+                            value => Some((None, value)),
+                        }),
+                    )
+                    .map_err(|error| self.error(format!("{name}: {error}")))?;
+                    let signature = Signature {
+                        parameters: vec![(
+                            ParameterSpec {
+                                name: "callable".into(),
+                                default: None,
+                                keyword_only: false,
+                                variadic: false,
+                                mutable: false,
+                                callback: true,
+                                id: usize::MAX,
+                            },
+                            "callable".into(),
+                        )],
+                        result: receiver_type.clone(),
+                    };
+                    self.arguments(arguments, &signature, variables, class)?;
+                    return Ok(receiver_type);
+                }
                 let signature = if let Some(class_side) = class_side {
                     self.classes.get(class_side).and_then(|info| {
                         info.class_methods
