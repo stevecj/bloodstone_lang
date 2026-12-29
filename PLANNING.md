@@ -2,6 +2,8 @@
 
 This document records design direction and ideas that are not necessarily
 implemented yet. See [README.md](README.md) for the current language.
+For terms used in documentation and discussions, see
+[TERMINOLOGY.md](TERMINOLOGY.md).
 
 ## Compiler implementations
 

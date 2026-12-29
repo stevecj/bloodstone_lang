@@ -23,7 +23,8 @@ all respects, executables should be as secure as Rust code; intentional
 exceptions will be documented.
 
 See [PLANNING.md](PLANNING.md) for design direction and features that are not
-yet implemented.
+yet implemented, and [TERMINOLOGY.md](TERMINOLOGY.md) for terms used in
+documentation and discussions.
 
 ## Requirements
 
