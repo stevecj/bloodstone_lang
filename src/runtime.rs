@@ -471,7 +471,11 @@ fn _bloodstone_builtin_fmt(
                         _bloodstone_fmt_error(&format!("missing positional argument {index}"))
                     })
                 } else {
-                    let mut name = field.bytes();
+                    let identifier = field
+                        .strip_suffix('?')
+                        .or_else(|| field.strip_suffix('!'))
+                        .unwrap_or(&field);
+                    let mut name = identifier.bytes();
                     if !matches!(name.next(), Some(c) if c.is_ascii_alphabetic() || c == b'_')
                         || !name.all(|c| c.is_ascii_alphanumeric() || c == b'_')
                     {

@@ -192,8 +192,12 @@ the decimal point: write `1.0f32` or `1e3`, not `1.f32` or `1.e3`.
 Assign variables with `name = value` to create an immutable binding.
 Prefix declarations with `var` to allow rebinding without making the value
 itself mutable. Names start with an ASCII letter or underscore and continue
-with ASCII letters, digits, or underscores. Variables must be assigned
-before use.
+with ASCII letters, digits, or underscores. A single `?` or `!` may
+appear at the end of an identifier. A trailing `?` conventionally
+indicates a boolean value or function; `!` often indicates side effects.
+Neither convention is enforced. Since `!=` is an operator, use whitespace
+to assign to a name ending in `!`, for example `ready! = true`.
+Variables must be assigned before use.
 
 ```ruby
 value = 1_000

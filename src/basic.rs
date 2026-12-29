@@ -172,21 +172,17 @@ fn _bloodstone_exception_string(value: BloodstoneValue) -> String {
                 method_kind,
                 ..
             } => {
+                let function = format!("_bloodstone_function_{}", rust_identifier(name));
                 emit_function(
                     &mut output,
-                    &format!("_bloodstone_function_{name}"),
+                    &function,
                     parameter_specs,
                     parameter_types,
                     return_type.as_deref(),
                     body,
                     *method_kind,
                 );
-                emit_function_thunk(
-                    &mut output,
-                    &format!("_bloodstone_function_{name}"),
-                    name,
-                    parameter_specs,
-                );
+                emit_function_thunk(&mut output, &function, name, parameter_specs);
             }
             Statement::Class(class) => {
                 for method in &class.methods {
@@ -279,15 +275,28 @@ fn _bloodstone_exception_string(value: BloodstoneValue) -> String {
     Ok(output)
 }
 
+fn rust_identifier(name: &str) -> String {
+    let mut result = String::new();
+    for character in name.chars() {
+        match character {
+            '_' => result.push_str("__"),
+            '?' => result.push_str("_q"),
+            '!' => result.push_str("_b"),
+            _ => result.push(character),
+        }
+    }
+    result
+}
+
 fn method_rust_name(class: &str, kind: MethodKind, method: &str) -> String {
     let method = match method.strip_prefix('$') {
-        Some(method) => format!("special_{method}"),
-        None => format!("ordinary_{method}"),
+        Some(method) => format!("special_{}", rust_identifier(method)),
+        None => format!("ordinary_{}", rust_identifier(method)),
     };
     format!(
         "_bloodstone_method_{}_{}_{}_{method}",
         class.len(),
-        class,
+        rust_identifier(class),
         match kind {
             MethodKind::Function => "function",
             MethodKind::Instance => "instance",
@@ -1097,7 +1106,7 @@ fn emit_constructor(
     classes: &HashMap<String, &Class>,
     mixins: &HashMap<String, &Mixin>,
 ) {
-    output.push_str(&format!("#[allow(dead_code, non_snake_case)]\nfn _bloodstone_construct_{}(arguments: Vec<BloodstoneValue>) -> BloodstoneValue {{\n", class.name));
+    output.push_str(&format!("#[allow(dead_code, non_snake_case)]\nfn _bloodstone_construct_{}(arguments: Vec<BloodstoneValue>) -> BloodstoneValue {{\n", rust_identifier(&class.name)));
     let chain = class_chain(classes, &class.name);
     let inherits_standard = inherits_standard_exception(classes, &class.name);
     let has_initializer = find_class_method(classes, mixins, &class.name, "init").is_some();
@@ -1403,7 +1412,8 @@ fn emit_dispatch(
     for statement in statements {
         if let Statement::Function { name, .. } = statement {
             output.push_str(&format!(
-                "        {name:?} => _bloodstone_function_{name}_thunk,\n"
+                "        {name:?} => _bloodstone_function_{}_thunk,\n",
+                rust_identifier(name)
             ));
         }
     }
@@ -1412,7 +1422,8 @@ fn emit_dispatch(
     for statement in statements {
         if let Statement::Function { name, .. } = statement {
             output.push_str(&format!(
-                "        {name:?} => _bloodstone_call_bound(_bloodstone_function_{name}_thunk, _bloodstone_empty_context(), arguments),\n"
+                "        {name:?} => _bloodstone_call_bound(_bloodstone_function_{}_thunk, _bloodstone_empty_context(), arguments),\n",
+                rust_identifier(name)
             ));
         }
     }
@@ -1651,7 +1662,8 @@ fn _bloodstone_invoke_class(receiver: BloodstoneValue, name: &str, arguments: Ve
         _ => None,
     }) {
         output.push_str(&format!(
-            "        ({class_name:?}, \"new\") => return _bloodstone_construct_{class_name}(arguments),\n"
+            "        ({class_name:?}, \"new\") => return _bloodstone_construct_{}(arguments),\n",
+            rust_identifier(class_name)
         ));
     }
     output.push_str(
@@ -2941,7 +2953,7 @@ impl Expression {
             Self::ClassRef(name) => format!("BloodstoneValue::ClassRef({name:?})"),
             Self::Construct(name, arguments) => {
                 let arguments = Self::arguments_rust(arguments);
-                format!("_bloodstone_construct_{name}(vec![{arguments}])")
+                format!("_bloodstone_construct_{}(vec![{arguments}])", rust_identifier(name))
             }
             Self::Member(receiver, name, _) => {
                 format!("_bloodstone_get_member({}, {name:?})", receiver.bloodstone_rust())
@@ -3840,7 +3852,10 @@ impl<'a> Parser<'a> {
     fn at_keyword(&self, keyword: &str) -> bool {
         self.source[self.offset..]
             .strip_prefix(keyword)
-            .is_some_and(|rest| !matches!(rest.chars().next(), Some(c) if c.is_ascii_alphanumeric() || c == '_'))
+            .is_some_and(|rest| {
+                rest.starts_with("!=")
+                    || !matches!(rest.chars().next(), Some(c) if c.is_ascii_alphanumeric() || matches!(c, '_' | '?' | '!'))
+            })
     }
 
     fn conditional_separator(&mut self) -> Result<(), Error> {
@@ -5198,6 +5213,9 @@ impl<'a> Parser<'a> {
         }
         self.advance();
         while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+            self.advance();
+        }
+        if matches!(self.peek(), Some('?' | '!')) && !self.source[self.offset..].starts_with("!=") {
             self.advance();
         }
         Ok(&self.source[start..self.offset])

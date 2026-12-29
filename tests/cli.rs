@@ -48,6 +48,100 @@ fn run_program(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn punctuation_suffixes_work_across_identifiers() {
+    let dir = TestDir::new();
+    let source = dir.path("identifier_suffixes.bls");
+    fs::write(
+        &source,
+        r#"
+mixin Check?
+  def active?(){ @ready? }
+end
+class Box?
+  include Check?
+  var ready? = false
+  var count! = 0
+  metaclass
+    self.label! = 'class'
+    def label?(){ label! }
+  end
+  def init(value?: bool){ @ready? = value? }
+  def update!()
+    @count! = count! + 1
+    @ready? = true
+    count!
+  end
+  def status?(){ true }
+  def status_q(){ 'separate' }
+  def active_q(){ 'ordinary' }
+  def $.active?(){ 'special' }
+end
+class Box_q
+  def active?(){ 'other' }
+end
+class Box!
+end
+def answer?(){ true }
+def answer_q(){ 'underscore' }
+def change!(){ 'bang' }
+def change_b(){ 'underscore bang' }
+def named?(input!: string){ input! }
+def main()
+  if? = 1
+  end! = 2
+  var count! = 3
+  count! = 4
+  println(if?!=end!)
+  println(1!=2)
+  println(count!!=3)
+  println(answer?())
+  println(answer_q())
+  println(change!())
+  println(change_b())
+  println(named?(input! = 'keyword'))
+  f: func = answer?
+  println(f())
+  def closure?(){ 'closure' }
+  println(closure?())
+  box: Box? = Box?(false)
+  println(box.active?())
+  println(box.status?())
+  println(box.status_q())
+  println(box.update!())
+  println(box.active?())
+  println(box.active_q())
+  println(box.$.active?())
+  println(Box?.label?())
+  println(Box?.new(true).active?())
+  println(Box_q.new().active?())
+  println(Box!().$.repr())
+  println('{ready?} {count!}'.fmt(kwargs = {'ready?' => true, 'count!' => 2}))
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("identifier_suffixes")),
+        b"true\ntrue\ntrue\ntrue\nunderscore\nbang\nunderscore bang\nkeyword\ntrue\nclosure\nfalse\ntrue\nseparate\n1\ntrue\nordinary\nspecial\nclass\ntrue\nother\n#<Box!>\ntrue 2\n"
+    );
+}
+
+#[test]
+fn punctuation_suffixes_must_be_final_and_single() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_identifier_suffix.bls");
+    for statement in ["a?? = 1", "a!! = 1", "a?b = 1", "a!b = 1"] {
+        fs::write(&source, format!("def main()\n {statement}\nend\n")).unwrap();
+        let output = compiler().arg(&source).output().unwrap();
+        assert!(
+            !output.status.success(),
+            "unexpectedly accepted {statement}"
+        );
+    }
+}
+
+#[test]
 fn callable_functions_classes_and_constructible_types() {
     let dir = TestDir::new();
     let source = dir.path("callable.bls");
