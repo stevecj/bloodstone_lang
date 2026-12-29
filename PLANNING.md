@@ -151,11 +151,12 @@ to the feature.
 
 Exception handling is implemented; see the README for the current behavior.
 Once warnings are implemented, warn when a dynamically evaluated value
-supplied to `catch` is not a `standard_exception` type, whether supplied
+supplied to `catch` is not a `std::base_exception` type, whether supplied
 directly or as an array element. Also warn when converting a standard
 exception's message fails and the fallback text is used.
 
-Consider a `signal` subclass of `exception` for operating-system signals.
+Consider a `signal` subclass of `std::base_exception` for operating-system
+signals.
 
 ## String interpolation and deferred rendering
 

@@ -87,14 +87,14 @@ fn _bloodstone_implicit_type_value(context: std::rc::Rc<BloodstoneContext>, owne
         value => Some(value.clone()),
     }).unwrap_or(BloodstoneValue::Null)
 }
-fn _bloodstone_standard_exception_message(arguments: &[BloodstoneValue]) -> BloodstoneValue {
+fn _bloodstone_exception_message(arguments: &[BloodstoneValue]) -> BloodstoneValue {
     let message = _bloodstone_optional_exception_message(arguments);
     if arguments.len() != 1 {
         _bloodstone_arity("new", 1, arguments.len());
     }
     if let Some(BloodstoneValue::Keyword(name, _)) = arguments.first() {
         if *name != "message" {
-            eprintln!("bloodstone: standard_exception.new: unknown keyword '{name}'");
+            eprintln!("bloodstone: exception.new: unknown keyword '{name}'");
             std::process::exit(1);
         }
     }
@@ -102,8 +102,8 @@ fn _bloodstone_standard_exception_message(arguments: &[BloodstoneValue]) -> Bloo
 }
 fn _bloodstone_new_exception(name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
     let mut fields = std::collections::HashMap::new();
-    if matches!(name, "standard_exception" | "error") {
-        let message = _bloodstone_standard_exception_message(&arguments);
+    if matches!(name, "std::exception" | "error") {
+        let message = _bloodstone_exception_message(&arguments);
         fields.insert("message", BloodstoneField {
             mutable: false,
             value: message,
@@ -114,8 +114,8 @@ fn _bloodstone_new_exception(name: &str, arguments: Vec<BloodstoneValue>) -> Blo
     }
     BloodstoneValue::Object(std::rc::Rc::new(std::cell::RefCell::new(BloodstoneObject {
         class: match name {
-            "exception" => "exception",
-            "standard_exception" => "standard_exception",
+            "std::base_exception" => "std::base_exception",
+            "std::exception" => "std::exception",
             "error" => "error",
             _ => unreachable!("only built-in exception types use this constructor"),
         },
@@ -738,7 +738,8 @@ fn is_builtin_type(name: &str) -> bool {
             | "f64"
             | "progression"
             | "exception"
-            | "standard_exception"
+            | "std::base_exception"
+            | "std::exception"
             | "error"
             | "class"
             | "func"
@@ -747,14 +748,21 @@ fn is_builtin_type(name: &str) -> bool {
     )
 }
 
+fn canonical_builtin_type(name: &str) -> &str {
+    match name {
+        "exception" => "std::exception",
+        _ => name,
+    }
+}
+
 fn is_builtin_collection_type(name: &str) -> bool {
     matches!(name, "array" | "map_fixed" | "map_fixed_mut" | "map_mut")
 }
 
 fn builtin_exception_parent(name: &str) -> Option<&'static str> {
     match name {
-        "standard_exception" => Some("exception"),
-        "error" => Some("standard_exception"),
+        "std::exception" => Some("std::base_exception"),
+        "error" => Some("std::exception"),
         _ => None,
     }
 }
@@ -762,7 +770,7 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
 fn exception_base<'a>(classes: &HashMap<String, &'a Class>, name: &'a str) -> Option<&'a str> {
     let mut current = name;
     loop {
-        if matches!(current, "exception" | "standard_exception" | "error") {
+        if matches!(current, "std::base_exception" | "std::exception" | "error") {
             return Some(current);
         }
         current = classes.get(current)?.parent.as_deref()?;
@@ -772,7 +780,7 @@ fn exception_base<'a>(classes: &HashMap<String, &'a Class>, name: &'a str) -> Op
 fn inherits_standard_exception(classes: &HashMap<String, &Class>, name: &str) -> bool {
     matches!(
         exception_base(classes, name),
-        Some("standard_exception" | "error")
+        Some("std::exception" | "error")
     )
 }
 
@@ -1144,7 +1152,7 @@ fn emit_constructor(
         let message = if has_initializer {
             "_bloodstone_optional_exception_message(&arguments)"
         } else {
-            "_bloodstone_standard_exception_message(&arguments)"
+            "_bloodstone_exception_message(&arguments)"
         };
         output.push_str(&format!(
             "    fields.insert(\"message\", BloodstoneField {{ mutable: false, value: {message}, type_name: None }});\n"
@@ -1387,9 +1395,9 @@ fn emit_dispatch(
     emit_member_lookup(output, statements, classes, mixins);
     output.push_str("fn _bloodstone_is_a(actual: &str, expected: &str) -> bool {\n    if actual == expected { return true; }\n    match (actual, expected) {\n");
     for (name, parent) in [
-        ("standard_exception", "exception"),
-        ("error", "standard_exception"),
-        ("error", "exception"),
+        ("std::exception", "std::base_exception"),
+        ("error", "std::exception"),
+        ("error", "std::base_exception"),
     ] {
         output.push_str(&format!("        ({name:?}, {parent:?}) => true,\n"));
     }
@@ -1406,7 +1414,10 @@ fn emit_dispatch(
         }
         let mut parent = classes[name].parent.as_deref();
         while let Some(parent_name) = parent {
-            if matches!(parent_name, "exception" | "standard_exception" | "error") {
+            if matches!(
+                parent_name,
+                "std::base_exception" | "std::exception" | "error"
+            ) {
                 output.push_str(&format!("        ({name:?}, {parent_name:?}) => true,\n"));
                 parent = builtin_exception_parent(parent_name);
             } else if let Some(parent_class) = classes.get(parent_name) {
@@ -1446,10 +1457,14 @@ fn emit_dispatch(
             }
         }
     }
-    for name in ["exception", "standard_exception", "error", "progression"] {
+    for (name, type_name) in [
+        ("exception", "std::exception"),
+        ("error", "error"),
+        ("progression", "progression"),
+    ] {
         if !statements.iter().any(|statement| matches!(statement, Statement::Function { name: function, .. } if function == name)) {
             output.push_str(&format!(
-                "        {name:?} => _bloodstone_apply(BloodstoneValue::Type({name:?}.into()), arguments),\n"
+                "        {name:?} => _bloodstone_apply(BloodstoneValue::Type({type_name:?}.into()), arguments),\n"
             ));
         }
     }
@@ -1553,7 +1568,7 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
     }
     output.push_str(r##"            (_, "$str" | "$repr") => {
                 _bloodstone_arity(name, 0, arguments.len());
-                if name == "$str" && _bloodstone_is_a(class, "standard_exception") {
+                if name == "$str" && _bloodstone_is_a(class, "std::exception") {
                     return BloodstoneValue::String(_bloodstone_exception_string(receiver.clone()));
                 }
                 return BloodstoneValue::String(format!("#<{}>", class));
@@ -2188,7 +2203,12 @@ fn emit_implicit_constructor_values(output: &mut String, statements: &[Statement
             }
         }
     }
-    for name in ["exception", "standard_exception", "error", "progression"] {
+    for name in [
+        "std::base_exception",
+        "std::exception",
+        "error",
+        "progression",
+    ] {
         if !functions.contains(name) {
             output.push_str(&format!(
                 "        {name:?} => BloodstoneValue::Type({name:?}.into()),\n"
@@ -2242,9 +2262,8 @@ fn emit_try_expression(
             "                    else if "
         });
         output.push_str(&format!(
-            "_bloodstone_exception_matches(&_bloodstone_exception, &{}, {}) {{\n",
-            clause.selector.bloodstone_rust(),
-            clause.catches_any
+            "_bloodstone_exception_matches(&_bloodstone_exception, &{}) {{\n",
+            clause.selector.bloodstone_rust()
         ));
         if let Some(variable) = clause.variable {
             output.push_str(&format!(
@@ -2596,7 +2615,6 @@ pub(crate) enum Statement {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CatchClause {
     pub(crate) selector: Expression,
-    pub(crate) catches_any: bool,
     pub(crate) variable: Option<Variable>,
     pub(crate) body: Vec<Statement>,
 }
@@ -2680,7 +2698,7 @@ enum ConditionalDelimiter {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TryDelimiter {
-    Catch(bool),
+    Catch,
     Else,
     Finally,
     End,
@@ -3170,7 +3188,6 @@ fn invalid_member_name(name: &str) -> bool {
             | "else"
             | "try"
             | "catch"
-            | "catch_excep"
             | "finally"
             | "raise"
             | "as"
@@ -3392,7 +3409,7 @@ impl<'a> Parser<'a> {
                     if is_builtin_type(parent)
                         && !matches!(
                             parent.as_str(),
-                            "exception" | "standard_exception" | "error"
+                            "std::base_exception" | "std::exception" | "error"
                         )
                     {
                         return Err(Error {
@@ -3407,7 +3424,7 @@ impl<'a> Parser<'a> {
                     if !classes.contains_key(parent)
                         && !matches!(
                             parent.as_str(),
-                            "exception" | "standard_exception" | "error"
+                            "std::base_exception" | "std::exception" | "error"
                         )
                     {
                         return Err(Error {
@@ -3813,10 +3830,7 @@ impl<'a> Parser<'a> {
             if find_class_method(&classes, &mixins, &definition.name, name).is_none()
                 && !self.functions.contains_key(name)
                 && (classes.contains_key(name.as_str())
-                    || matches!(
-                        name.as_str(),
-                        "exception" | "standard_exception" | "error" | "progression"
-                    ))
+                    || matches!(name.as_str(), "exception" | "error" | "progression"))
             {
                 continue;
             }
@@ -3858,10 +3872,7 @@ impl<'a> Parser<'a> {
         for (name, names, line, column) in &self.calls {
             let Some(specs) = self.functions.get(name) else {
                 if classes.contains_key(name.as_str())
-                    || matches!(
-                        name.as_str(),
-                        "exception" | "standard_exception" | "error" | "progression"
-                    )
+                    || matches!(name.as_str(), "exception" | "error" | "progression")
                 {
                     continue;
                 }
@@ -4086,11 +4097,8 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.skip_space()?;
             }
-            if self.at_keyword("catch_excep") {
-                return Ok((statements, TryDelimiter::Catch(true)));
-            }
             if self.at_keyword("catch") {
-                return Ok((statements, TryDelimiter::Catch(false)));
+                return Ok((statements, TryDelimiter::Catch));
             }
             if self.at_keyword("else") {
                 return Ok((statements, TryDelimiter::Else));
@@ -4120,9 +4128,8 @@ impl<'a> Parser<'a> {
         let mut finally_body = Vec::new();
         let mut has_finally = false;
 
-        while let TryDelimiter::Catch(catches_any) = delimiter {
-            let keyword_len = if catches_any { 11 } else { 5 };
-            for _ in 0..keyword_len {
+        while matches!(delimiter, TryDelimiter::Catch) {
+            for _ in 0..5 {
                 self.advance();
             }
             self.skip_inline_space()?;
@@ -4151,7 +4158,6 @@ impl<'a> Parser<'a> {
                 let (catch_body, next_delimiter) = self.try_block()?;
                 catches.push(CatchClause {
                     selector,
-                    catches_any,
                     variable: Some(variable),
                     body: catch_body,
                 });
@@ -4172,7 +4178,6 @@ impl<'a> Parser<'a> {
             let (catch_body, next_delimiter) = self.try_block()?;
             catches.push(CatchClause {
                 selector,
-                catches_any,
                 variable,
                 body: catch_body,
             });
@@ -4563,7 +4568,11 @@ impl<'a> Parser<'a> {
         let parent = if self.peek() == Some('<') {
             self.advance();
             self.skip_inline_space()?;
-            Some(self.identifier()?.to_owned())
+            Some(if self.source[self.offset..].starts_with("std::") {
+                self.standard_type_name()?
+            } else {
+                canonical_builtin_type(self.identifier()?).to_owned()
+            })
         } else {
             None
         };
@@ -5369,15 +5378,15 @@ impl<'a> Parser<'a> {
 
     fn type_name(&mut self) -> Result<String, Error> {
         let name = if self.source[self.offset..].starts_with("std::") {
-            self.timestamp_name()?
+            self.standard_type_name()?
         } else if self.peek() == Some('$') {
             let name = self.builtin_name()?;
             if !is_builtin_type(name) && !is_builtin_collection_type(name) {
                 return Err(self.error(format!("undefined built-in type '{name}'")));
             }
-            name.to_owned()
+            canonical_builtin_type(name).to_owned()
         } else {
-            self.identifier()?.to_owned()
+            canonical_builtin_type(self.identifier()?).to_owned()
         };
         self.skip_inline_space()?;
         if self.peek() == Some('<') {
@@ -5399,7 +5408,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn timestamp_name(&mut self) -> Result<String, Error> {
+    fn standard_type_name(&mut self) -> Result<String, Error> {
         let mut parts = vec![self.identifier()?.to_owned()];
         while self.source[self.offset..].starts_with("::") {
             self.advance();
@@ -5407,10 +5416,15 @@ impl<'a> Parser<'a> {
             parts.push(self.identifier()?.to_owned());
         }
         let name = parts.join("::");
-        if name != "std::time::timestamp" {
+        if !matches!(
+            name.as_str(),
+            "std::time::timestamp" | "std::base_exception" | "std::exception"
+        ) {
             return Err(self.error(format!("unknown standard type '{name}'")));
         }
-        self.uses_timestamp = true;
+        if name == "std::time::timestamp" {
+            self.uses_timestamp = true;
+        }
         Ok(name)
     }
 
@@ -5541,9 +5555,9 @@ impl<'a> Parser<'a> {
                 if !is_builtin_type(name) {
                     return Err(self.error(format!("undefined built-in type '{name}'")));
                 }
-                name.to_owned()
+                canonical_builtin_type(name).to_owned()
             } else {
-                self.identifier()?.to_owned()
+                canonical_builtin_type(self.identifier()?).to_owned()
             };
             value = Expression::Cast(Box::new(value), target);
         }
@@ -5834,7 +5848,7 @@ impl<'a> Parser<'a> {
     fn primary(&mut self) -> Result<Expression, Error> {
         match self.peek() {
             Some('s') if self.source[self.offset..].starts_with("std::") => {
-                Ok(Expression::TypeValue(self.timestamp_name()?))
+                Ok(Expression::TypeValue(self.standard_type_name()?))
             }
             Some('$') if self.source[self.offset..].starts_with("$b") => {
                 let name = self.builtin_name()?;
@@ -5842,7 +5856,9 @@ impl<'a> Parser<'a> {
                 if name == "println" {
                     Ok(Expression::FunctionValue(name.to_owned()))
                 } else if is_builtin_type(name) {
-                    Ok(Expression::TypeValue(name.to_owned()))
+                    Ok(Expression::TypeValue(
+                        canonical_builtin_type(name).to_owned(),
+                    ))
                 } else if is_builtin_collection_type(name) {
                     self.parameterized_type(name)
                 } else {
@@ -6147,14 +6163,18 @@ impl<'a> Parser<'a> {
                             }
                             return Ok(Expression::ImplicitTypeValue(
                                 owner.clone(),
-                                name.to_owned(),
+                                if builtin {
+                                    canonical_builtin_type(name).to_owned()
+                                } else {
+                                    name.to_owned()
+                                },
                                 kind,
                                 builtin,
                             ));
                         }
                     }
                     return Ok(if builtin {
-                        Expression::TypeValue(name.to_owned())
+                        Expression::TypeValue(canonical_builtin_type(name).to_owned())
                     } else {
                         Expression::NamedValue(name.to_owned())
                     });

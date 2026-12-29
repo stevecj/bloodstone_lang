@@ -541,24 +541,26 @@ constructor for contexts.
 
 ### Exceptions
 
-`exception` has no constructor arguments or instance members.
-`standard_exception` subclasses it and takes one `message` argument of type
-`any`; `error` subclasses `standard_exception`. Exception classes can be
+`std::base_exception` has no constructor arguments or instance members.
+`std::exception` subclasses it and takes one `message` argument of type
+`any`; the built-in name `exception` is an alias for `std::exception`.
+`error` also subclasses `std::exception`. Exception classes can be
 subclassed in Bloodstone. Standard exceptions stringify as
 `<class-name>: <message>`. If a message cannot be converted to a string,
 the representation uses `exception message object could not be converted`.
 
-Use `raise` to throw an exception. A `catch` clause handles only
-`standard_exception` and its subclasses; `catch_excep` can handle any
-exception. Each clause takes a type or an array of types. Add `as name` to
+Use `raise` to throw an exception. Each `catch` clause takes a type or an
+array of types descended from `std::base_exception`, so
+`catch exception` handles ordinary exceptions while
+`catch std::base_exception` explicitly handles any exception. `break` and
+`continue` are separate control flow and cannot be caught. Add `as name` to
 bind the caught object. A statically known invalid type in `catch` is a
-compile error; an invalid type selected dynamically is a runtime error.
-Exceptions outside the `standard_exception` hierarchy pass through `catch`.
-The optional `else` body runs when the `try` body completes without throwing,
+compile error; an invalid type selected dynamically is a runtime error. The
+optional `else` body runs when the `try` body completes without throwing,
 and `finally` runs on normal completion, exceptions, and returns.
 
 ```ruby
-class ParseFailure < standard_exception
+class ParseFailure < exception
 end
 
 def main()
@@ -616,7 +618,8 @@ Classes can inherit from one programmer-defined class with
 their methods override inherited methods, and method calls dispatch to the
 most-derived implementation. A subclass instance can be used where its
 parent type is expected. Built-in types cannot be inherited, except for the
-`exception`, `standard_exception`, and `error` hierarchy described above.
+`std::base_exception`, `std::exception`, and `error` hierarchy described
+above. `exception` is an alias for `std::exception`.
 
 Members are accessed directly as `instance.name` or
 `instance.name = value`; they must have been declared in the class body

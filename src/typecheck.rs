@@ -67,8 +67,8 @@ fn primitive_key_type(name: &str) -> bool {
 
 fn builtin_exception_parent(name: &str) -> Option<&'static str> {
     match name {
-        "standard_exception" => Some("exception"),
-        "error" => Some("standard_exception"),
+        "std::exception" => Some("std::base_exception"),
+        "error" => Some("std::exception"),
         _ => None,
     }
 }
@@ -216,8 +216,8 @@ impl Checker {
                 | "f32"
                 | "f64"
                 | "progression"
-                | "exception"
-                | "standard_exception"
+                | "std::base_exception"
+                | "std::exception"
                 | "error"
                 | "class"
                 | "func"
@@ -293,40 +293,29 @@ impl Checker {
         false
     }
 
-    fn validate_catch_selector(
-        &self,
-        selector: &Expression,
-        catches_any: bool,
-    ) -> Result<(), Error> {
+    fn validate_catch_selector(&self, selector: &Expression) -> Result<(), Error> {
         match selector {
             Expression::Array(values) => {
                 for value in values {
-                    self.validate_catch_selector(value, catches_any)?;
+                    self.validate_catch_selector(value)?;
                 }
             }
             Expression::NamedValue(name) if self.classes.contains_key(name) => {
-                let expected = if catches_any {
-                    "exception"
-                } else {
-                    "standard_exception"
-                };
-                if !self.is_subclass(name, expected) {
+                if !self.is_subclass(name, "std::base_exception") {
                     return Err(self.error(format!(
-                        "catch type '{name}' is not a subtype of '{expected}'"
+                        "catch type '{name}' is not a subtype of 'std::base_exception'"
                     )));
                 }
             }
             Expression::TypeValue(name)
-                if matches!(name.as_str(), "exception" | "standard_exception" | "error") =>
+                if matches!(
+                    name.as_str(),
+                    "std::base_exception" | "std::exception" | "error"
+                ) =>
             {
-                let expected = if catches_any {
-                    "exception"
-                } else {
-                    "standard_exception"
-                };
-                if !self.is_subclass(name, expected) {
+                if !self.is_subclass(name, "std::base_exception") {
                     return Err(self.error(format!(
-                        "catch type '{name}' is not a subtype of '{expected}'"
+                        "catch type '{name}' is not a subtype of 'std::base_exception'"
                     )));
                 }
             }
@@ -341,6 +330,19 @@ impl Checker {
             _ => {}
         }
         Ok(())
+    }
+
+    fn catches_only_standard_exception(&self, selector: &Expression) -> bool {
+        match selector {
+            Expression::Array(values) => values
+                .iter()
+                .all(|value| self.catches_only_standard_exception(value)),
+            Expression::NamedValue(name) if self.classes.contains_key(name) => {
+                self.is_subclass(name, "std::exception")
+            }
+            Expression::TypeValue(name) => self.is_subclass(name, "std::exception"),
+            _ => false,
+        }
     }
 
     fn varying_method(&self, class: &str, name: &str, class_side: bool) -> bool {
@@ -833,7 +835,7 @@ impl Checker {
                                 .or_else(|| info.methods.contains_key(name).then(|| "func".into()))
                         })
                         .or_else(|| {
-                            (matches!(receiver.as_str(), "standard_exception" | "error")
+                            (matches!(receiver.as_str(), "std::exception" | "error")
                                 && name == "message")
                                 .then(|| "any".into())
                         })
@@ -843,8 +845,11 @@ impl Checker {
             Expression::Method(receiver, name, arguments) => {
                 if name == "new" {
                     if let Expression::TypeValue(ty) = receiver.as_ref() {
-                        if matches!(ty.as_str(), "exception" | "standard_exception" | "error") {
-                            let parameters = if ty == "exception" {
+                        if matches!(
+                            ty.as_str(),
+                            "std::base_exception" | "std::exception" | "error"
+                        ) {
+                            let parameters = if ty == "std::base_exception" {
                                 Vec::new()
                             } else {
                                 vec![(
@@ -1347,7 +1352,7 @@ impl Checker {
                     self.body(body, variables, class, return_type, false)?;
                     for clause in catches {
                         self.position.set(position);
-                        self.validate_catch_selector(&clause.selector, clause.catches_any)?;
+                        self.validate_catch_selector(&clause.selector)?;
                         let selector_type = self.expression(&clause.selector, variables, class)?;
                         if selector_type != "any"
                             && selector_type != "type"
@@ -1364,10 +1369,10 @@ impl Checker {
                         if let Some(variable) = clause.variable {
                             variables.insert(
                                 variable.id,
-                                if clause.catches_any {
-                                    "any".into()
+                                if self.catches_only_standard_exception(&clause.selector) {
+                                    "std::exception".into()
                                 } else {
-                                    "standard_exception".into()
+                                    "any".into()
                                 },
                             );
                         }
@@ -1384,7 +1389,7 @@ impl Checker {
                 }
                 Statement::Raise(value) => {
                     let actual = self.expression(value, variables, class)?;
-                    if actual != "any" && !self.is_subclass(&actual, "exception") {
+                    if actual != "any" && !self.is_subclass(&actual, "std::base_exception") {
                         return Err(
                             self.error(format!("raise requires an exception, got {actual}"))
                         );
@@ -1432,7 +1437,7 @@ fn class_info(
     info.parent = class.parent.clone();
     let mut parent = class.parent.as_deref();
     while let Some(name) = parent {
-        if matches!(name, "standard_exception" | "error") {
+        if matches!(name, "std::exception" | "error") {
             info.fields.insert("message".into(), "any".into());
             break;
         }

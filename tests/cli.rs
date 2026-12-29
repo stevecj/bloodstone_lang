@@ -3035,7 +3035,7 @@ def main()
         continue
       end
       break
-    catch_excep exception
+    catch std::base_exception
       println('caught control transfer')
     finally
       println(count)
@@ -5332,11 +5332,11 @@ fn exception_hierarchy_and_handlers() {
     let source = dir.path("exceptions.bls");
     fs::write(
         &source,
-        r#"class BaseFailure < standard_exception
+        r#"class BaseFailure < exception
 end
 class ChildFailure < BaseFailure
 end
-class PlainException < exception
+class PlainException < std::base_exception
 end
 class BadMessage
   def $.str()
@@ -5362,9 +5362,10 @@ def return_from_finally() -> string
   end
 end
 def main()
-  println(standard_exception.new('base'))
+  println(exception.new('base'))
+  println(std::exception.new('qualified'))
   println(error.new(42))
-  println(standard_exception.new(BadMessage.new()))
+  println(std::exception.new(BadMessage.new()))
   try
     fail()
   catch [BaseFailure, ChildFailure] as caught
@@ -5377,17 +5378,17 @@ def main()
   end
   try
     raise PlainException.new()
-  catch_excep [exception] as caught
+  catch std::base_exception as caught
     println(caught)
   end
   try
     raise error.new('caught error')
-  catch standard_exception as caught
+  catch std::exception as caught
     println(caught)
   end
   try
     null
-  catch [standard_exception]
+  catch [exception]
     println('wrong catch')
   else
     println('else')
@@ -5404,33 +5405,31 @@ end
     assert_success(&output);
     assert_eq!(
         run_program(&dir.path("exceptions")),
-        b"standard_exception: base\nerror: 42\nstandard_exception: exception message object could not be converted\nbroken\nChildFailure: broken\nexception finally\n#<PlainException>\nerror: caught error\nelse\nnormal finally\nreturn finally\nreturned\noverridden\n"
+        b"std::exception: base\nstd::exception: qualified\nerror: 42\nstd::exception: exception message object could not be converted\nbroken\nChildFailure: broken\nexception finally\n#<PlainException>\nerror: caught error\nelse\nnormal finally\nreturn finally\nreturned\noverridden\n"
     );
 }
 
 #[test]
-fn catch_rejects_non_standard_exception_types() {
+fn catch_rejects_non_exception_types() {
     let dir = TestDir::new();
     let source = dir.path("invalid_catch.bls");
     fs::write(
         &source,
-        "def main()\n  try\n    raise exception.new()\n  catch [exception]\n    null\n  end\nend\n",
+        "def main()\n  try\n    raise std::base_exception.new()\n  catch [progression]\n    null\n  end\nend\n",
     )
     .unwrap();
     let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
     assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("not a subtype of 'standard_exception'")
-    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not an exception type"));
 }
 
 #[test]
-fn catch_does_not_handle_base_exceptions() {
+fn catch_exception_does_not_handle_base_exceptions() {
     let dir = TestDir::new();
     let source = dir.path("base_exception.bls");
     fs::write(
         &source,
-        "def main()\n  try\n    raise exception.new()\n  catch [standard_exception]\n    println('wrong catch')\n  finally\n    println('finally')\n  end\nend\n",
+        "def main()\n  try\n    raise std::base_exception.new()\n  catch [exception]\n    println('wrong catch')\n  finally\n    println('finally')\n  end\nend\n",
     )
     .unwrap();
     let compiled = compiler().arg(&source).output().unwrap();
@@ -5442,12 +5441,12 @@ fn catch_does_not_handle_base_exceptions() {
 }
 
 #[test]
-fn catch_rejects_dynamic_non_standard_types_at_runtime() {
+fn catch_rejects_dynamic_non_exception_types_at_runtime() {
     let dir = TestDir::new();
     let source = dir.path("dynamic_catch.bls");
     fs::write(
         &source,
-        "def selector() -> type\n  exception\nend\ndef main()\n  try\n    raise standard_exception.new('failure')\n  catch selector()\n    println('wrong catch')\n  end\nend\n",
+        "def selector() -> type\n  progression\nend\ndef main()\n  try\n    raise exception.new('failure')\n  catch selector()\n    println('wrong catch')\n  end\nend\n",
     )
     .unwrap();
     let compiled = compiler().arg(&source).output().unwrap();
@@ -5455,6 +5454,6 @@ fn catch_rejects_dynamic_non_standard_types_at_runtime() {
     let output = Command::new(dir.path("dynamic_catch")).output().unwrap();
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("not a subtype of 'standard_exception'")
+        String::from_utf8_lossy(&output.stderr).contains("not a subtype of 'std::base_exception'")
     );
 }

@@ -59,7 +59,7 @@ fn _bloodstone_raise(value: BloodstoneValue) -> ! {
         eprintln!("bloodstone: raise requires an exception object");
         std::process::exit(1);
     };
-    if !_bloodstone_is_a(object.borrow().class, "exception") {
+    if !_bloodstone_is_a(object.borrow().class, "std::base_exception") {
         eprintln!("bloodstone: raise requires an exception object");
         std::process::exit(1);
     }
@@ -129,7 +129,7 @@ fn _bloodstone_restore_raised(value: BloodstoneValue) {
     BLOODSTONE_PENDING.with(|pending| pending.borrow_mut().raised = Some(value));
 }
 
-fn _bloodstone_selector_type(value: &BloodstoneValue, catches_any: bool) -> &str {
+fn _bloodstone_selector_type(value: &BloodstoneValue) -> &str {
     let name = match value {
         BloodstoneValue::ClassRef(name) => *name,
         BloodstoneValue::Type(name) => name.as_str(),
@@ -138,23 +138,14 @@ fn _bloodstone_selector_type(value: &BloodstoneValue, catches_any: bool) -> &str
             std::process::exit(1);
         }
     };
-    let expected = if catches_any {
-        "exception"
-    } else {
-        "standard_exception"
-    };
-    if !_bloodstone_is_a(name, expected) {
-        eprintln!("bloodstone: catch type '{name}' is not a subtype of '{expected}'");
+    if !_bloodstone_is_a(name, "std::base_exception") {
+        eprintln!("bloodstone: catch type '{name}' is not a subtype of 'std::base_exception'");
         std::process::exit(1);
     }
     name
 }
 
-fn _bloodstone_exception_matches(
-    exception: &BloodstoneValue,
-    selector: &BloodstoneValue,
-    catches_any: bool,
-) -> bool {
+fn _bloodstone_exception_matches(exception: &BloodstoneValue, selector: &BloodstoneValue) -> bool {
     let BloodstoneValue::Object(exception) = exception else {
         return false;
     };
@@ -163,12 +154,12 @@ fn _bloodstone_exception_matches(
         BloodstoneValue::Array(types) => {
             let mut matches = false;
             for ty in types.clone().into_values() {
-                let expected = _bloodstone_selector_type(&ty, catches_any);
+                let expected = _bloodstone_selector_type(&ty);
                 matches |= _bloodstone_is_a(actual, expected);
             }
             matches
         }
-        value => _bloodstone_is_a(actual, _bloodstone_selector_type(value, catches_any)),
+        value => _bloodstone_is_a(actual, _bloodstone_selector_type(value)),
     }
 }
 
@@ -720,8 +711,8 @@ fn _bloodstone_is_callable(value: &BloodstoneValue) -> bool {
         BloodstoneValue::Type(name) => {
             matches!(
                 name.as_str(),
-                "exception"
-                    | "standard_exception"
+                "std::base_exception"
+                    | "std::exception"
                     | "error"
                     | "progression"
                     | "std::time::timestamp"
@@ -920,7 +911,7 @@ fn _bloodstone_parameterized_type(name: &str, arguments: Vec<BloodstoneValue>) -
 }
 
 fn _bloodstone_new_collection(ty: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
-    if matches!(ty, "exception" | "standard_exception" | "error") {
+    if matches!(ty, "std::base_exception" | "std::exception" | "error") {
         return _bloodstone_new_exception(ty, arguments);
     }
     #[cfg(bloodstone_timestamp)]
