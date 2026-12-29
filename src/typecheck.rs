@@ -221,6 +221,7 @@ impl Checker {
                 | "error"
                 | "class"
                 | "func"
+                | "callable"
                 | "type"
                 | "std::time::timestamp"
         ) || self.classes.contains_key(name)
@@ -263,6 +264,7 @@ impl Checker {
             || actual == "any"
             || expected == actual
             || (expected == "type" && actual == "class")
+            || (expected == "callable" && matches!(actual, "func" | "class" | "type"))
             || self.is_subclass(actual, expected)
             || self
                 .classes
@@ -659,7 +661,10 @@ impl Checker {
             Expression::ContextValue => "context".into(),
             Expression::Invoke(function, arguments) => {
                 let callable = self.expression(function, variables, class)?;
-                if callable != "func" && callable != "any" {
+                if !matches!(
+                    callable.as_str(),
+                    "func" | "class" | "type" | "callable" | "any"
+                ) {
                     return Err(self.error(format!("{callable} is not callable")));
                 }
                 for argument in arguments {
@@ -683,7 +688,27 @@ impl Checker {
                 if let Some(signature) = self.functions.get(name) {
                     self.arguments(arguments, signature, variables, class)?;
                     signature.result.clone()
+                } else if let Some(info) = self.classes.get(name) {
+                    if arguments.iter().any(
+                        |argument| matches!(argument, Expression::Keyword(name, _) if name == "$context"),
+                    ) {
+                        for argument in arguments {
+                            self.expression(argument, variables, class)?;
+                        }
+                        "any".into()
+                    } else if let Some(init) = info.methods.get("init") {
+                        self.arguments(arguments, init, variables, class)?;
+                        name.clone()
+                    } else {
+                        for argument in arguments {
+                            self.expression(argument, variables, class)?;
+                        }
+                        name.clone()
+                    }
                 } else {
+                    for argument in arguments {
+                        self.expression(argument, variables, class)?;
+                    }
                     "any".into()
                 }
             }

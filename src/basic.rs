@@ -724,6 +724,7 @@ fn is_builtin_type(name: &str) -> bool {
             | "error"
             | "class"
             | "func"
+            | "callable"
             | "type"
     )
 }
@@ -1415,6 +1416,23 @@ fn emit_dispatch(
             ));
         }
     }
+    for statement in statements {
+        if let Statement::Class(class) = statement {
+            if !statements.iter().any(|statement| matches!(statement, Statement::Function { name, .. } if name == &class.name)) {
+                output.push_str(&format!(
+                    "        {:?} => _bloodstone_apply(BloodstoneValue::ClassRef({:?}), arguments),\n",
+                    class.name, class.name
+                ));
+            }
+        }
+    }
+    for name in ["exception", "standard_exception", "error", "progression"] {
+        if !statements.iter().any(|statement| matches!(statement, Statement::Function { name: function, .. } if function == name)) {
+            output.push_str(&format!(
+                "        {name:?} => _bloodstone_apply(BloodstoneValue::Type({name:?}.into()), arguments),\n"
+            ));
+        }
+    }
     output.push_str("        _ => unreachable!(\"function checked at compile time\"),\n    }\n}\n");
     output.push_str(r#"
 fn _bloodstone_display_method_name(name: &str) -> String {
@@ -2057,6 +2075,7 @@ fn _bloodstone_implicit_call_value(receiver: BloodstoneValue, name: &str) -> Blo
             ));
         }
     }
+    emit_implicit_constructor_values(output, statements);
     output.push_str(
         r#"        _ => {
             eprintln!("bloodstone: undefined function or method '{name}'");
@@ -2118,6 +2137,7 @@ fn _bloodstone_implicit_class_call_value(receiver: BloodstoneValue, name: &str) 
             ));
         }
     }
+    emit_implicit_constructor_values(output, statements);
     output.push_str(
         r#"        _ => {
             eprintln!("bloodstone: undefined function or class method '{name}'");
@@ -2127,6 +2147,33 @@ fn _bloodstone_implicit_class_call_value(receiver: BloodstoneValue, name: &str) 
 }
 "#,
     );
+}
+
+fn emit_implicit_constructor_values(output: &mut String, statements: &[Statement]) {
+    let functions: HashSet<_> = statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::Function { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for statement in statements {
+        if let Statement::Class(class) = statement {
+            if !functions.contains(class.name.as_str()) {
+                output.push_str(&format!(
+                    "        {:?} => BloodstoneValue::ClassRef({:?}),\n",
+                    class.name, class.name
+                ));
+            }
+        }
+    }
+    for name in ["exception", "standard_exception", "error", "progression"] {
+        if !functions.contains(name) {
+            output.push_str(&format!(
+                "        {name:?} => BloodstoneValue::Type({name:?}.into()),\n"
+            ));
+        }
+    }
 }
 
 fn emit_block_body(body: &[Statement], inside_try: bool) -> String {
@@ -3612,7 +3659,12 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        for (name, names, line, column) in &self.constructors {
+        let direct_constructors = self.calls.iter().filter(|(name, names, _, _)| {
+            !self.functions.contains_key(name)
+                && classes.contains_key(name.as_str())
+                && !names.iter().any(|name| name.as_deref() == Some("$context"))
+        });
+        for (name, names, line, column) in self.constructors.iter().chain(direct_constructors) {
             let class = classes.get(name.as_str()).ok_or_else(|| Error {
                 line: *line,
                 column: *column,
@@ -3655,6 +3707,16 @@ impl<'a> Parser<'a> {
             if find_class_field(&classes, &definition.name, name).is_some() {
                 continue;
             }
+            if find_class_method(&classes, &mixins, &definition.name, name).is_none()
+                && !self.functions.contains_key(name)
+                && (classes.contains_key(name.as_str())
+                    || matches!(
+                        name.as_str(),
+                        "exception" | "standard_exception" | "error" | "progression"
+                    ))
+            {
+                continue;
+            }
             let specs = find_class_method(&classes, &mixins, &definition.name, name)
                 .and_then(|entry| match entry.method {
                     Statement::Function {
@@ -3691,12 +3753,27 @@ impl<'a> Parser<'a> {
             }
         }
         for (name, names, line, column) in &self.calls {
-            let specs = self.functions.get(name).ok_or_else(|| Error {
-                line: *line,
-                column: *column,
-                message: format!("undefined function '{name}'"),
-            })?;
-            check_call(specs, names, &format!("function '{name}'"), "").map_err(|message| {
+            let Some(specs) = self.functions.get(name) else {
+                if classes.contains_key(name.as_str())
+                    || matches!(
+                        name.as_str(),
+                        "exception" | "standard_exception" | "error" | "progression"
+                    )
+                {
+                    continue;
+                }
+                return Err(Error {
+                    line: *line,
+                    column: *column,
+                    message: format!("undefined function '{name}'"),
+                });
+            };
+            let names: Vec<_> = names
+                .iter()
+                .filter(|name| name.as_deref() != Some("$context"))
+                .cloned()
+                .collect();
+            check_call(specs, &names, &format!("function '{name}'"), "").map_err(|message| {
                 Error {
                     line: *line,
                     column: *column,
@@ -5797,8 +5874,13 @@ impl<'a> Parser<'a> {
                         ));
                         return Ok(Expression::ImplicitCall(name.to_owned(), arguments));
                     }
-                    self.calls
-                        .push((name.to_owned(), argument_names(&arguments), line, column));
+                    let mut names = argument_names(&arguments);
+                    if arguments.iter().any(
+                        |argument| matches!(argument, Expression::Keyword(name, _) if name == "$context"),
+                    ) {
+                        names.push(Some("$context".into()));
+                    }
+                    self.calls.push((name.to_owned(), names, line, column));
                     return Ok(Expression::Call(name.to_owned(), arguments));
                 }
                 if let Some(variable) = self.variables.get(name).copied() {

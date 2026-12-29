@@ -207,7 +207,8 @@ Types are optional: write `name: type = value` for a variable or member,
 `argument: type` for a parameter, and `-> type` after a function's
 parameters for its return value. Supported types are `any`, `null_type`,
 `bool`, `string`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`,
-`f32`, `f64`, `func`, `class`, `type`, `progression`, `array<type>`, the
+`f32`, `f64`, `func`, `callable`, `class`, `type`, `progression`,
+`array<type>`, the
 map types described below, `std::time::timestamp`, and programmer-defined
 class and mixin names. Numeric values convert automatically when the
 target can represent every value of the known source type exactly. For
@@ -446,8 +447,18 @@ designated callback parameter and a function value.
 Functions are values of type `func`. They can be stored, passed, returned,
 and called through variables or other expressions. Built-ins such as
 `println` and methods such as `concat` can also be saved as function
-values. Calling a non-function is an error. The callable is evaluated
-before its arguments; arguments are evaluated in source order.
+values. Functions and class values can both be used as `callable` values,
+as can constructible built-in type values such as `progression` and
+`array<i16>`. A `func` annotation still accepts only functions. A value
+of type `type` is checked at runtime when used as a `callable`; not all
+type values are constructible. Other instances are not callable.
+
+Calling a class or constructible built-in type invokes its `new`
+constructor, so `Person('Ada')` and `array<i16>(1, 2)` can be used
+instead of `Person.new('Ada')` and `array<i16>.new(1, 2)`. The existing
+`new` forms remain available. Calling a non-callable value is an error.
+The callable is evaluated before its arguments; arguments are evaluated
+in source order.
 
 The reserved qualifier `$b` explicitly selects a built-in function or
 type, such as `$b.println` or `$b.i8`. It works even when a local variable

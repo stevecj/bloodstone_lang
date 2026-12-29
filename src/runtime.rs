@@ -72,7 +72,10 @@ fn _bloodstone_return(value: BloodstoneValue) -> ! {
 }
 
 fn _bloodstone_take_raised(payload: &(dyn std::any::Any + Send)) -> Option<BloodstoneValue> {
-    if !matches!(payload.downcast_ref::<BloodstonePanic>(), Some(BloodstonePanic::Raised)) {
+    if !matches!(
+        payload.downcast_ref::<BloodstonePanic>(),
+        Some(BloodstonePanic::Raised)
+    ) {
         return None;
     }
     BLOODSTONE_PENDING.with(|pending| pending.borrow_mut().raised.take())
@@ -131,10 +134,7 @@ fn _bloodstone_exception_matches(
             }
             matches
         }
-        value => _bloodstone_is_a(
-            actual,
-            _bloodstone_selector_type(value, catches_any),
-        ),
+        value => _bloodstone_is_a(actual, _bloodstone_selector_type(value, catches_any)),
     }
 }
 
@@ -666,10 +666,31 @@ fn _bloodstone_apply(
                 _bloodstone_call_bound(&**call, function.context.clone(), arguments)
             }
         },
+        value if _bloodstone_is_callable(&value) => {
+            _bloodstone_apply(_bloodstone_get_member(value, "new"), arguments)
+        }
         other => {
             eprintln!("bloodstone: {} is not callable", other.kind());
             std::process::exit(1);
         }
+    }
+}
+
+fn _bloodstone_is_callable(value: &BloodstoneValue) -> bool {
+    match value {
+        BloodstoneValue::Function(_) | BloodstoneValue::ClassRef(_) => true,
+        BloodstoneValue::Type(name) => {
+            matches!(
+                name.as_str(),
+                "exception"
+                    | "standard_exception"
+                    | "error"
+                    | "progression"
+                    | "std::time::timestamp"
+            ) || name.starts_with("array<")
+                || _bloodstone_map_type(name).is_some()
+        }
+        _ => false,
     }
 }
 
@@ -1239,6 +1260,7 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
         ("class", BloodstoneValue::ClassRef(_)) => true,
         ("type", BloodstoneValue::Type(_) | BloodstoneValue::ClassRef(_)) => true,
         ("func", BloodstoneValue::Function(_)) => true,
+        ("callable", value) => _bloodstone_is_callable(value),
         _ => false,
     };
     if matches {

@@ -48,6 +48,140 @@ fn run_program(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn callable_functions_classes_and_constructible_types() {
+    let dir = TestDir::new();
+    let source = dir.path("callable.bls");
+    fs::write(
+        &source,
+        r#"
+def apply(factory: callable, value)
+  factory(value)
+end
+def increment(value)
+  value + 1
+end
+def main()
+  operation: callable = increment
+  println(operation(3))
+  maker: callable = Person
+  println(maker('Ada').name)
+  println(apply(Person, 'Grace').name)
+  println(Person(name = 'Lin').name)
+  println(Person.new('Rae').name)
+  println(Person('Jo').make().name)
+  println(Person($context = Replacement.context()).$.repr())
+  numbers: callable = array<i16>
+  println(numbers(1i8, 2i8))
+  println(array<i16>(3i8, 4i8))
+  println(map_mut<string, i16>('x', 5i8).length())
+  println(progression(4).start)
+  println($b.progression(5).start)
+  kind: type = array<i16>
+  factory: callable = kind
+  println(factory(6i8))
+  constructor: func = Person.new
+  println(constructor('Eve').name)
+end
+class Person
+  var name = ''
+  def init(name: string)
+    @name = name
+  end
+  def make()
+    Person('Nested')
+  end
+end
+class Replacement
+  def class.context(){ $context }
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("callable")),
+        b"4\nAda\nGrace\nLin\nRae\nNested\n#<Replacement>\n[1i16, 2i16]\n[3i16, 4i16]\n1\n4\n5\n[6i16]\nEve\n"
+    );
+}
+
+#[test]
+fn callable_rejects_noncallable_values_and_preserves_func() {
+    let dir = TestDir::new();
+    let source = dir.path("not_callable.bls");
+    for (program, expected) in [
+        (
+            "class Person\nend\ndef use(value: func){}\ndef main(){ use(Person) }",
+            "expected func",
+        ),
+        (
+            "class Person\nend\ndef main(){ value = Person()\n value() }",
+            "not callable",
+        ),
+        (
+            "class Person\n def init(name: string){}\nend\ndef main(){ Person(1) }",
+            "expected string",
+        ),
+        (
+            "class Person\n def init(name){}\nend\ndef main(){ Person() }",
+            "expects 1 constructor argument",
+        ),
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg(&source).output().unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for value in ["i16", "Person()"] {
+        fs::write(
+            &source,
+            format!("class Person\nend\ndef main()\n value: any = {value}\n factory: callable = value\n return\nend\n"),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("not_callable")).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("expected callable"));
+    }
+}
+
+#[test]
+fn callable_name_resolution_preserves_function_and_local_shadowing() {
+    let dir = TestDir::new();
+    let source = dir.path("callable_shadowing.bls");
+    fs::write(
+        &source,
+        r#"
+class Factory
+end
+def Factory()
+  'function'
+end
+def progression()
+  'shadowed'
+end
+def invoke(Factory: callable)
+  Factory()
+end
+def main()
+  println(Factory())
+  println(progression())
+  println(invoke(Factory.new).$.repr())
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("callable_shadowing")),
+        b"function\nshadowed\n#<Factory>\n"
+    );
+}
+
+#[test]
 fn enclosed_comments_compile_and_run() {
     let dir = TestDir::new();
     let source = dir.path("comments.bls");
@@ -81,13 +215,13 @@ def render(value: std::time::timestamp) -> string
   value.$.str()
 end
 def main()
-  epoch: std::time::timestamp = std::time::timestamp.new(0, 0)
+  epoch: std::time::timestamp = std::time::timestamp(0, 0)
   println(epoch)
   println(render(std::time::timestamp.new(0, 500_000_000)))
   println(std::time::timestamp.new(-2, 999_999_999))
   println(std::time::timestamp.new(nanosecond = -500_000_000, second = 0))
   timestamp_type: type = std::time::timestamp
-  make: func = timestamp_type.new
+  make: callable = timestamp_type
   println(make(123_456_789, 0))
   epochs: array<std::time::timestamp> = [epoch]
   println(epochs)
