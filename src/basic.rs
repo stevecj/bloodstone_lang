@@ -682,6 +682,13 @@ pub(super) fn closure_bindings(body: &[Statement]) -> Vec<usize> {
                     statements(finally_body, bindings);
                 }
                 Statement::Raise(value) => expression(value, bindings),
+                Statement::PostfixIf {
+                    statement,
+                    condition,
+                } => {
+                    expression(condition, bindings);
+                    statements(std::slice::from_ref(statement.as_ref()), bindings);
+                }
                 Statement::Loop { body } => statements(body, bindings),
                 _ => {}
             }
@@ -2473,6 +2480,25 @@ fn emit_statement(
         Statement::Continue => {
             output.push_str("    _bloodstone_loop_control(BloodstoneLoopControl::Continue);\n");
         }
+        Statement::PostfixIf {
+            statement,
+            condition,
+        } => {
+            let mut branch = String::from("{\n");
+            let mut emitted = String::new();
+            emit_statement(&mut emitted, statement, true, inside_try, inside_loop);
+            branch.push_str(&emitted);
+            branch.push('}');
+            let expression = format!(
+                "{{ if {} {branch} else {{ BloodstoneValue::Null }} }}",
+                condition.truthy_rust()
+            );
+            if is_last {
+                output.push_str(&format!("    {expression}\n"));
+            } else {
+                output.push_str(&format!("    let _ = {expression};\n"));
+            }
+        }
         Statement::Raise(value) => {
             output.push_str(&format!(
                 "    _bloodstone_raise({});\n",
@@ -2556,6 +2582,10 @@ pub(crate) enum Statement {
         finally_body: Vec<Statement>,
     },
     Raise(Expression),
+    PostfixIf {
+        statement: Box<Statement>,
+        condition: Expression,
+    },
     Loop {
         body: Vec<Statement>,
     },
@@ -4191,7 +4221,41 @@ impl<'a> Parser<'a> {
     }
 
     fn statement(&mut self) -> Result<Statement, Error> {
-        self.statement_positions.push((self.line, self.column));
+        let position = (self.line, self.column);
+        let position_index = self.statement_positions.len();
+        self.statement_positions.push(position);
+        let variables = self.variables.clone();
+        let mutable_variables = self.mutable_variables.clone();
+        let statement = self.statement_core()?;
+        self.skip_inline_space()?;
+        if !self.at_keyword("if") {
+            return Ok(statement);
+        }
+        if !self.in_function {
+            return Err(self.error("postfix 'if' is only allowed inside a function"));
+        }
+
+        let after_variables = std::mem::replace(&mut self.variables, variables);
+        let after_mutable_variables =
+            std::mem::replace(&mut self.mutable_variables, mutable_variables);
+        let condition = (|| {
+            self.advance();
+            self.advance();
+            self.skip_inline_space()?;
+            self.expression()
+        })();
+        self.variables = after_variables;
+        self.mutable_variables = after_mutable_variables;
+        let condition = condition?;
+        self.statement_positions
+            .insert(position_index + 1, position);
+        Ok(Statement::PostfixIf {
+            statement: Box::new(statement),
+            condition,
+        })
+    }
+
+    fn statement_core(&mut self) -> Result<Statement, Error> {
         if !self.in_function
             && !self.at_keyword("def")
             && !self.at_keyword("class")

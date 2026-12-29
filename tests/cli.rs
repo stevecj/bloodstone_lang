@@ -2904,6 +2904,41 @@ end
 }
 
 #[test]
+fn postfix_if_evaluates_its_condition_before_the_statement() {
+    let dir = TestDir::new();
+    let source = dir.path("postfix_if.bls");
+    fs::write(
+        &source,
+        r#"def main()
+  var count = 0
+  count = count + 1 if count < 1
+  count = count + 1 if count < 1
+  println(count) if count > 0
+  println('wrong') if count < 0
+end
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert_eq!(run_program(&dir.path("postfix_if")), b"1\n");
+}
+
+#[test]
+fn postfix_if_condition_does_not_see_its_statement_bindings() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_postfix_if.bls");
+    fs::write(&source, "def main()\n  created = 1 if created\nend\n").unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("undefined variable 'created'"),
+        "unexpected error: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn compiles_and_runs_loop_control() {
     let dir = TestDir::new();
     let source = dir.path("loop_control.bls");
@@ -2913,13 +2948,9 @@ fn compiles_and_runs_loop_control() {
   var count = 0
   loop
     count = count + 1
-    if count < 3
-      continue
-    end
+    continue if count < 3
     println(count)
-    if count >= 5
-      break
-    end
+    break if count >= 5
   end
 
   var outer = 0

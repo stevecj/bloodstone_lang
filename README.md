@@ -183,6 +183,13 @@ end
 
 Only `false` and `null` are falsy. Every other value is truthy.
 
+Append `if condition` to a statement to execute it conditionally. The
+condition is evaluated before the statement:
+
+```ruby
+println('ready') if enabled
+```
+
 Use `loop ... end` for an unconditional loop. `break` exits the nearest
 enclosing loop, and `continue` skips to its next iteration. Both statements
 must be inside a loop in the same function or closure.
@@ -191,13 +198,9 @@ must be inside a loop in the same function or closure.
 var count = 0
 loop
   count = count + 1
-  if count < 3
-    continue
-  end
+  continue if count < 3
   println(count)
-  if count >= 5
-    break
-  end
+  break if count >= 5
 end
 ```
 

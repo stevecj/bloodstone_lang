@@ -1315,6 +1315,28 @@ impl Checker {
                     "null_type".into()
                 }
                 Statement::Break | Statement::Continue => continue,
+                Statement::PostfixIf {
+                    statement,
+                    condition,
+                } => {
+                    let position = self.position.get();
+                    self.expression(condition, variables, class)?;
+                    self.position.set(position);
+                    self.body(
+                        std::slice::from_mut(statement.as_mut()),
+                        variables,
+                        class,
+                        return_type,
+                        is_last,
+                    )?;
+                    if is_last {
+                        self.position.set(position);
+                        if let Some(expected) = return_type {
+                            self.compatible(expected, "null_type")?;
+                        }
+                    }
+                    continue;
+                }
                 Statement::Try {
                     body,
                     catches,
@@ -1620,6 +1642,13 @@ fn collect_positions(
                 collect_positions(else_body, positions, output);
             }
             Statement::Loop { body } => collect_positions(body, positions, output),
+            Statement::PostfixIf {
+                statement,
+                condition,
+            } => {
+                collect_positions(std::slice::from_ref(statement.as_ref()), positions, output);
+                collect_expression_positions(condition, positions, output);
+            }
             Statement::Try {
                 body,
                 catches,
