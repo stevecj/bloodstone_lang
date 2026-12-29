@@ -464,7 +464,7 @@ fn emit_function(
         output.push_str("    let _bloodstone_result = (|| -> BloodstoneValue {\n");
     }
     for (index, statement) in body.iter().enumerate() {
-        emit_statement(output, statement, index + 1 == body.len(), false);
+        emit_statement(output, statement, index + 1 == body.len(), false, false);
     }
     if body.is_empty() {
         output.push_str("    BloodstoneValue::Null\n");
@@ -549,6 +549,7 @@ fn emit_closure(closure: &Closure) -> String {
             &mut output,
             statement,
             index + 1 == closure.body.len(),
+            false,
             false,
         );
     }
@@ -681,6 +682,7 @@ pub(super) fn closure_bindings(body: &[Statement]) -> Vec<usize> {
                     statements(finally_body, bindings);
                 }
                 Statement::Raise(value) => expression(value, bindings),
+                Statement::Loop { body } => statements(body, bindings),
                 _ => {}
             }
         }
@@ -2188,13 +2190,19 @@ fn emit_implicit_constructor_values(output: &mut String, statements: &[Statement
     }
 }
 
-fn emit_block_body(body: &[Statement], inside_try: bool) -> String {
+fn emit_block_body(body: &[Statement], inside_try: bool, inside_loop: bool) -> String {
     if body.is_empty() {
         return "BloodstoneValue::Null".into();
     }
     let mut output = String::new();
     for (index, statement) in body.iter().enumerate() {
-        emit_statement(&mut output, statement, index + 1 == body.len(), inside_try);
+        emit_statement(
+            &mut output,
+            statement,
+            index + 1 == body.len(),
+            inside_try,
+            inside_loop,
+        );
     }
     output
 }
@@ -2205,9 +2213,10 @@ fn emit_try_expression(
     else_body: &[Statement],
     finally_body: &[Statement],
     inside_try: bool,
+    inside_loop: bool,
 ) -> String {
     let mut output = String::from("{\n    let _bloodstone_try_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n        let _bloodstone_try_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n");
-    output.push_str(&emit_block_body(body, true));
+    output.push_str(&emit_block_body(body, true, inside_loop));
     output.push_str(
         "\n        }));\n        match _bloodstone_try_result {\n            Ok(value) => {\n",
     );
@@ -2215,7 +2224,7 @@ fn emit_try_expression(
         output.push_str("                value\n");
     } else {
         output.push_str("                let _ = value;\n");
-        output.push_str(&emit_block_body(else_body, true));
+        output.push_str(&emit_block_body(else_body, true, inside_loop));
         output.push('\n');
     }
     output.push_str("            }\n            Err(_bloodstone_payload) => {\n                if let Some(_bloodstone_exception) = _bloodstone_take_raised(&*_bloodstone_payload) {\n");
@@ -2236,7 +2245,7 @@ fn emit_try_expression(
                 variable.id
             ));
         }
-        output.push_str(&emit_block_body(&clause.body, true));
+        output.push_str(&emit_block_body(&clause.body, true, inside_loop));
         output.push('\n');
         output.push_str("                    }\n");
     }
@@ -2247,15 +2256,15 @@ fn emit_try_expression(
     }
     output.push_str("                } else {\n                    std::panic::resume_unwind(_bloodstone_payload)\n                }\n            }\n        }\n    }));\n");
     output.push_str("    let _bloodstone_finally_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n");
-    output.push_str(&emit_block_body(finally_body, true));
+    output.push_str(&emit_block_body(finally_body, true, inside_loop));
     output.push_str("\n    }));\n    match _bloodstone_finally_outcome {\n        Ok(_) => match _bloodstone_try_outcome {\n            Ok(value) => value,\n            Err(_bloodstone_payload) => {\n                if let Some(_bloodstone_returned) = _bloodstone_take_returned(&*_bloodstone_payload) {\n");
-    if inside_try {
+    if inside_try || inside_loop {
         output.push_str("                    _bloodstone_return(_bloodstone_returned)\n");
     } else {
         output.push_str("                    return _bloodstone_returned;\n");
     }
     output.push_str("                }\n                std::panic::resume_unwind(_bloodstone_payload)\n            }\n        },\n        Err(_bloodstone_payload) => {\n            if let Some(_bloodstone_returned) = _bloodstone_take_returned(&*_bloodstone_payload) {\n");
-    if inside_try {
+    if inside_try || inside_loop {
         output.push_str("                _bloodstone_return(_bloodstone_returned)\n");
     } else {
         output.push_str("                return _bloodstone_returned;\n");
@@ -2264,7 +2273,13 @@ fn emit_try_expression(
     output
 }
 
-fn emit_statement(output: &mut String, statement: &Statement, is_last: bool, inside_try: bool) {
+fn emit_statement(
+    output: &mut String,
+    statement: &Statement,
+    is_last: bool,
+    inside_try: bool,
+    inside_loop: bool,
+) {
     match statement {
         Statement::Assign {
             variable,
@@ -2324,7 +2339,7 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool, ins
                 output.push_str(&format!("    let _ = {};\n", value.rust()));
             }
         }
-        Statement::Return(value) if inside_try => {
+        Statement::Return(value) if inside_try || inside_loop => {
             let value = value
                 .as_ref()
                 .map(Expression::bloodstone_rust)
@@ -2386,6 +2401,7 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool, ins
                             statement,
                             index + 1 == body.len(),
                             inside_try,
+                            inside_loop,
                         );
                     }
                     branch.push_str(&emitted);
@@ -2414,13 +2430,48 @@ fn emit_statement(output: &mut String, statement: &Statement, is_last: bool, ins
             else_body,
             finally_body,
         } => {
-            let expression =
-                emit_try_expression(body, catches, else_body, finally_body, inside_try);
+            let expression = emit_try_expression(
+                body,
+                catches,
+                else_body,
+                finally_body,
+                inside_try,
+                inside_loop,
+            );
             if is_last {
                 output.push_str(&format!("    {expression}\n"));
             } else {
                 output.push_str(&format!("    let _ = {expression};\n"));
             }
+        }
+        Statement::Loop { body } => {
+            let mut expression = String::from(
+                "loop {\n    let _bloodstone_loop_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n",
+            );
+            expression.push_str(&emit_block_body(body, inside_try, true));
+            expression.push_str(
+                "\n    }));\n    match _bloodstone_loop_outcome {\n        Ok(_) => (),\n        Err(_bloodstone_payload) => match _bloodstone_take_loop_control(&*_bloodstone_payload) {\n            Some(BloodstoneLoopControl::Break) => break,\n            Some(BloodstoneLoopControl::Continue) => continue,\n            None => {\n                if let Some(_bloodstone_returned) = _bloodstone_take_returned(&*_bloodstone_payload) {\n",
+            );
+            if inside_try || inside_loop {
+                expression
+                    .push_str("                    _bloodstone_return(_bloodstone_returned)\n");
+            } else {
+                expression.push_str("                    return _bloodstone_returned;\n");
+            }
+            expression.push_str(
+                "                }\n                std::panic::resume_unwind(_bloodstone_payload)\n            }\n        },\n    }\n}",
+            );
+            if is_last {
+                output.push_str(&format!("    {expression}\n    BloodstoneValue::Null\n"));
+            } else {
+                output.push_str(&format!("    let _ = {expression};\n"));
+            }
+        }
+        Statement::Break => {
+            output.push_str("    _bloodstone_loop_control(BloodstoneLoopControl::Break);\n");
+        }
+        Statement::Continue => {
+            output.push_str("    _bloodstone_loop_control(BloodstoneLoopControl::Continue);\n");
         }
         Statement::Raise(value) => {
             output.push_str(&format!(
@@ -2505,6 +2556,11 @@ pub(crate) enum Statement {
         finally_body: Vec<Statement>,
     },
     Raise(Expression),
+    Loop {
+        body: Vec<Statement>,
+    },
+    Break,
+    Continue,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3054,6 +3110,7 @@ struct Parser<'a> {
     implicit_calls: Vec<ScopedCall>,
     statement_positions: Vec<(usize, usize)>,
     grouping_depth: usize,
+    loop_depth: usize,
     next_variable_id: usize,
     closure_frames: Vec<ClosureFrame>,
     uses_timestamp: bool,
@@ -3069,6 +3126,9 @@ fn invalid_member_name(name: &str) -> bool {
             | "metaclass"
             | "mixin"
             | "return"
+            | "loop"
+            | "break"
+            | "continue"
             | "self"
             | "super"
             | "null"
@@ -3134,6 +3194,7 @@ impl<'a> Parser<'a> {
             implicit_calls: Vec::new(),
             statement_positions: Vec::new(),
             grouping_depth: 0,
+            loop_depth: 0,
             next_variable_id: 0,
             closure_frames: Vec::new(),
             uses_timestamp: false,
@@ -3872,6 +3933,47 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn loop_body(&mut self) -> Result<Vec<Statement>, Error> {
+        let mut statements = Vec::new();
+        loop {
+            self.skip_space()?;
+            while self.peek() == Some(';') {
+                self.advance();
+                self.skip_space()?;
+            }
+            if self.at_keyword("end") {
+                for _ in 0..3 {
+                    self.advance();
+                }
+                return Ok(statements);
+            }
+            if self.peek().is_none() {
+                return Err(self.error("expected 'end' to close loop"));
+            }
+            statements.push(self.statement()?);
+            self.skip_inline_space()?;
+            if !matches!(self.peek(), None | Some('\n' | ';')) {
+                return Err(self.error("expected a newline or ';' after the statement"));
+            }
+        }
+    }
+
+    fn loop_statement(&mut self) -> Result<Statement, Error> {
+        self.skip_inline_space()?;
+        if self.peek() == Some('\n') {
+            self.advance();
+        } else if self.peek() == Some(';') {
+            self.advance();
+            self.skip_inline_space()?;
+        } else {
+            return Err(self.error("expected a newline or ';' after loop header"));
+        }
+        self.loop_depth += 1;
+        let body = self.loop_body();
+        self.loop_depth -= 1;
+        Ok(Statement::Loop { body: body? })
+    }
+
     fn conditional_block(&mut self) -> Result<(Vec<Statement>, ConditionalDelimiter), Error> {
         let mut statements = Vec::new();
         loop {
@@ -4105,6 +4207,30 @@ impl<'a> Parser<'a> {
             }
             return self.conditional();
         }
+        if self.at_keyword("loop") {
+            for _ in 0..4 {
+                self.advance();
+            }
+            return self.loop_statement();
+        }
+        if self.at_keyword("break") {
+            for _ in 0..5 {
+                self.advance();
+            }
+            if self.loop_depth == 0 {
+                return Err(self.error("'break' is only allowed inside a loop"));
+            }
+            return Ok(Statement::Break);
+        }
+        if self.at_keyword("continue") {
+            for _ in 0..8 {
+                self.advance();
+            }
+            if self.loop_depth == 0 {
+                return Err(self.error("'continue' is only allowed inside a loop"));
+            }
+            return Ok(Statement::Continue);
+        }
         if self.at_keyword("try") {
             for _ in 0..3 {
                 self.advance();
@@ -4189,6 +4315,9 @@ impl<'a> Parser<'a> {
                     | "if"
                     | "elif"
                     | "else"
+                    | "loop"
+                    | "break"
+                    | "continue"
             ) {
                 return Err(self.error(format!("cannot declare variable '{name}'")));
             }
@@ -4234,6 +4363,9 @@ impl<'a> Parser<'a> {
                         | "if"
                         | "elif"
                         | "else"
+                        | "loop"
+                        | "break"
+                        | "continue"
                 ) {
                     return Err(self.error(format!("cannot assign to '{name}'")));
                 }
@@ -4736,6 +4868,9 @@ impl<'a> Parser<'a> {
                         | "return"
                         | "self"
                         | "super"
+                        | "loop"
+                        | "break"
+                        | "continue"
                         | "null"
                         | "true"
                         | "false"
@@ -4832,6 +4967,9 @@ impl<'a> Parser<'a> {
                 | "null"
                 | "self"
                 | "super"
+                | "loop"
+                | "break"
+                | "continue"
         ) || (name == "println" && self.current_class.is_none() && self.current_mixin.is_none())
         {
             return Err(self.error(format!("cannot define function '{name}'")));
@@ -4949,6 +5087,9 @@ impl<'a> Parser<'a> {
                         | "if"
                         | "elif"
                         | "else"
+                        | "loop"
+                        | "break"
+                        | "continue"
                 ) {
                     return Err(self.error(format!("invalid parameter name '{param}'")));
                 }
@@ -5062,7 +5203,10 @@ impl<'a> Parser<'a> {
         if !nested && method_kind == MethodKind::Function {
             self.functions.insert(name.clone(), parameter_specs.clone());
         }
-        let body = self.block(true, braced)?;
+        let outer_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        let body = self.block(true, braced);
+        self.loop_depth = outer_loop_depth;
+        let body = body?;
         self.in_function = nested;
         self.current_method_kind = outer_method_kind;
         self.variables = outer_variables;

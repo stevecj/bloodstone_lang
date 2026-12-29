@@ -2904,6 +2904,126 @@ end
 }
 
 #[test]
+fn compiles_and_runs_loop_control() {
+    let dir = TestDir::new();
+    let source = dir.path("loop_control.bls");
+    fs::write(
+        &source,
+        r#"def main()
+  var count = 0
+  loop
+    count = count + 1
+    if count < 3
+      continue
+    end
+    println(count)
+    if count >= 5
+      break
+    end
+  end
+
+  var outer = 0
+  loop
+    outer = outer + 1
+    var inner = 0
+    loop
+      inner = inner + 1
+      if inner < 2
+        continue
+      end
+      println(outer * 10 + inner)
+      break
+    end
+    if outer >= 2
+      break
+    end
+  end
+
+  loop
+    def nested(){ 'nested closure' }
+    println(nested())
+    break
+  end
+end
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert_eq!(
+        run_program(&dir.path("loop_control")),
+        b"3\n4\n5\n12\n22\nnested closure\n"
+    );
+}
+
+#[test]
+fn rejects_loop_control_outside_its_function_local_loop() {
+    for (source, message) in [
+        ("break", "'break' is only allowed inside a loop"),
+        ("continue", "'continue' is only allowed inside a loop"),
+        (
+            "loop\n  def closure()\n    break\n  end\nend",
+            "'break' is only allowed inside a loop",
+        ),
+    ] {
+        let dir = TestDir::new();
+        let source_path = dir.path("invalid_loop_control.bls");
+        fs::write(&source_path, format!("def main()\n{source}\nend\n")).unwrap();
+        let output = compiler().arg(&source_path).output().unwrap();
+        assert!(!output.status.success(), "unexpectedly accepted {source:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "unexpected error for {source:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn loop_control_runs_finally_and_preserves_returns() {
+    let dir = TestDir::new();
+    let source = dir.path("loop_finally.bls");
+    fs::write(
+        &source,
+        r#"def returned()
+  loop
+    try
+      return 'returned'
+    finally
+      println('return finally')
+    end
+  end
+end
+
+def main()
+  var count = 0
+  loop
+    count = count + 1
+    try
+      if count < 2
+        continue
+      end
+      break
+    catch_excep exception
+      println('caught control transfer')
+    finally
+      println(count)
+    end
+  end
+  println(returned())
+end
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert_eq!(
+        run_program(&dir.path("loop_finally")),
+        b"1\n2\nreturn finally\nreturned\n"
+    );
+}
+
+#[test]
 fn conditional_truthiness_preserves_effects_without_cloning_bindings() {
     let dir = TestDir::new();
     let source = dir.path("truthiness.bls");

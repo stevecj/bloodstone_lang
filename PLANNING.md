@@ -137,6 +137,16 @@ protocols, finite and endless indexing and length, membership semantics,
 type parameters and static property types, mutable endpoints, equality,
 and the behavior of user-defined stepping operations remain open.
 
+## Loop control
+
+The Basic compiler implements `loop ... end`, with `break` and `continue`
+targeting the nearest enclosing loop in the same function or closure.
+Named transfers to an outer loop remain tentative. Bloodstone is expected
+to use iterator methods that invoke closures, so such transfers would cross
+callback boundaries. Define how they propagate through iterator methods,
+remain distinct from exceptions, and interact with cleanup before committing
+to the feature.
+
 ## Exceptions
 
 Exception handling is implemented; see the README for the current behavior.

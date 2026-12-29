@@ -53,8 +53,8 @@ invoking `rustc` directly. Other generated programs remain self-contained.
 
 Module scope permits only function, class, and mixin declarations.
 Executable statements, including variable assignments, expressions,
-conditionals, and `println` calls, must be inside functions or methods.
-Class member defaults are declarations, not executable assignments.
+conditionals, loops, and `println` calls, must be inside functions or
+methods. Class member defaults are declarations, not executable assignments.
 
 An executable starts in the top-level `main` function of its main module.
 `main` takes no arguments and returns `null`; its return annotation may be
@@ -182,6 +182,24 @@ end
 ```
 
 Only `false` and `null` are falsy. Every other value is truthy.
+
+Use `loop ... end` for an unconditional loop. `break` exits the nearest
+enclosing loop, and `continue` skips to its next iteration. Both statements
+must be inside a loop in the same function or closure.
+
+```ruby
+var count = 0
+loop
+  count = count + 1
+  if count < 3
+    continue
+  end
+  println(count)
+  if count >= 5
+    break
+  end
+end
+```
 
 An immediately following period belongs to an unsuffixed integer literal,
 so `1.$.str()` is invalid: use `(1).$.str()` instead. A second period or a

@@ -1310,6 +1310,11 @@ impl Checker {
                     self.body(else_body, variables, class, return_type, is_last)?;
                     continue;
                 }
+                Statement::Loop { body } => {
+                    self.body(body, variables, class, return_type, false)?;
+                    "null_type".into()
+                }
+                Statement::Break | Statement::Continue => continue,
                 Statement::Try {
                     body,
                     catches,
@@ -1614,6 +1619,7 @@ fn collect_positions(
                 }
                 collect_positions(else_body, positions, output);
             }
+            Statement::Loop { body } => collect_positions(body, positions, output),
             Statement::Try {
                 body,
                 catches,
@@ -1631,6 +1637,7 @@ fn collect_positions(
             Statement::Raise(value) => {
                 collect_expression_positions(value, positions, output);
             }
+            Statement::Break | Statement::Continue => {}
             _ => {}
         }
     }

@@ -32,6 +32,15 @@ enum BloodstoneValue {
 enum BloodstonePanic {
     Raised,
     Returned,
+    LoopBreak,
+    LoopContinue,
+}
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+enum BloodstoneLoopControl {
+    Break,
+    Continue,
 }
 
 #[derive(Default)]
@@ -71,6 +80,20 @@ fn _bloodstone_return(value: BloodstoneValue) -> ! {
     std::panic::panic_any(BloodstonePanic::Returned)
 }
 
+#[allow(dead_code)]
+fn _bloodstone_loop_control(control: BloodstoneLoopControl) -> ! {
+    BLOODSTONE_PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        pending.raised = None;
+        pending.returned = None;
+    });
+    let panic = match control {
+        BloodstoneLoopControl::Break => BloodstonePanic::LoopBreak,
+        BloodstoneLoopControl::Continue => BloodstonePanic::LoopContinue,
+    };
+    std::panic::panic_any(panic)
+}
+
 fn _bloodstone_take_raised(payload: &(dyn std::any::Any + Send)) -> Option<BloodstoneValue> {
     if !matches!(
         payload.downcast_ref::<BloodstonePanic>(),
@@ -89,6 +112,17 @@ fn _bloodstone_take_returned(payload: &(dyn std::any::Any + Send)) -> Option<Blo
         return None;
     }
     BLOODSTONE_PENDING.with(|pending| pending.borrow_mut().returned.take())
+}
+
+#[allow(dead_code)]
+fn _bloodstone_take_loop_control(
+    payload: &(dyn std::any::Any + Send),
+) -> Option<BloodstoneLoopControl> {
+    match payload.downcast_ref::<BloodstonePanic>() {
+        Some(BloodstonePanic::LoopBreak) => Some(BloodstoneLoopControl::Break),
+        Some(BloodstonePanic::LoopContinue) => Some(BloodstoneLoopControl::Continue),
+        _ => None,
+    }
 }
 
 fn _bloodstone_restore_raised(value: BloodstoneValue) {
