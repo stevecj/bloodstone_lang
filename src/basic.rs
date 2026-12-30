@@ -821,7 +821,6 @@ fn is_builtin_type(name: &str) -> bool {
             | "std::overflow_error"
             | "std::signal"
             | "std::exit"
-            | "error"
             | "class"
             | "func"
             | "callable"
@@ -832,7 +831,6 @@ fn is_builtin_type(name: &str) -> bool {
 fn canonical_builtin_type(name: &str) -> &str {
     match name {
         "exception" => "std::exception",
-        "error" => "std::exception",
         _ => name,
     }
 }
@@ -1604,7 +1602,6 @@ fn emit_dispatch(
     }
     for (name, type_name) in [
         ("exception", "std::exception"),
-        ("error", "std::exception"),
         ("progression", "progression"),
     ] {
         if !statements.iter().any(|statement| matches!(statement, Statement::Function { name: function, .. } if function == name)) {
@@ -3996,7 +3993,7 @@ impl<'a> Parser<'a> {
                 && !self.functions.contains_key(name)
                 && (classes.contains_key(name.as_str())
                     || is_builtin_exception_type(name)
-                    || matches!(name.as_str(), "exception" | "error" | "progression"))
+                    || matches!(name.as_str(), "exception" | "progression"))
             {
                 continue;
             }
@@ -4039,7 +4036,7 @@ impl<'a> Parser<'a> {
             let Some(specs) = self.functions.get(name) else {
                 if classes.contains_key(name.as_str())
                     || is_builtin_exception_type(name)
-                    || matches!(name.as_str(), "exception" | "error" | "progression")
+                    || matches!(name.as_str(), "exception" | "progression")
                 {
                     continue;
                 }

@@ -260,7 +260,6 @@ impl Checker {
                 | "std::overflow_error"
                 | "std::signal"
                 | "std::exit"
-                | "error"
                 | "class"
                 | "func"
                 | "callable"

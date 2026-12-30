@@ -591,7 +591,6 @@ std::base_exception
 ```
 
 The built-in name `exception` is an alias for `std::exception`.
-`error` is a compatibility alias for `std::exception`.
 Exceptions descending from `std::exception` take one `message` argument
 of type `any`. `std::base_exception`, `std::signal`, and `std::exit`
 take no constructor arguments.
@@ -618,7 +617,7 @@ end
 def main()
   try
     raise ParseFailure.new('invalid input')
-  catch [ParseFailure, error] as problem
+  catch [ParseFailure, std::io_error] as problem
     println(problem)
   else
     println('success')
@@ -672,8 +671,8 @@ Classes can inherit from one programmer-defined class with
 their methods override inherited methods, and method calls dispatch to the
 most-derived implementation. A subclass instance can be used where its
 parent type is expected. Built-in types cannot be inherited, except for the
-exception hierarchy described above. `exception` and `error` are aliases
-for `std::exception`.
+exception hierarchy described above. `exception` is an alias for
+`std::exception`.
 
 Members are accessed directly as `instance.name` or
 `instance.name = value`; they must have been declared in the class body

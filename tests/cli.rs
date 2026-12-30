@@ -185,7 +185,7 @@ def main()
   println(file.closed?())
   try
     file.print('closed')
-  catch error as problem
+  catch std::io_error as problem
     println(problem.message)
   end
 
@@ -202,7 +202,7 @@ def main()
   var exclusive_failed = false
   try
     std::file::open({exclusive_path:?}, 'x')
-  catch error
+  catch std::io_error
     exclusive_failed = true
   end
   println(exclusive_failed)
@@ -210,7 +210,7 @@ def main()
   var unsupported_mode_failed = false
   try
     std::file::open({unsupported_path:?}, 'w+')
-  catch error
+  catch std::io_error
     unsupported_mode_failed = true
   end
   println(unsupported_mode_failed)
@@ -252,14 +252,14 @@ def main()
     std::file::open({output:?}, 'w') <- def $_(file)
       escaped = file
       file.print('before exception')
-      raise error.new('callback failed')
+      raise exception.new('callback failed')
     end
-  catch error
+  catch exception
   end
   println(escaped.closed?())
   try
     escaped.println('after exception')
-  catch error as problem
+  catch std::io_error as problem
     println(problem.message)
   end
 end
@@ -5485,8 +5485,8 @@ end
         r#"def main()
   map: map_mut<string, i8> = {'a' => 1}
   try
-    map.each() <- def $_(key, value){ raise error('stop') }
-  catch error
+    map.each() <- def $_(key, value){ raise exception('stop') }
+  catch exception
     map.insert('b', 2)
   end
   println(map.length())
@@ -5910,6 +5910,45 @@ fn reports_source_and_command_line_errors() {
 }
 
 #[test]
+fn error_is_not_a_builtin_exception_alias() {
+    let dir = TestDir::new();
+    let source = dir.path("error_identifier.bls");
+    fs::write(
+        &source,
+        r#"def error()
+  'function'
+end
+def main()
+  println(error())
+  error = 'variable'
+  println(error)
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("error_identifier")),
+        b"function\nvariable\n"
+    );
+
+    for (body, expected) in [
+        ("$b.error", "undefined built-in 'error'"),
+        ("value: error = null", "unknown type 'error'"),
+        ("error()", "undefined function"),
+    ] {
+        fs::write(&source, format!("def main()\n  {body}\nend\n")).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{body}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{body}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn exception_hierarchy_and_handlers() {
     let dir = TestDir::new();
     let source = dir.path("exceptions.bls");
@@ -5939,7 +5978,7 @@ def return_from_try() -> string
 end
 def return_from_finally() -> string
   try
-    raise error.new('suppressed')
+    raise exception.new('suppressed')
   finally
     return 'overridden'
   end
@@ -5947,7 +5986,7 @@ end
 def main()
   println(exception.new('base'))
   println(std::exception.new('qualified'))
-  println(error.new(42))
+  println(exception.new(42))
   println(std::exception.new(BadMessage.new()))
   try
     fail()
@@ -5965,7 +6004,7 @@ def main()
     println(caught)
   end
   try
-    raise error.new('caught error')
+    raise exception.new('caught error')
   catch std::exception as caught
     println(caught)
   end
