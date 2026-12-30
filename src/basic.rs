@@ -406,9 +406,9 @@ fn emit_call_arguments(output: &mut String, specs: &[ParameterSpec], receiver: b
             output.push_str(", ");
         }
         if spec.variadic {
-            output.push_str(
-                "Some(BloodstoneValue::Array(std::mem::take(&mut _bloodstone_bound.rest).into()))",
-            );
+            output.push_str(&format!(
+                "Some(_bloodstone_variadic_argument(_bloodstone_bound.values[{index}].take(), std::mem::take(&mut _bloodstone_bound.rest)))"
+            ));
         } else {
             output.push_str(&format!("_bloodstone_bound.values[{index}].take()"));
         }
@@ -519,7 +519,7 @@ fn emit_closure(closure: &Closure) -> String {
         .enumerate()
     {
         let value = if spec.variadic {
-            "BloodstoneValue::Array(std::mem::take(&mut _bloodstone_bound.rest).into())".to_owned()
+            format!("_bloodstone_variadic_argument(_bloodstone_bound.values[{index}].take(), std::mem::take(&mut _bloodstone_bound.rest))")
         } else if let Some(default) = &spec.default {
             format!(
                 "_bloodstone_bound.values[{index}].take().unwrap_or_else(|| {})",

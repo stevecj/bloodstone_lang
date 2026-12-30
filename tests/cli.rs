@@ -1636,6 +1636,105 @@ fn variadic_arguments_check_dynamic_types_and_method_arity() {
 }
 
 #[test]
+fn variadic_parameters_accept_keyword_arrays_across_dispatch() {
+    let dir = TestDir::new();
+    let source = dir.path("variadic_keyword.bls");
+    fs::write(
+        &source,
+        r#"
+def collect(label, *items: i16, suffix = '!')
+  println(label.concat(suffix))
+  items
+end
+def rebind(var *items)
+  items = 'changed'
+  items
+end
+def collect_any(*items)
+  items
+end
+def apply(*items, &callback = def $_(values){ values })
+  callback(items)
+end
+class Box
+  var count = 0u64
+  def init(*items)
+    @count = items.length()
+  end
+  def items(*items: i16)
+    items
+  end
+end
+def main()
+  println(collect('typed', items = [1i8, 2i8], suffix = '?'))
+  println(collect('empty', items = []))
+  println(collect('nested', items = [3i16]))
+  println(collect_any([1, 2]))
+  println(apply(items = [7]) <- def $_(values){ values.length() })
+  println(rebind(items = [1]))
+  box = Box.new(items = [1, 2])
+  println(box.count)
+  println(box.items(items = [4i8]))
+  callback = def $_(*items: i16){ items }
+  println(callback(items = [5i8]))
+  saved = collect
+  println(saved('saved', items = [6i8]))
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("variadic_keyword")),
+        b"typed?\n[1i16, 2i16]\nempty!\n[]\nnested!\n[3i16]\n[[1i8, 2i8]]\n1\nchanged\n2\n[4i16]\n[5i16]\nsaved!\n[6i16]\n"
+    );
+}
+
+#[test]
+fn variadic_keyword_arguments_reject_invalid_values() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_variadic_keyword.bls");
+    for (program, expected) in [
+        (
+            "def f(*xs)\nend\ndef main()\n f(1, xs = [])\nend",
+            "multiple values for argument 'xs'",
+        ),
+        (
+            "def f(*xs)\nend\ndef main()\n f(xs = [], xs = [])\nend",
+            "duplicate keyword argument 'xs'",
+        ),
+        (
+            "def f(*xs: i16)\nend\ndef main()\n f(xs = ['bad'])\nend",
+            "type mismatch",
+        ),
+        (
+            "def f(var *xs)\nend\ndef main()\n f(xs = 1)\nend",
+            "type mismatch",
+        ),
+    ] {
+        fs::write(&source, program).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{program}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{program}: {output:?}"
+        );
+    }
+    for (program, expected) in [
+        ("def f(var *xs)\nend\ndef identity(x)\n x\nend\ndef main()\n f(xs = identity(1))\nend", "expected array, got"),
+        ("def f(*xs: i16)\nend\ndef identity(x)\n x\nend\ndef main()\n f(xs = identity([1, 'bad']))\nend", "expected i16, got string"),
+        ("def f(*xs)\nend\ndef main()\n saved = f\n saved(1, xs = [])\nend", "multiple values for argument 'xs'"),
+        ("def main()\n '{}'.fmt(values = [1])\n return\nend", "unexpected keyword argument 'values'"),
+    ] {
+        fs::write(&source, program).unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("invalid_variadic_keyword")).output().unwrap();
+        assert!(!output.status.success(), "{program}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected), "{program}: {output:?}");
+    }
+}
+
+#[test]
 fn arrays_support_generic_types_indexing_and_length() {
     let dir = TestDir::new();
     let source = dir.path("arrays.bls");

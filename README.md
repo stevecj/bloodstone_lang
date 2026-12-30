@@ -445,9 +445,15 @@ A `*name` parameter collects any remaining positional arguments into an
 array, including an empty array when none remain. It works in functions,
 methods, and constructors. An annotation such as
 `*items: i16` applies to each collected argument; inside the function,
-`items` has type `array<i16>`. Use `var *items` to allow rebinding the
+`items` has type `array<i16>`. Alternatively, pass an array using the
+parameter name, as in `show('colors', items = ['red', 'blue'])`. Its
+elements are checked and converted just like positional arguments. Passing
+both positional values for the variadic parameter and its keyword argument
+is an error, even if the keyword array is empty. A positional array is one
+argument, not an unpacked sequence. Use `var *items` to allow rebinding the
 parameter. Parameters after `*name`, or after a solitary `*`, are
-keyword-only and must have defaults.
+keyword-only and must have defaults. Built-in functions and constructors
+retain their documented argument names and behavior.
 
 Default expressions are evaluated at call time, in parameter order, only
 when the corresponding argument is omitted. They can refer to earlier

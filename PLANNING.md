@@ -198,6 +198,17 @@ finalizing either form.
 
 ## Functions and closures
 
+When additional read-compatible sequence types are supported as keyword
+arguments for variadic parameters, snapshot inputs whose length can change.
+Fixed-size inputs with replaceable slots should remain live views when their
+element-type guarantees satisfy the parameter without conversion or
+per-read validation. Otherwise, eagerly validate and convert to a snapshot.
+If positional-only parameters are introduced, allow variadic parameters to
+opt out of keyword binding using the same positional-only mechanism.
+Consider a compiler warning when an unintended snapshot can be detected
+statically. Defer that warning until compiler warning conventions, including
+ways to suppress individual warnings, have been designed.
+
 Allow a `def` inside a function or method to create a closure. A function
 definition returns the function it defines. A named definition also binds
 that function to its name; `def $_` creates an anonymous function without

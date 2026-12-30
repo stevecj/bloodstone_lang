@@ -420,6 +420,13 @@ fn _bloodstone_builtin_fmt(
     context: std::rc::Rc<BloodstoneContext>,
     arguments: Vec<BloodstoneValue>,
 ) -> BloodstoneValue {
+    if arguments
+        .iter()
+        .any(|value| matches!(value, BloodstoneValue::Keyword("values", _)))
+    {
+        eprintln!("bloodstone: fmt: unexpected keyword argument 'values'");
+        std::process::exit(1);
+    }
     let template = match &context.receiver {
         BloodstoneValue::String(value) => value,
         other => {
@@ -1332,6 +1339,20 @@ fn _bloodstone_timestamp_construct(name: &str, arguments: Vec<BloodstoneValue>) 
     }
     let _ = (name, arguments);
     unreachable!()
+}
+
+fn _bloodstone_variadic_argument(
+    keyword: Option<BloodstoneValue>,
+    rest: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    match keyword {
+        Some(value @ BloodstoneValue::Array(_)) => value,
+        Some(value) => {
+            eprintln!("bloodstone: expected array, got {}", value.kind());
+            std::process::exit(1);
+        }
+        None => BloodstoneValue::Array(rest.into()),
+    }
 }
 
 #[allow(dead_code)]

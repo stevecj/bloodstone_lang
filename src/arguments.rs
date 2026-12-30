@@ -40,9 +40,15 @@ pub(crate) fn bind<'a, T>(
             } else {
                 parameters
                     .iter()
-                    .position(|parameter| parameter.name == name && !parameter.variadic)
+                    .position(|parameter| parameter.name == name)
                     .ok_or_else(|| format!("unexpected keyword argument '{name}'"))?
             };
+            if parameters[index].variadic && !rest.is_empty() {
+                return Err(format!(
+                    "multiple values for argument '{}'",
+                    parameters[index].name
+                ));
+            }
             if values[index].replace(value).is_some() {
                 return Err(format!(
                     "multiple values for argument '{}'",

@@ -401,6 +401,11 @@ impl Checker {
             for ((spec, expected), argument) in signature.parameters.iter().zip(bound.values) {
                 if let Some(argument) = argument {
                     let actual = self.expression(argument, variables, class)?;
+                    let expected = if spec.variadic && expected == "any" {
+                        "array<any>"
+                    } else {
+                        expected
+                    };
                     self.compatible(expected, &actual)?;
                 }
                 if spec.variadic {
