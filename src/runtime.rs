@@ -400,7 +400,7 @@ fn _bloodstone_builtin_print(
 fn _bloodstone_file_error(operation: &str, error: impl std::fmt::Display) -> ! {
     let message = format!("std::file::{operation}: {error}");
     _bloodstone_raise(_bloodstone_new_exception(
-        "error",
+        "std::io_error",
         vec![BloodstoneValue::String(message)],
     ))
 }
@@ -1075,7 +1075,18 @@ fn _bloodstone_is_callable(value: &BloodstoneValue) -> bool {
                 name.as_str(),
                 "std::base_exception"
                     | "std::exception"
-                    | "error"
+                    | "std::argument_error"
+                    | "std::arithmetic_error"
+                    | "std::index_error"
+                    | "std::io_error"
+                    | "std::key_error"
+                    | "std::parse_error"
+                    | "std::range_error"
+                    | "std::type_error"
+                    | "std::zero_division_error"
+                    | "std::overflow_error"
+                    | "std::signal"
+                    | "std::exit"
                     | "progression"
                     | "std::time::timestamp"
             ) || name.starts_with("array<")
@@ -1279,7 +1290,23 @@ fn _bloodstone_parameterized_type(name: &str, arguments: Vec<BloodstoneValue>) -
 }
 
 fn _bloodstone_new_collection(ty: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
-    if matches!(ty, "std::base_exception" | "std::exception" | "error") {
+    if matches!(
+        ty,
+        "std::base_exception"
+            | "std::exception"
+            | "std::argument_error"
+            | "std::arithmetic_error"
+            | "std::index_error"
+            | "std::io_error"
+            | "std::key_error"
+            | "std::parse_error"
+            | "std::range_error"
+            | "std::type_error"
+            | "std::zero_division_error"
+            | "std::overflow_error"
+            | "std::signal"
+            | "std::exit"
+    ) {
         return _bloodstone_new_exception(ty, arguments);
     }
     #[cfg(bloodstone_timestamp)]
@@ -1534,28 +1561,34 @@ fn _bloodstone_timestamp_construct(name: &str, arguments: Vec<BloodstoneValue>) 
         let result = if name == "parse" {
             match value {
                 BloodstoneValue::String(text) => text.parse::<jiff::Timestamp>(),
-                other => {
-                    eprintln!(
-                        "bloodstone: timestamp.parse requires a string, got {}",
+                other => _bloodstone_raise(_bloodstone_new_exception(
+                    "std::type_error",
+                    vec![BloodstoneValue::String(format!(
+                        "timestamp.parse requires a string, got {}",
                         other.type_name()
-                    );
-                    std::process::exit(1)
-                }
+                    ))],
+                )),
             }
         } else {
             let integer = _bloodstone_integer(&value).unwrap_or_else(|| {
-                eprintln!(
-                    "bloodstone: timestamp.{name} requires an integer, got {}",
-                    value.type_name()
-                );
-                std::process::exit(1)
+                _bloodstone_raise(_bloodstone_new_exception(
+                    "std::type_error",
+                    vec![BloodstoneValue::String(format!(
+                        "timestamp.{name} requires an integer, got {}",
+                        value.type_name()
+                    ))],
+                ))
             });
             if name == "from_nanosecond" {
                 jiff::Timestamp::from_nanosecond(integer)
             } else {
                 let integer = i64::try_from(integer).unwrap_or_else(|_| {
-                    eprintln!("bloodstone: timestamp.{name} argument is out of range");
-                    std::process::exit(1)
+                    _bloodstone_raise(_bloodstone_new_exception(
+                        "std::range_error",
+                        vec![BloodstoneValue::String(format!(
+                            "timestamp.{name} argument is out of range"
+                        ))],
+                    ))
                 });
                 match name {
                     "from_second" => jiff::Timestamp::from_second(integer),
@@ -1566,8 +1599,17 @@ fn _bloodstone_timestamp_construct(name: &str, arguments: Vec<BloodstoneValue>) 
             }
         };
         return BloodstoneValue::Timestamp(result.unwrap_or_else(|error| {
-            eprintln!("bloodstone: timestamp.{name}: {error}");
-            std::process::exit(1)
+            let ty = if name == "parse" {
+                "std::parse_error"
+            } else {
+                "std::range_error"
+            };
+            _bloodstone_raise(_bloodstone_new_exception(
+                ty,
+                vec![BloodstoneValue::String(format!(
+                    "timestamp.{name}: {error}"
+                ))],
+            ))
         }));
     }
     let _ = (name, arguments);
@@ -1881,8 +1923,17 @@ fn _bloodstone_truthy(value: &BloodstoneValue) -> bool {
 
 #[allow(dead_code)]
 fn _bloodstone_math_error(message: &str) -> ! {
-    eprintln!("bloodstone: {message}");
-    std::process::exit(1)
+    let ty = if message == "division by zero" {
+        "std::zero_division_error"
+    } else if message.contains("overflow") {
+        "std::overflow_error"
+    } else {
+        "std::arithmetic_error"
+    };
+    _bloodstone_raise(_bloodstone_new_exception(
+        ty,
+        vec![BloodstoneValue::String(message.to_owned())],
+    ))
 }
 
 #[allow(dead_code)]

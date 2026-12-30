@@ -5988,7 +5988,48 @@ end
     assert_success(&output);
     assert_eq!(
         run_program(&dir.path("exceptions")),
-        b"std::exception: base\nstd::exception: qualified\nerror: 42\nstd::exception: exception message object could not be converted\nbroken\nChildFailure: broken\nexception finally\n#<PlainException>\nerror: caught error\nelse\nnormal finally\nreturn finally\nreturned\noverridden\n"
+        b"std::exception: base\nstd::exception: qualified\nstd::exception: 42\nstd::exception: exception message object could not be converted\nbroken\nChildFailure: broken\nexception finally\n#<PlainException>\nstd::exception: caught error\nelse\nnormal finally\nreturn finally\nreturned\noverridden\n"
+    );
+}
+
+#[test]
+fn exception_category_hierarchy() {
+    let dir = TestDir::new();
+    let source = dir.path("exception_categories.bls");
+    fs::write(
+        &source,
+        r#"def main()
+  println(std::argument_error.new('argument'))
+  println(std::arithmetic_error.new('arithmetic'))
+  println(std::index_error.new('index'))
+  println(std::io_error.new('io'))
+  println(std::key_error.new('key'))
+  println(std::parse_error.new('parse'))
+  println(std::range_error.new('range'))
+  println(std::type_error.new('type'))
+  println(std::zero_division_error.new('zero'))
+  println(std::overflow_error.new('overflow'))
+  println(std::signal.new())
+  println(std::exit.new())
+  try
+    raise std::zero_division_error.new('divide')
+  catch std::arithmetic_error
+    println('arithmetic catch')
+  end
+  try
+    raise std::io_error.new('file')
+  catch std::exception
+    println('exception catch')
+  end
+end
+"#,
+    )
+    .unwrap();
+    let output = compiler().arg(&source).output().unwrap();
+    assert_success(&output);
+    assert_eq!(
+        run_program(&dir.path("exception_categories")),
+        b"std::argument_error: argument\nstd::arithmetic_error: arithmetic\nstd::index_error: index\nstd::io_error: io\nstd::key_error: key\nstd::parse_error: parse\nstd::range_error: range\nstd::type_error: type\nstd::zero_division_error: zero\nstd::overflow_error: overflow\n#<std::signal>\n#<std::exit>\narithmetic catch\nexception catch\n"
     );
 }
 

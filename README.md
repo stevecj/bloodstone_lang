@@ -571,12 +571,35 @@ constructor for contexts.
 ### Exceptions
 
 `std::base_exception` has no constructor arguments or instance members.
-`std::exception` subclasses it and takes one `message` argument of type
-`any`; the built-in name `exception` is an alias for `std::exception`.
-`error` also subclasses `std::exception`. Exception classes can be
-subclassed in Bloodstone. Standard exceptions stringify as
-`<class-name>: <message>`. If a message cannot be converted to a string,
-the representation uses `exception message object could not be converted`.
+It has two direct branches:
+
+```text
+std::base_exception
+├── std::exception
+│   ├── std::argument_error
+│   ├── std::arithmetic_error
+│   │   ├── std::zero_division_error
+│   │   └── std::overflow_error
+│   ├── std::index_error
+│   ├── std::io_error
+│   ├── std::key_error
+│   ├── std::parse_error
+│   ├── std::range_error
+│   └── std::type_error
+├── std::signal
+└── std::exit
+```
+
+The built-in name `exception` is an alias for `std::exception`.
+`error` is a compatibility alias for `std::exception`.
+Exceptions descending from `std::exception` take one `message` argument
+of type `any`. `std::base_exception`, `std::signal`, and `std::exit`
+take no constructor arguments.
+
+Exception classes can be subclassed in Bloodstone. Standard exceptions
+stringify as `<class-name>: <message>`. If a message cannot be converted
+to a string, the representation uses
+`exception message object could not be converted`.
 
 Use `raise` to throw an exception. Each `catch` clause takes a type or an
 array of types descended from `std::base_exception`, so
@@ -605,8 +628,10 @@ def main()
 end
 ```
 
-Most runtime failures reported by existing checks are not yet catchable.
-File I/O failures are raised as `error` exceptions.
+Arithmetic failures are raised as `std::arithmetic_error`,
+`std::zero_division_error`, or `std::overflow_error`. Timestamp parsing
+and range failures are raised as `std::parse_error` or
+`std::range_error`. File I/O failures are raised as `std::io_error`.
 
 Classes use `class` and `end`. Assignments in the class body declare
 immutable per-instance members and defaults. Prefix declarations with `var`
@@ -647,8 +672,8 @@ Classes can inherit from one programmer-defined class with
 their methods override inherited methods, and method calls dispatch to the
 most-derived implementation. A subclass instance can be used where its
 parent type is expected. Built-in types cannot be inherited, except for the
-`std::base_exception`, `std::exception`, and `error` hierarchy described
-above. `exception` is an alias for `std::exception`.
+exception hierarchy described above. `exception` and `error` are aliases
+for `std::exception`.
 
 Members are accessed directly as `instance.name` or
 `instance.name = value`; they must have been declared in the class body
@@ -774,7 +799,8 @@ Text is written as UTF-8 without a byte-order mark.
 The returned file object provides `print` and `println` methods with the
 same argument behavior as the standard-output functions, along with
 `close()`, `open?()`, and `closed?()`. Closing is idempotent; writing to a
-closed file raises an `error`. An optional callback can be supplied with
+closed file raises an `std::io_error`. An optional callback can be supplied
+with
 `<-`; the file is closed when the callback finishes, and `open` returns the
 callback's value. Without a callback, `open` returns the open file object,
 which callers should close explicitly.

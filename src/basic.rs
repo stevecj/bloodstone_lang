@@ -102,7 +102,20 @@ fn _bloodstone_exception_message(arguments: &[BloodstoneValue]) -> BloodstoneVal
 }
 fn _bloodstone_new_exception(name: &str, arguments: Vec<BloodstoneValue>) -> BloodstoneValue {
     let mut fields = std::collections::HashMap::new();
-    if matches!(name, "std::exception" | "error") {
+    if matches!(
+        name,
+        "std::exception"
+            | "std::argument_error"
+            | "std::arithmetic_error"
+            | "std::index_error"
+            | "std::io_error"
+            | "std::key_error"
+            | "std::parse_error"
+            | "std::range_error"
+            | "std::type_error"
+            | "std::zero_division_error"
+            | "std::overflow_error"
+    ) {
         let message = _bloodstone_exception_message(&arguments);
         fields.insert("message", BloodstoneField {
             mutable: false,
@@ -116,7 +129,18 @@ fn _bloodstone_new_exception(name: &str, arguments: Vec<BloodstoneValue>) -> Blo
         class: match name {
             "std::base_exception" => "std::base_exception",
             "std::exception" => "std::exception",
-            "error" => "error",
+            "std::argument_error" => "std::argument_error",
+            "std::arithmetic_error" => "std::arithmetic_error",
+            "std::index_error" => "std::index_error",
+            "std::io_error" => "std::io_error",
+            "std::key_error" => "std::key_error",
+            "std::parse_error" => "std::parse_error",
+            "std::range_error" => "std::range_error",
+            "std::type_error" => "std::type_error",
+            "std::zero_division_error" => "std::zero_division_error",
+            "std::overflow_error" => "std::overflow_error",
+            "std::signal" => "std::signal",
+            "std::exit" => "std::exit",
             _ => unreachable!("only built-in exception types use this constructor"),
         },
         fields,
@@ -785,6 +809,18 @@ fn is_builtin_type(name: &str) -> bool {
             | "exception"
             | "std::base_exception"
             | "std::exception"
+            | "std::argument_error"
+            | "std::arithmetic_error"
+            | "std::index_error"
+            | "std::io_error"
+            | "std::key_error"
+            | "std::parse_error"
+            | "std::range_error"
+            | "std::type_error"
+            | "std::zero_division_error"
+            | "std::overflow_error"
+            | "std::signal"
+            | "std::exit"
             | "error"
             | "class"
             | "func"
@@ -796,6 +832,7 @@ fn is_builtin_type(name: &str) -> bool {
 fn canonical_builtin_type(name: &str) -> &str {
     match name {
         "exception" => "std::exception",
+        "error" => "std::exception",
         _ => name,
     }
 }
@@ -807,15 +844,44 @@ fn is_builtin_collection_type(name: &str) -> bool {
 fn builtin_exception_parent(name: &str) -> Option<&'static str> {
     match name {
         "std::exception" => Some("std::base_exception"),
-        "error" => Some("std::exception"),
+        "std::argument_error"
+        | "std::arithmetic_error"
+        | "std::index_error"
+        | "std::io_error"
+        | "std::key_error"
+        | "std::parse_error"
+        | "std::range_error"
+        | "std::type_error" => Some("std::exception"),
+        "std::zero_division_error" | "std::overflow_error" => Some("std::arithmetic_error"),
+        "std::signal" | "std::exit" => Some("std::base_exception"),
         _ => None,
     }
+}
+
+fn is_builtin_exception_type(name: &str) -> bool {
+    matches!(
+        name,
+        "std::base_exception"
+            | "std::exception"
+            | "std::argument_error"
+            | "std::arithmetic_error"
+            | "std::index_error"
+            | "std::io_error"
+            | "std::key_error"
+            | "std::parse_error"
+            | "std::range_error"
+            | "std::type_error"
+            | "std::zero_division_error"
+            | "std::overflow_error"
+            | "std::signal"
+            | "std::exit"
+    )
 }
 
 fn exception_base<'a>(classes: &HashMap<String, &'a Class>, name: &'a str) -> Option<&'a str> {
     let mut current = name;
     loop {
-        if matches!(current, "std::base_exception" | "std::exception" | "error") {
+        if is_builtin_exception_type(current) {
             return Some(current);
         }
         current = classes.get(current)?.parent.as_deref()?;
@@ -825,7 +891,19 @@ fn exception_base<'a>(classes: &HashMap<String, &'a Class>, name: &'a str) -> Op
 fn inherits_standard_exception(classes: &HashMap<String, &Class>, name: &str) -> bool {
     matches!(
         exception_base(classes, name),
-        Some("std::exception" | "error")
+        Some(
+            "std::exception"
+                | "std::argument_error"
+                | "std::arithmetic_error"
+                | "std::index_error"
+                | "std::io_error"
+                | "std::key_error"
+                | "std::parse_error"
+                | "std::range_error"
+                | "std::type_error"
+                | "std::zero_division_error"
+                | "std::overflow_error"
+        )
     )
 }
 
@@ -1450,12 +1528,26 @@ fn emit_dispatch(
 ) {
     emit_member_lookup(output, statements, classes, mixins);
     output.push_str("fn _bloodstone_is_a(actual: &str, expected: &str) -> bool {\n    if actual == expected { return true; }\n    match (actual, expected) {\n");
-    for (name, parent) in [
-        ("std::exception", "std::base_exception"),
-        ("error", "std::exception"),
-        ("error", "std::base_exception"),
+    for name in [
+        "std::exception",
+        "std::argument_error",
+        "std::arithmetic_error",
+        "std::index_error",
+        "std::io_error",
+        "std::key_error",
+        "std::parse_error",
+        "std::range_error",
+        "std::type_error",
+        "std::zero_division_error",
+        "std::overflow_error",
+        "std::signal",
+        "std::exit",
     ] {
-        output.push_str(&format!("        ({name:?}, {parent:?}) => true,\n"));
+        let mut parent = builtin_exception_parent(name);
+        while let Some(parent_name) = parent {
+            output.push_str(&format!("        ({name:?}, {parent_name:?}) => true,\n"));
+            parent = builtin_exception_parent(parent_name);
+        }
     }
     for (name, _) in statements.iter().filter_map(|statement| match statement {
         Statement::Class(class) => Some((class.name.as_str(), class)),
@@ -1470,10 +1562,7 @@ fn emit_dispatch(
         }
         let mut parent = classes[name].parent.as_deref();
         while let Some(parent_name) = parent {
-            if matches!(
-                parent_name,
-                "std::base_exception" | "std::exception" | "error"
-            ) {
+            if is_builtin_exception_type(parent_name) {
                 output.push_str(&format!("        ({name:?}, {parent_name:?}) => true,\n"));
                 parent = builtin_exception_parent(parent_name);
             } else if let Some(parent_class) = classes.get(parent_name) {
@@ -1515,7 +1604,7 @@ fn emit_dispatch(
     }
     for (name, type_name) in [
         ("exception", "std::exception"),
-        ("error", "error"),
+        ("error", "std::exception"),
         ("progression", "progression"),
     ] {
         if !statements.iter().any(|statement| matches!(statement, Statement::Function { name: function, .. } if function == name)) {
@@ -2274,7 +2363,18 @@ fn emit_implicit_constructor_values(output: &mut String, statements: &[Statement
     for name in [
         "std::base_exception",
         "std::exception",
-        "error",
+        "std::argument_error",
+        "std::arithmetic_error",
+        "std::index_error",
+        "std::io_error",
+        "std::key_error",
+        "std::parse_error",
+        "std::range_error",
+        "std::type_error",
+        "std::zero_division_error",
+        "std::overflow_error",
+        "std::signal",
+        "std::exit",
         "progression",
     ] {
         if !functions.contains(name) {
@@ -3481,12 +3581,7 @@ impl<'a> Parser<'a> {
             let class_definitions: Vec<&Class> = classes.values().copied().collect();
             for class in &class_definitions {
                 if let Some(parent) = &class.parent {
-                    if is_builtin_type(parent)
-                        && !matches!(
-                            parent.as_str(),
-                            "std::base_exception" | "std::exception" | "error"
-                        )
-                    {
+                    if is_builtin_type(parent) && !is_builtin_exception_type(parent) {
                         return Err(Error {
                             line: class.position.0,
                             column: class.position.1,
@@ -3496,12 +3591,7 @@ impl<'a> Parser<'a> {
                             ),
                         });
                     }
-                    if !classes.contains_key(parent)
-                        && !matches!(
-                            parent.as_str(),
-                            "std::base_exception" | "std::exception" | "error"
-                        )
-                    {
+                    if !classes.contains_key(parent) && !is_builtin_exception_type(parent) {
                         return Err(Error {
                             line: class.position.0,
                             column: class.position.1,
@@ -3905,6 +3995,7 @@ impl<'a> Parser<'a> {
             if find_class_method(&classes, &mixins, &definition.name, name).is_none()
                 && !self.functions.contains_key(name)
                 && (classes.contains_key(name.as_str())
+                    || is_builtin_exception_type(name)
                     || matches!(name.as_str(), "exception" | "error" | "progression"))
             {
                 continue;
@@ -3947,6 +4038,7 @@ impl<'a> Parser<'a> {
         for (name, names, line, column) in &self.calls {
             let Some(specs) = self.functions.get(name) else {
                 if classes.contains_key(name.as_str())
+                    || is_builtin_exception_type(name)
                     || matches!(name.as_str(), "exception" | "error" | "progression")
                 {
                     continue;
@@ -5495,7 +5587,21 @@ impl<'a> Parser<'a> {
         let name = self.standard_name()?;
         if !matches!(
             name.as_str(),
-            "std::time::timestamp" | "std::base_exception" | "std::exception"
+            "std::time::timestamp"
+                | "std::base_exception"
+                | "std::exception"
+                | "std::argument_error"
+                | "std::arithmetic_error"
+                | "std::index_error"
+                | "std::io_error"
+                | "std::key_error"
+                | "std::parse_error"
+                | "std::range_error"
+                | "std::type_error"
+                | "std::zero_division_error"
+                | "std::overflow_error"
+                | "std::signal"
+                | "std::exit"
         ) {
             return Err(self.error(format!("unknown standard type '{name}'")));
         }
@@ -5942,7 +6048,9 @@ impl<'a> Parser<'a> {
                         self.uses_timestamp = true;
                         Ok(Expression::TypeValue(name))
                     }
-                    "std::base_exception" | "std::exception" => Ok(Expression::TypeValue(name)),
+                    name if is_builtin_exception_type(name) => {
+                        Ok(Expression::TypeValue(name.to_owned()))
+                    }
                     _ => Err(self.error(format!("unknown standard type '{name}'"))),
                 }
             }

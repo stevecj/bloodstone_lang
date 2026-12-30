@@ -69,9 +69,38 @@ fn primitive_key_type(name: &str) -> bool {
 fn builtin_exception_parent(name: &str) -> Option<&'static str> {
     match name {
         "std::exception" => Some("std::base_exception"),
-        "error" => Some("std::exception"),
+        "std::argument_error"
+        | "std::arithmetic_error"
+        | "std::index_error"
+        | "std::io_error"
+        | "std::key_error"
+        | "std::parse_error"
+        | "std::range_error"
+        | "std::type_error" => Some("std::exception"),
+        "std::zero_division_error" | "std::overflow_error" => Some("std::arithmetic_error"),
+        "std::signal" | "std::exit" => Some("std::base_exception"),
         _ => None,
     }
+}
+
+fn is_builtin_exception_type(name: &str) -> bool {
+    matches!(
+        name,
+        "std::base_exception"
+            | "std::exception"
+            | "std::argument_error"
+            | "std::arithmetic_error"
+            | "std::index_error"
+            | "std::io_error"
+            | "std::key_error"
+            | "std::parse_error"
+            | "std::range_error"
+            | "std::type_error"
+            | "std::zero_division_error"
+            | "std::overflow_error"
+            | "std::signal"
+            | "std::exit"
+    )
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -219,6 +248,18 @@ impl Checker {
                 | "progression"
                 | "std::base_exception"
                 | "std::exception"
+                | "std::argument_error"
+                | "std::arithmetic_error"
+                | "std::index_error"
+                | "std::io_error"
+                | "std::key_error"
+                | "std::parse_error"
+                | "std::range_error"
+                | "std::type_error"
+                | "std::zero_division_error"
+                | "std::overflow_error"
+                | "std::signal"
+                | "std::exit"
                 | "error"
                 | "class"
                 | "func"
@@ -308,12 +349,7 @@ impl Checker {
                     )));
                 }
             }
-            Expression::TypeValue(name)
-                if matches!(
-                    name.as_str(),
-                    "std::base_exception" | "std::exception" | "error"
-                ) =>
-            {
+            Expression::TypeValue(name) if is_builtin_exception_type(name) => {
                 if !self.is_subclass(name, "std::base_exception") {
                     return Err(self.error(format!(
                         "catch type '{name}' is not a subtype of 'std::base_exception'"
@@ -889,7 +925,8 @@ impl Checker {
                                 .or_else(|| info.methods.contains_key(name).then(|| "func".into()))
                         })
                         .or_else(|| {
-                            (matches!(receiver.as_str(), "std::exception" | "error")
+                            (is_builtin_exception_type(&receiver)
+                                && self.is_subclass(&receiver, "std::exception")
                                 && name == "message")
                                 .then(|| "any".into())
                         })
@@ -899,11 +936,11 @@ impl Checker {
             Expression::Method(receiver, name, arguments) => {
                 if name == "new" {
                     if let Expression::TypeValue(ty) = receiver.as_ref() {
-                        if matches!(
-                            ty.as_str(),
-                            "std::base_exception" | "std::exception" | "error"
-                        ) {
-                            let parameters = if ty == "std::base_exception" {
+                        if is_builtin_exception_type(ty) {
+                            let parameters = if matches!(
+                                ty.as_str(),
+                                "std::base_exception" | "std::signal" | "std::exit"
+                            ) {
                                 Vec::new()
                             } else {
                                 vec![(
@@ -1538,7 +1575,20 @@ fn class_info(
     info.parent = class.parent.clone();
     let mut parent = class.parent.as_deref();
     while let Some(name) = parent {
-        if matches!(name, "std::exception" | "error") {
+        if matches!(
+            name,
+            "std::exception"
+                | "std::argument_error"
+                | "std::arithmetic_error"
+                | "std::index_error"
+                | "std::io_error"
+                | "std::key_error"
+                | "std::parse_error"
+                | "std::range_error"
+                | "std::type_error"
+                | "std::zero_division_error"
+                | "std::overflow_error"
+        ) {
             info.fields.insert("message".into(), "any".into());
             break;
         }
