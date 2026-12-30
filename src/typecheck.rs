@@ -133,7 +133,7 @@ fn literal_type(expression: &Expression) -> &'static str {
         Expression::Float(value) => value.suffix,
         Expression::Bool(_) => "bool",
         Expression::FunctionValue(_) => "func",
-        Expression::Null | Expression::BuiltinPrint(_) => "null_type",
+        Expression::Null | Expression::BuiltinPrint(_) | Expression::BuiltinWrite(_) => "null_type",
         _ => "any",
     }
 }
@@ -1191,7 +1191,7 @@ impl Checker {
                 }
                 "string".into()
             }
-            Expression::BuiltinPrint(value) => {
+            Expression::BuiltinPrint(value) | Expression::BuiltinWrite(value) => {
                 self.expression(value, variables, class)?;
                 literal_type(expression).into()
             }
@@ -1769,6 +1769,7 @@ fn collect_expression_positions(
             }
         }
         Expression::BuiltinPrint(value)
+        | Expression::BuiltinWrite(value)
         | Expression::Member(value, _, _)
         | Expression::Unary(_, value)
         | Expression::Cast(value, _)

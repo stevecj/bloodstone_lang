@@ -330,7 +330,7 @@ fn _bloodstone_receiver_context(receiver: BloodstoneValue) -> std::rc::Rc<Bloods
     })
 }
 
-fn _bloodstone_builtin_print(
+fn _bloodstone_builtin_println(
     _context: std::rc::Rc<BloodstoneContext>,
     arguments: Vec<BloodstoneValue>,
 ) -> BloodstoneValue {
@@ -346,6 +346,31 @@ fn _bloodstone_builtin_print(
         "{}",
         arguments.into_iter().next().expect("arity checked").text()
     );
+    BloodstoneValue::Null
+}
+
+fn _bloodstone_builtin_print(
+    _context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    use std::io::{IsTerminal, Write};
+
+    if arguments
+        .iter()
+        .any(|value| matches!(value, BloodstoneValue::Keyword(..)))
+    {
+        eprintln!("bloodstone: print does not accept keyword arguments");
+        std::process::exit(1);
+    }
+    _bloodstone_arity("print", 1, arguments.len());
+    let text = arguments.into_iter().next().expect("arity checked").text();
+    let stdout = std::io::stdout();
+    let is_terminal = stdout.is_terminal();
+    let mut stdout = stdout.lock();
+    write!(stdout, "{text}").expect("failed printing to stdout");
+    if is_terminal {
+        stdout.flush().expect("failed flushing stdout");
+    }
     BloodstoneValue::Null
 }
 

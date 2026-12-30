@@ -7,8 +7,8 @@ the Rust toolchain. The current and only cross-compiler implementation is
 optimizing **Release** implementation is planned for later.
 
 The current language supports strings, numbers, `bool` values, generic
-variables, functions, classes, and the built-in `println` function, plus
-string and numeric methods:
+variables, functions, classes, the built-in `print` and `println`
+functions, and string and numeric methods:
 
 ```ruby
 def main()
@@ -415,8 +415,8 @@ to allow rebinding it within the function body, as in
 `def replace(var value)`. This only rebinds the local parameter, not the
 caller's variable. The last expression or assignment supplies the return
 value, or `return` can be used explicitly.
-A bare `return`, an empty body, or a final `println` returns `null`, which
-prints as an empty line.
+A bare `return`, an empty body, or a final `print` or `println` returns
+`null`, which prints as an empty line.
 
 Function and method bodies may alternatively use braces, including on one
 line, as in `def twice(x){ x * 2 }`. Assigning to `$_` evaluates the
@@ -745,8 +745,11 @@ quotes:
   use them are errors. Escape `#` in double-quoted strings to write a
   literal interpolation marker, for example `"\#{name}"`.
 
-`println` takes one value and prints it followed by a newline. It returns
-`null`.
+`print` and `println` each print one value to standard output and return
+`null`. `println` appends a newline; `print` does not. When standard output
+is a terminal, output is line-buffered, and `print` also flushes at the end
+of each call. When output is redirected, `print` does not explicitly flush;
+the underlying stream may still flush for other reasons.
 
 Strings have a `concat` method that returns a new string without modifying the
 receiver. It accepts any number of string or numeric arguments; values are

@@ -48,6 +48,156 @@ fn run_program(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn print_supports_values_functions_and_method_scope() {
+    let dir = TestDir::new();
+    let source = dir.path("print.bls");
+    fs::write(
+        &source,
+        r#"
+mixin Writer
+  def mixin_write()
+    print('mixin;')
+    writer = print
+    writer('saved;')
+  end
+end
+class WriterClass
+  include Writer
+  def write()
+    print('method;')
+    writer = print
+    writer('value;')
+    mixin_write()
+  end
+end
+class Shadow
+  def print(value)
+    'shadow:'.concat(value)
+  end
+  def write()
+    println(print('yes'))
+    $b.print('builtin;')
+  end
+end
+def main()
+  print('text:')
+  print(1.0)
+  print(';')
+  print(null)
+  result: null_type = print('return;')
+  println(result)
+  write = print
+  write('function;')
+  $b.print('explicit;')
+  WriterClass.new().write()
+  Shadow.new().write()
+  println('end')
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("print")),
+        b"text:1.0;return;\nfunction;explicit;method;value;mixin;saved;shadow:yes\nbuiltin;end\n"
+    );
+}
+
+#[test]
+fn print_rejects_invalid_arguments() {
+    let dir = TestDir::new();
+    let source = dir.path("invalid_print.bls");
+    for expression in ["print()", "print(1, 2)", "print(value = 1)"] {
+        fs::write(&source, format!("def main()\n  {expression}\nend\n")).unwrap();
+        let output = compiler().arg(&source).output().unwrap();
+        assert!(!output.status.success(), "accepted {expression}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("function 'print' expects 1 argument"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fs::write(
+        &source,
+        "def main()\n  write = $b.print\n  write(value = 1)\nend\n",
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = Command::new(dir.path("invalid_print")).output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("print does not accept keyword arguments")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn print_flushes_terminal_before_process_exit() {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[link(name = "util")]
+    extern "C" {
+        fn openpty(
+            master: *mut i32,
+            slave: *mut i32,
+            name: *mut std::ffi::c_char,
+            termios: *const std::ffi::c_void,
+            winsize: *const std::ffi::c_void,
+        ) -> i32;
+    }
+
+    let dir = TestDir::new();
+    for (name, statement) in [
+        ("direct", "print('prompt> ')"),
+        ("function", "writer = $b.print\n  writer('prompt> ')"),
+    ] {
+        let source = dir.path(&format!("{name}.bls"));
+        fs::write(
+            &source,
+            format!("def main()\n  {statement}\n  loop\n  end\nend\n"),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+
+        let (mut master, mut slave) = (-1, -1);
+        assert_eq!(
+            unsafe {
+                openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
+        let mut master = unsafe { fs::File::from_raw_fd(master) };
+        let slave = unsafe { fs::File::from_raw_fd(slave) };
+        let mut child = Command::new(dir.path(name))
+            .stdout(Stdio::from(slave))
+            .spawn()
+            .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut output = [0; 8];
+            let result = master.read_exact(&mut output).map(|()| output);
+            let _ = sender.send(result);
+        });
+        let output = receiver.recv_timeout(Duration::from_secs(5));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        reader.join().unwrap();
+        assert_eq!(output.unwrap().unwrap(), *b"prompt> ", "{name}");
+    }
+}
+
+#[test]
 fn punctuation_suffixes_work_across_identifiers() {
     let dir = TestDir::new();
     let source = dir.path("identifier_suffixes.bls");

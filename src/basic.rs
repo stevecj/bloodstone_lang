@@ -623,6 +623,7 @@ pub(super) fn closure_bindings(body: &[Statement]) -> Vec<usize> {
                 }
             }
             Expression::BuiltinPrint(value)
+            | Expression::BuiltinWrite(value)
             | Expression::Member(value, _, _)
             | Expression::Unary(_, value)
             | Expression::Cast(value, _)
@@ -1290,7 +1291,7 @@ fn _bloodstone_get_member(receiver: BloodstoneValue, name: &str) -> BloodstoneVa
                 Statement::Function { name, .. } => Some(name.as_str()),
                 _ => None,
             })
-            .chain(std::iter::once("println"))
+            .chain(["println", "print"])
         {
             let instance_member = find_class_field(classes, class_name, name).is_some()
                 || find_class_method(classes, mixins, class_name, name).is_some();
@@ -1434,7 +1435,7 @@ fn emit_dispatch(
         }
     }
     output.push_str("        _ => false,\n    }\n}\n");
-    output.push_str("#[allow(dead_code)]\nfn _bloodstone_function_value(name: &str) -> BloodstoneValue {\n    let call: fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue = match name {\n        \"println\" => _bloodstone_builtin_print,\n");
+    output.push_str("#[allow(dead_code)]\nfn _bloodstone_function_value(name: &str) -> BloodstoneValue {\n    let call: fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue = match name {\n        \"println\" => _bloodstone_builtin_println,\n        \"print\" => _bloodstone_builtin_print,\n");
     for statement in statements {
         if let Statement::Function { name, .. } = statement {
             output.push_str(&format!(
@@ -2121,7 +2122,7 @@ fn _bloodstone_implicit_call_value(receiver: BloodstoneValue, name: &str) -> Blo
             output.push_str(&format!("        ({class_name:?}, {name:?}) => return _bloodstone_get_member(receiver, name),\n"));
         }
     }
-    output.push_str("        _ => {}\n    }\n    match name {\n        \"println\" => _bloodstone_function_value(\"println\"),\n");
+    output.push_str("        _ => {}\n    }\n    match name {\n        \"println\" | \"print\" => _bloodstone_function_value(name),\n");
     for statement in statements {
         if let Statement::Function { name, .. } = statement {
             output.push_str(&format!(
@@ -2178,7 +2179,7 @@ fn _bloodstone_implicit_class_call_value(receiver: BloodstoneValue, name: &str) 
             ));
         }
     }
-    output.push_str("        _ => {}\n    }\n    match name {\n        \"println\" => _bloodstone_function_value(\"println\"),\n");
+    output.push_str("        _ => {}\n    }\n    match name {\n        \"println\" | \"print\" => _bloodstone_function_value(name),\n");
     for statement in statements {
         if let Statement::Function {
             name,
@@ -2828,6 +2829,7 @@ pub(crate) enum Expression {
     Invoke(Box<Expression>, Vec<Expression>),
     ContextValue,
     BuiltinPrint(Box<Expression>),
+    BuiltinWrite(Box<Expression>),
     Null,
     SelfRef,
     ClassSelfRef,
@@ -2874,6 +2876,7 @@ impl Expression {
             | Self::Invoke(..)
             | Self::ContextValue
             | Self::BuiltinPrint(..)
+            | Self::BuiltinWrite(..)
             | Self::Null
             | Self::SelfRef
             | Self::SuperRef(..)
@@ -2921,6 +2924,7 @@ impl Expression {
             | Self::Invoke(..)
             | Self::ContextValue
             | Self::BuiltinPrint(..)
+            | Self::BuiltinWrite(..)
             | Self::Null
             | Self::SelfRef
             | Self::SuperRef(..)
@@ -3106,6 +3110,10 @@ impl Expression {
                 output.push_str("    BloodstoneValue::Null\n}");
                 output
             }
+            Self::BuiltinWrite(value) => format!(
+                "_bloodstone_builtin_print(_bloodstone_empty_context(), vec![{}])",
+                value.bloodstone_rust()
+            ),
             Self::Concat(receiver, arguments) => {
                 if arguments.is_empty() {
                     return receiver.rust();
@@ -3631,7 +3639,7 @@ impl<'a> Parser<'a> {
             };
             if !member
                 && !(name == "message" && inherits_standard_exception(&classes, class))
-                && name != "println"
+                && !matches!(name.as_str(), "println" | "print")
                 && !self.functions.contains_key(name)
                 && !classes.contains_key(name.as_str())
                 && !mixins.contains_key(name.as_str())
@@ -3663,7 +3671,7 @@ impl<'a> Parser<'a> {
                 for mixin in included_mixins(&mixins, includes, &mut seen) {
                     for (owner, name, line, column) in &self.mixin_implicit_values {
                         if owner != &mixin.name
-                            || name == "println"
+                            || matches!(name.as_str(), "println" | "print")
                             || self.functions.contains_key(name)
                             || classes.contains_key(name.as_str())
                             || mixins.contains_key(name.as_str())
@@ -3914,7 +3922,7 @@ impl<'a> Parser<'a> {
             })?;
         }
         for (name, line, column) in &self.function_values {
-            if name != "println" && !self.functions.contains_key(name) {
+            if !matches!(name.as_str(), "println" | "print") && !self.functions.contains_key(name) {
                 return Err(Error {
                     line: *line,
                     column: *column,
@@ -5061,7 +5069,9 @@ impl<'a> Parser<'a> {
                 | "loop"
                 | "break"
                 | "continue"
-        ) || (name == "println" && self.current_class.is_none() && self.current_mixin.is_none())
+        ) || (matches!(name.as_str(), "println" | "print")
+            && self.current_class.is_none()
+            && self.current_mixin.is_none())
         {
             return Err(self.error(format!("cannot define function '{name}'")));
         }
@@ -5875,7 +5885,7 @@ impl<'a> Parser<'a> {
             Some('$') if self.source[self.offset..].starts_with("$b") => {
                 let name = self.builtin_name()?;
                 self.skip_inline_space()?;
-                if name == "println" {
+                if matches!(name, "println" | "print") {
                     Ok(Expression::FunctionValue(name.to_owned()))
                 } else if is_builtin_type(name) {
                     Ok(Expression::TypeValue(
@@ -6069,7 +6079,7 @@ impl<'a> Parser<'a> {
                             arguments,
                         ));
                     }
-                    if name == "println" {
+                    if matches!(name, "println" | "print") {
                         if self.current_mixin.is_some()
                             && self.in_function
                             && self.closure_frames.is_empty()
@@ -6105,12 +6115,17 @@ impl<'a> Parser<'a> {
                                 line,
                                 column,
                                 message: format!(
-                                    "function 'println' expects 1 argument, got {}",
+                                    "function '{name}' expects 1 argument, got {}",
                                     arguments.len()
                                 ),
                             });
                         }
-                        return Ok(Expression::BuiltinPrint(Box::new(arguments.remove(0))));
+                        let value = Box::new(arguments.remove(0));
+                        return Ok(if name == "println" {
+                            Expression::BuiltinPrint(value)
+                        } else {
+                            Expression::BuiltinWrite(value)
+                        });
                     }
                     if self.current_method_kind == Some(MethodKind::Mixin)
                         && self.current_mixin.is_some()
@@ -7055,7 +7070,6 @@ mod tests {
         for source in [
             "println 'x'",
             "println()",
-            "print('x')",
             "println('x') println('y')",
             "println('x', 'y')",
         ] {
