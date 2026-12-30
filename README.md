@@ -789,14 +789,21 @@ line-buffered, and `print` explicitly flushes once after each nonempty
 call. When output is redirected, `print` does not explicitly flush; the
 underlying stream may still flush for other reasons.
 
-`std::file::open(path, io_mode)` opens a text file for writing. The modes
-`w`, `a`, and `x` are supported, with an optional `t`: `w` creates or
-truncates, `a` creates or appends, and `x` creates only when the path does
-not already exist. Other modes, including `+` modes, are not supported yet.
-Text is written as UTF-8 without a byte-order mark.
+`std::file::open(path, io_mode)` opens a file for writing. The modes `w`,
+`a`, and `x` create or truncate, create or append, and create exclusively,
+respectively. Add `t` for text (the default) or `b` for binary output.
+Other modes, including `+` modes, are not supported yet.
 
-The returned file object provides `print` and `println` methods with the
-same argument behavior as the standard-output functions, along with
+Text files provide `print` and `println` methods with the same argument
+behavior as the standard-output functions. Text is written as UTF-8
+without a byte-order mark. Binary files provide `write(bytes)`, which
+accepts an array of `i8` and `u8` values, including mixed or empty arrays.
+Signed values are written as their raw 8-bit representations. Other values
+are rejected before any bytes are written. `write` returns `null`; an I/O
+error may leave a partial write. Text methods on binary files and `write`
+on text files raise `std::io_error`.
+
+All file objects provide
 `close()`, `open?()`, and `closed?()`. Closing is idempotent; writing to a
 closed file raises an `std::io_error`. An optional callback can be supplied
 with

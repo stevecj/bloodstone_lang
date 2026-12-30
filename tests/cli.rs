@@ -238,6 +238,98 @@ end
 }
 
 #[test]
+fn binary_file_output_modes_and_validation() {
+    let dir = TestDir::new();
+    let source = dir.path("binary_output.bls");
+    let path = dir.path("output.bin");
+    let exclusive = dir.path("exclusive.bin");
+    let text = dir.path("text.txt");
+    let callback = dir.path("callback.bin");
+    fs::write(&path, b"old contents").unwrap();
+    fs::write(
+        &source,
+        format!(
+            r#"
+def main()
+  file = std::file::open({path:?}, 'wb')
+  result: null_type = file.write([0u8, 255u8])
+  file.write([-128i8, -1i8, 127i8])
+  writer = file.write
+  writer(bytes = [1i8, 254u8])
+  file.write([])
+  file.write(array<i16>.new())
+  try
+    file.write([2u8, 300i16])
+  catch std::type_error
+    println('invalid element')
+  end
+  try
+    file.write([1i16])
+  catch std::type_error
+    println('invalid typed array')
+  end
+  try
+    file.write('not bytes')
+  catch std::type_error
+    println('invalid array')
+  end
+  try
+    file.print()
+  catch std::io_error
+    println('binary print')
+  end
+  try
+    file.println('text')
+  catch std::io_error
+    println('binary println')
+  end
+  file.close()
+  try
+    file.write([])
+  catch std::io_error
+    println('closed')
+  end
+  appended = std::file::open({path:?}, 'ab')
+  appended.write([3u8])
+  appended.close()
+  created = std::file::open({exclusive:?}, 'xb')
+  created.write([4u8])
+  created.close()
+  try
+    std::file::open({exclusive:?}, 'xb')
+  catch std::io_error
+    println('exclusive')
+  end
+  text = std::file::open({text:?}, 'w')
+  try
+    text.write([5u8])
+  catch std::io_error
+    println('text write')
+  end
+  text.print('ok')
+  text.close()
+  returned = std::file::open({callback:?}, 'wb') <- def $_(opened)
+    opened.write([6u8])
+    opened
+  end
+  println(returned.closed?())
+end
+"#
+        ),
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("binary_output")),
+        b"invalid element\ninvalid typed array\ninvalid array\nbinary print\nbinary println\nclosed\nexclusive\ntext write\ntrue\n"
+    );
+    assert_eq!(fs::read(&path).unwrap(), [0, 255, 128, 255, 127, 1, 254, 3]);
+    assert_eq!(fs::read(&exclusive).unwrap(), [4]);
+    assert_eq!(fs::read(&text).unwrap(), b"ok");
+    assert_eq!(fs::read(&callback).unwrap(), [6]);
+}
+
+#[test]
 fn file_callback_closes_when_it_raises() {
     let dir = TestDir::new();
     let source = dir.path("file_callback_exception.bls");

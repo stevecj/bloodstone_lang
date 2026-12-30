@@ -418,15 +418,33 @@ fn _bloodstone_close_file(
     }
 }
 
-fn _bloodstone_write_file(file: &std::rc::Rc<std::cell::RefCell<BloodstoneFile>>, text: &str) {
+fn _bloodstone_require_file_mode(
+    file: &std::rc::Rc<std::cell::RefCell<BloodstoneFile>>,
+    binary: bool,
+) {
+    let file = file.borrow();
+    if file.file.is_none() {
+        _bloodstone_file_error("write", "file is closed");
+    }
+    if file.binary != binary {
+        _bloodstone_file_error(
+            "write",
+            if binary {
+                "file is not open in binary mode"
+            } else {
+                "file is not open in text mode"
+            },
+        );
+    }
+}
+
+fn _bloodstone_write_file(file: &std::rc::Rc<std::cell::RefCell<BloodstoneFile>>, bytes: &[u8]) {
     use std::io::Write;
 
     let result = {
         let mut file = file.borrow_mut();
         match file.file.as_mut() {
-            Some(file) => file
-                .write_all(text.as_bytes())
-                .map_err(|error| error.to_string()),
+            Some(file) => file.write_all(bytes).map_err(|error| error.to_string()),
             None => Err("file is closed".to_owned()),
         }
     };
@@ -503,23 +521,27 @@ fn _bloodstone_builtin_file_open(
         .map(|callback| _bloodstone_check_type(callback, "callable"));
 
     let mut options = std::fs::OpenOptions::new();
-    match io_mode.as_str() {
-        "w" | "wt" => {
+    let binary = match io_mode.as_str() {
+        "w" | "wt" | "wb" => {
             options.write(true).create(true).truncate(true);
+            io_mode == "wb"
         }
-        "a" | "at" => {
+        "a" | "at" | "ab" => {
             options.append(true).create(true);
+            io_mode == "ab"
         }
-        "x" | "xt" => {
+        "x" | "xt" | "xb" => {
             options.write(true).create_new(true);
+            io_mode == "xb"
         }
-        _ => _bloodstone_file_error("open", format!("unsupported text output mode '{io_mode}'")),
-    }
+        _ => _bloodstone_file_error("open", format!("unsupported output mode '{io_mode}'")),
+    };
     let file = options
         .open(&path)
         .unwrap_or_else(|error| _bloodstone_file_error("open", error));
     let file = BloodstoneValue::File(std::rc::Rc::new(std::cell::RefCell::new(BloodstoneFile {
         file: Some(file),
+        binary,
     })));
     let Some(callback) = callback else {
         return file;
@@ -550,8 +572,9 @@ fn _bloodstone_builtin_file_print(
 ) -> BloodstoneValue {
     let values = _bloodstone_print_arguments("print", "values", arguments);
     let file = _bloodstone_file_receiver(&context.receiver);
+    _bloodstone_require_file_mode(&file, false);
     for value in values {
-        _bloodstone_write_file(&file, &value.text());
+        _bloodstone_write_file(&file, value.text().as_bytes());
     }
     BloodstoneValue::Null
 }
@@ -562,14 +585,68 @@ fn _bloodstone_builtin_file_println(
 ) -> BloodstoneValue {
     let lines = _bloodstone_print_arguments("println", "lines", arguments);
     let file = _bloodstone_file_receiver(&context.receiver);
+    _bloodstone_require_file_mode(&file, false);
     if lines.is_empty() {
-        _bloodstone_write_file(&file, "\n");
+        _bloodstone_write_file(&file, b"\n");
     } else {
         for line in lines {
-            _bloodstone_write_file(&file, &line.text());
-            _bloodstone_write_file(&file, "\n");
+            _bloodstone_write_file(&file, line.text().as_bytes());
+            _bloodstone_write_file(&file, b"\n");
         }
     }
+    BloodstoneValue::Null
+}
+
+fn _bloodstone_builtin_file_write(
+    context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    let parameters = [arguments::Parameter {
+        name: "bytes",
+        keyword_only: false,
+        has_default: false,
+        variadic: false,
+        callback: false,
+    }];
+    let mut bound = arguments::bind(
+        &parameters,
+        arguments.into_iter().map(|value| match value {
+            BloodstoneValue::Keyword(name, value) => (Some(name), *value),
+            value => (None, value),
+        }),
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("bloodstone: write: {error}");
+        std::process::exit(1);
+    });
+    let file = _bloodstone_file_receiver(&context.receiver);
+    _bloodstone_require_file_mode(&file, true);
+    let value = bound.values[0].take().expect("bytes argument is required");
+    let invalid = || -> ! {
+        _bloodstone_raise(_bloodstone_new_exception(
+            "std::type_error",
+            vec![BloodstoneValue::String(
+                "file.write requires an array of i8 or u8 values".into(),
+            )],
+        ))
+    };
+    let bytes = match value {
+        BloodstoneValue::Array(BloodstoneElements::U8(values)) => values,
+        BloodstoneValue::Array(BloodstoneElements::I8(values)) => {
+            values.into_iter().map(|value| value as u8).collect()
+        }
+        BloodstoneValue::Array(BloodstoneElements::Dynamic(values)) => values
+            .into_iter()
+            .map(|value| match value {
+                BloodstoneValue::I8(value) => value as u8,
+                BloodstoneValue::U8(value) => value,
+                _ => invalid(),
+            })
+            .collect(),
+        BloodstoneValue::Array(values) if values.len() == 0 => Vec::new(),
+        _ => invalid(),
+    };
+    _bloodstone_write_file(&file, &bytes);
     BloodstoneValue::Null
 }
 
@@ -1188,6 +1265,7 @@ struct BloodstoneObject {
 
 struct BloodstoneFile {
     file: Option<std::fs::File>,
+    binary: bool,
 }
 
 struct BloodstoneField {

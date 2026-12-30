@@ -1376,6 +1376,7 @@ fn _bloodstone_get_member(receiver: BloodstoneValue, name: &str) -> BloodstoneVa
     let call: Option<fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue> = _bloodstone_timestamp_method(&receiver, name).or_else(|| match (&receiver, name) {
         (BloodstoneValue::File(_), "print") => Some(_bloodstone_builtin_file_print),
         (BloodstoneValue::File(_), "println") => Some(_bloodstone_builtin_file_println),
+        (BloodstoneValue::File(_), "write") => Some(_bloodstone_builtin_file_write),
         (BloodstoneValue::File(_), "close") => Some(_bloodstone_builtin_file_close),
         (BloodstoneValue::File(_), "open?") => Some(_bloodstone_builtin_file_opened),
         (BloodstoneValue::File(_), "closed?") => Some(_bloodstone_builtin_file_closed),
