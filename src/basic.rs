@@ -31,20 +31,32 @@ pub fn compile(source: &str) -> Result<String, Error> {
     if parser.uses_timestamp {
         output.push_str("// bloodstone: requires jiff 1.1.1\n");
     }
+    if parser.uses_graphemes {
+        output.push_str("// bloodstone: requires unicode-segmentation 1.12.0\n");
+    }
     output.push_str("#[allow(dead_code)]\nmod arguments {\n");
     output.push_str(include_str!("arguments.rs"));
     output.push_str("\n}\n");
     output.push_str("mod numeric {\n");
     output.push_str(include_str!("numeric.rs"));
     output.push_str("\n}\n");
-    let runtime = include_str!("runtime.rs").replace(
-        "#[cfg(bloodstone_timestamp)]",
-        if parser.uses_timestamp {
-            ""
-        } else {
-            "#[cfg(any())]"
-        },
-    );
+    let runtime = include_str!("runtime.rs")
+        .replace(
+            "#[cfg(bloodstone_timestamp)]",
+            if parser.uses_timestamp {
+                ""
+            } else {
+                "#[cfg(any())]"
+            },
+        )
+        .replace(
+            "#[cfg(bloodstone_graphemes)]",
+            if parser.uses_graphemes {
+                ""
+            } else {
+                "#[cfg(any())]"
+            },
+        );
     output.push_str(&runtime);
     output.push('\n');
     output.push_str("#[allow(dead_code)]\nfn _bloodstone_named_value(name: &str) -> BloodstoneValue {\n    match name {\n");
@@ -794,6 +806,7 @@ fn is_builtin_type(name: &str) -> bool {
         "any"
             | "null_type"
             | "bool"
+            | "char"
             | "string"
             | "i8"
             | "i16"
@@ -1382,6 +1395,8 @@ fn _bloodstone_get_member(receiver: BloodstoneValue, name: &str) -> BloodstoneVa
         (BloodstoneValue::File(_), "closed?") => Some(_bloodstone_builtin_file_closed),
         (BloodstoneValue::String(_), "concat") => Some(_bloodstone_builtin_concat),
         (BloodstoneValue::String(_), "fmt") => Some(_bloodstone_builtin_fmt),
+        (BloodstoneValue::String(_), "each_char") => Some(_bloodstone_builtin_each_char),
+        (BloodstoneValue::String(_), "each_grapheme") => Some(_bloodstone_builtin_each_grapheme),
         (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "length") => Some(_bloodstone_builtin_length),
         (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "each") => Some(_bloodstone_builtin_each),
         (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "each_with_index") => Some(_bloodstone_builtin_each_with_index),
@@ -1726,6 +1741,8 @@ fn _bloodstone_invoke(receiver: BloodstoneValue, name: &str, arguments: Vec<Bloo
         }
     }
     let iterator: Option<fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue> = match (&receiver, name) {
+        (BloodstoneValue::String(_), "each_char") => Some(_bloodstone_builtin_each_char),
+        (BloodstoneValue::String(_), "each_grapheme") => Some(_bloodstone_builtin_each_grapheme),
         (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "each") => Some(_bloodstone_builtin_each),
         (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "each_with_index") => Some(_bloodstone_builtin_each_with_index),
         (BloodstoneValue::Array(_), "each_index") => Some(_bloodstone_builtin_each_index),
@@ -3335,6 +3352,7 @@ struct Parser<'a> {
     next_variable_id: usize,
     closure_frames: Vec<ClosureFrame>,
     uses_timestamp: bool,
+    uses_graphemes: bool,
 }
 
 fn invalid_member_name(name: &str) -> bool {
@@ -3418,6 +3436,7 @@ impl<'a> Parser<'a> {
             next_variable_id: 0,
             closure_frames: Vec::new(),
             uses_timestamp: false,
+            uses_graphemes: false,
         }
     }
 
@@ -5924,13 +5943,16 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let method = self.identifier()?;
+            if method == "each_grapheme" {
+                self.uses_graphemes = true;
+            }
             self.skip_inline_space()?;
             if self.peek() != Some('(') {
                 let class_receiver =
                     matches!(receiver, Expression::ClassRef(_) | Expression::ClassSelfRef);
                 if receiver.value_type() != ValueType::Dynamic
                     && !(receiver.value_type() == ValueType::String
-                        && matches!(method, "concat" | "fmt"))
+                        && matches!(method, "concat" | "fmt" | "each_char" | "each_grapheme"))
                     && !class_receiver
                 {
                     return Err(self.error("member access requires an instance"));
@@ -6019,7 +6041,7 @@ impl<'a> Parser<'a> {
                         Expression::Concat(Box::new(receiver), arguments)
                     }
                 }
-                (ValueType::String, "fmt") => {
+                (ValueType::String, "fmt" | "each_char" | "each_grapheme") => {
                     Expression::Method(Box::new(receiver), method.to_owned(), arguments)
                 }
                 (ValueType::Dynamic, _) => {

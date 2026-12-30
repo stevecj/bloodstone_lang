@@ -5486,6 +5486,107 @@ end
 }
 
 #[test]
+fn string_character_and_grapheme_iteration() {
+    let dir = TestDir::new();
+    let source = dir.path("string_iterators.bls");
+    fs::write(
+        &source,
+        r#"def show_char(value: char)
+  println('char:'.concat(value))
+end
+def show_grapheme(value: string)
+  println('grapheme:'.concat(value))
+end
+def dynamic_iteration(value)
+  value.each_grapheme() <- show_grapheme
+end
+def main()
+  ''.each_char() <- def $_(value){ println('unexpected') }
+  ''.each_grapheme() <- def $_(value){ println('unexpected') }
+  println('Aé😀'.each_char() <- show_char)
+  text = "é🇺🇸👩‍💻\r\nZ"
+  iterate = text.each_grapheme
+  println(iterate(callable = show_grapheme))
+  dynamic_iteration('á')
+  '😀'.each_char() <- def $_(value: char){ println(value.$.repr()) }
+  'xy'.each_char() <- def $_(value: char){
+    map: map_mut<char, string> = {}
+    map[value] = 'found'
+    println(map[value])
+  }
+  return
+end
+"#,
+    )
+    .unwrap();
+    let generated = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+    assert_success(&generated);
+    assert!(String::from_utf8_lossy(&generated.stdout)
+        .starts_with("// bloodstone: requires unicode-segmentation 1.12.0\n"));
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("string_iterators")),
+        "char:A\nchar:e\nchar:\u{301}\nchar:😀\nAé😀\ngrapheme:é\ngrapheme:🇺🇸\ngrapheme:👩‍💻\ngrapheme:\r\n\ngrapheme:Z\né🇺🇸👩‍💻\r\nZ\ngrapheme:á\n#<char \"😀\">\nfound\nfound\n".as_bytes()
+    );
+}
+
+#[test]
+fn grapheme_iteration_and_timestamps_share_dependencies() {
+    let dir = TestDir::new();
+    let source = dir.path("grapheme_timestamp.bls");
+    fs::write(
+        &source,
+        "def main()\n println(std::time::timestamp.new(0, 0))\n 'á'.each_grapheme() <- println\n return\nend\n",
+    )
+    .unwrap();
+    let generated = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+    assert_success(&generated);
+    assert!(String::from_utf8_lossy(&generated.stdout).starts_with(
+        "// bloodstone: requires jiff 1.1.1\n// bloodstone: requires unicode-segmentation 1.12.0\n"
+    ));
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("grapheme_timestamp")),
+        "1970-01-01T00:00:00Z\ná\n".as_bytes()
+    );
+}
+
+#[test]
+fn string_iterators_validate_arguments_and_types() {
+    let dir = TestDir::new();
+    let source = dir.path("string_iterator_errors.bls");
+    for (call, expected) in [
+        ("'x'.each_char()", "missing argument"),
+        ("'x'.each_grapheme() <- 1", "expected callable"),
+        ("'x'.each_char(println, println)", "too many positional"),
+    ] {
+        fs::write(&source, format!("def main()\n {call}\n return\nend\n")).unwrap();
+        let output = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+        assert!(!output.status.success(), "{call}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{call}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fs::write(
+        &source,
+        "def main()\n 'x'.each_char() <- def $_(value: string){}\n return\nend\n",
+    )
+    .unwrap();
+    let generated = compiler().arg("--emit-rust").arg(&source).output().unwrap();
+    assert_success(&generated);
+    assert!(!String::from_utf8_lossy(&generated.stdout).starts_with("// bloodstone: requires"));
+    assert_success(&compiler().arg(&source).output().unwrap());
+    let output = Command::new(dir.path("string_iterator_errors"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expected string, got char"));
+}
+
+#[test]
 fn iterator_methods_and_callable_callbacks() {
     let dir = TestDir::new();
     let source = dir.path("iterators.bls");

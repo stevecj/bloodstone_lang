@@ -52,6 +52,7 @@ fn primitive_key_type(name: &str) -> bool {
         name,
         "null_type"
             | "bool"
+            | "char"
             | "string"
             | "i8"
             | "i16"
@@ -234,6 +235,7 @@ impl Checker {
             "any"
                 | "null_type"
                 | "bool"
+                | "char"
                 | "string"
                 | "i8"
                 | "i16"
@@ -1115,7 +1117,9 @@ impl Checker {
                 } else {
                     self.expression(receiver, variables, class)?
                 };
-                let iterator = if receiver_type.starts_with("array<") {
+                let iterator = if receiver_type == "string" {
+                    matches!(name.as_str(), "each_char" | "each_grapheme")
+                } else if receiver_type.starts_with("array<") {
                     matches!(name.as_str(), "each" | "each_index" | "each_with_index")
                 } else if map_type(&receiver_type).is_some() {
                     matches!(

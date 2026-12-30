@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const USAGE: &str = "Usage: bloodstone [--emit-rust | -o OUTPUT] SOURCE.bls";
 const JIFF_MARKER: &str = "// bloodstone: requires jiff 1.1.1\n";
+const GRAPHEME_MARKER: &str = "// bloodstone: requires unicode-segmentation 1.12.0\n";
 
 fn main() {
     if let Err(error) = run(env::args_os().skip(1)) {
@@ -70,8 +71,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
     if same_file(&source, &output) {
         return Err("output path must not be the source file".into());
     }
-    if rust.starts_with(JIFF_MARKER) {
-        return compile_with_jiff(&rust, &output);
+    if requires(&rust, JIFF_MARKER) || requires(&rust, GRAPHEME_MARKER) {
+        return compile_with_cargo(&rust, &output);
     }
     let mut child = Command::new("rustc")
         .args(["--edition=2021", "--crate-name", "bloodstone_program", "-o"])
@@ -95,17 +96,25 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
     Ok(())
 }
 
-fn compile_with_jiff(rust: &str, output: &Path) -> Result<(), String> {
+fn compile_with_cargo(rust: &str, output: &Path) -> Result<(), String> {
     let project = TemporaryProject::new()?;
     let manifest = project.0.join("Cargo.toml");
     let source = project.0.join("main.rs");
-    fs::write(
-        &manifest,
+    let mut cargo_manifest = String::from(
         "[package]\nname = \"bloodstone_program\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\
          [[bin]]\nname = \"bloodstone_program\"\npath = \"main.rs\"\n\
-         [dependencies]\njiff = { version = \"=1.1.1\", default-features = false, features = [\"std\"] }\n",
-    )
-    .map_err(|error| format!("cannot write Cargo manifest: {error}"))?;
+         [dependencies]\n",
+    );
+    if requires(rust, JIFF_MARKER) {
+        cargo_manifest.push_str(
+            "jiff = { version = \"=1.1.1\", default-features = false, features = [\"std\"] }\n",
+        );
+    }
+    if requires(rust, GRAPHEME_MARKER) {
+        cargo_manifest.push_str("unicode-segmentation = \"=1.12.0\"\n");
+    }
+    fs::write(&manifest, cargo_manifest)
+        .map_err(|error| format!("cannot write Cargo manifest: {error}"))?;
     fs::write(source, rust).map_err(|error| format!("cannot write Rust source: {error}"))?;
     let target = project.0.join("target");
     let status = Command::new("cargo")
@@ -124,6 +133,12 @@ fn compile_with_jiff(rust: &str, output: &Path) -> Result<(), String> {
     fs::copy(&executable, output)
         .map_err(|error| format!("cannot write {}: {error}", output.display()))?;
     Ok(())
+}
+
+fn requires(rust: &str, marker: &str) -> bool {
+    rust.lines()
+        .take_while(|line| line.starts_with("// bloodstone: requires "))
+        .any(|line| line == marker.trim_end())
 }
 
 struct TemporaryProject(PathBuf);

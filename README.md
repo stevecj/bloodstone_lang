@@ -31,7 +31,8 @@ documentation and discussions.
 Install the Rust toolchain, including `cargo` and `rustc`. `rustc` must be on
 `PATH` when compiling a Bloodstone program. Programs using
 `std::time::timestamp` also require `cargo` and access to Jiff 1.1.1 through
-the Cargo cache or a configured registry.
+the Cargo cache or a configured registry. Programs referencing
+`each_grapheme` similarly require unicode-segmentation 1.12.0.
 
 ## Usage
 
@@ -47,8 +48,10 @@ By default, the executable is written alongside the source file, without the
 of compiling it.
 
 Generated Rust for programs using timestamps depends on Jiff 1.1.1 with the
-`std` feature and default features disabled; build it with Cargo rather than
-invoking `rustc` directly. Other generated programs remain self-contained.
+`std` feature and default features disabled. Programs referencing
+`each_grapheme` depend on unicode-segmentation 1.12.0. Build such programs
+with Cargo rather than invoking `rustc` directly. Other generated programs
+remain self-contained.
 
 ## Language
 
@@ -232,8 +235,8 @@ println(message)
 Types are optional: write `name: type = value` for a variable or member,
 `argument: type` for a parameter, and `-> type` after a function's
 parameters for its return value. Supported types are `any`, `null_type`,
-`bool`, `string`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`,
-`f32`, `f64`, `func`, `callable`, `class`, `type`, `progression`,
+`bool`, `char`, `string`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`,
+`u64`, `f32`, `f64`, `func`, `callable`, `class`, `type`, `progression`,
 `array<type>`, the
 map types described below, `std::time::timestamp`, and programmer-defined
 class and mixin names. Numeric values convert automatically when the
@@ -328,8 +331,8 @@ end
 Maps use `map_fixed<key, value>`, `map_fixed_mut<key, value>`, or
 `map_mut<key, value>`, and are written with `{key => value, ...}`. Both
 types must be specified in the declaration. Keys must have a primitive
-immutable type: `null_type`, `bool`, `string`, or a numeric type. Values
-may use any supported type, including `any`.
+immutable type: `null_type`, `bool`, `char`, `string`, or a numeric type.
+Values may use any supported type, including `any`.
 
 `map_fixed` does not allow entries or values to change. `map_fixed_mut`
 allows replacing values for existing keys, but not adding or removing keys.
@@ -829,6 +832,24 @@ message = 'Count: '.concat(1_000, '!')
 println(message)                  # Count: 1000!
 println((-42).$.str().concat('!')) # -42!
 println('hello'.$.repr())          # "hello"
+```
+
+Strings also provide `each_char` and `each_grapheme`. Each requires a
+callback and returns the original string. `each_char` passes one `char`
+per Unicode scalar value, excluding surrogate code points. A `char`
+converts to a string containing that scalar; its `$.repr()` is a
+diagnostic representation. There is not yet a character literal or
+constructor.
+
+`each_grapheme` passes strings containing extended grapheme clusters,
+using the Unicode 16.0 segmentation rules. A cluster can contain multiple
+scalar values, such as a letter followed by a combining mark or an emoji
+sequence. Empty strings invoke neither callback. These methods do not
+normalize text and do not rule out additional string-processing APIs.
+
+```ruby
+'é'.each_char() <- def $_(value: char){ println(value) }
+'é'.each_grapheme() <- def $_(value: string){ println(value) }
 ```
 
 Strings also provide `fmt`, which returns a new string using a runtime

@@ -3,6 +3,7 @@
 enum BloodstoneValue {
     Null,
     Bool(bool),
+    Char(char),
     String(String),
     I8(i8),
     I16(i16),
@@ -905,6 +906,8 @@ bloodstone_iterator!(_bloodstone_builtin_each_with_index, "each_with_index");
 bloodstone_iterator!(_bloodstone_builtin_each_pair, "each_pair");
 bloodstone_iterator!(_bloodstone_builtin_each_key, "each_key");
 bloodstone_iterator!(_bloodstone_builtin_each_value, "each_value");
+bloodstone_iterator!(_bloodstone_builtin_each_char, "each_char");
+bloodstone_iterator!(_bloodstone_builtin_each_grapheme, "each_grapheme");
 
 struct BloodstoneMapIteration(std::rc::Rc<std::cell::RefCell<BloodstoneMap>>);
 
@@ -940,6 +943,25 @@ fn _bloodstone_iterate(
     let callback =
         _bloodstone_check_type(bound.values[0].take().expect("argument bound"), "callable");
     match &receiver {
+        BloodstoneValue::String(value) => match name {
+            "each_char" => {
+                for character in value.chars() {
+                    _bloodstone_apply(callback.clone(), vec![BloodstoneValue::Char(character)]);
+                }
+            }
+            #[cfg(bloodstone_graphemes)]
+            "each_grapheme" => {
+                for grapheme in
+                    unicode_segmentation::UnicodeSegmentation::graphemes(value.as_str(), true)
+                {
+                    _bloodstone_apply(
+                        callback.clone(),
+                        vec![BloodstoneValue::String(grapheme.to_owned())],
+                    );
+                }
+            }
+            _ => unreachable!(),
+        },
         BloodstoneValue::Array(values) => {
             for index in 0..values.len() {
                 let value = values.get(index).expect("index in bounds");
@@ -1348,6 +1370,7 @@ fn _bloodstone_parameterized_type(name: &str, arguments: Vec<BloodstoneValue>) -
             arguments[0].as_str(),
             "null_type"
                 | "bool"
+                | "char"
                 | "string"
                 | "i8"
                 | "i16"
@@ -1775,6 +1798,7 @@ fn _bloodstone_check_type(value: BloodstoneValue, expected: &str) -> BloodstoneV
         ("any", _)
         | ("null_type", BloodstoneValue::Null)
         | ("bool", BloodstoneValue::Bool(_))
+        | ("char", BloodstoneValue::Char(_))
         | ("string", BloodstoneValue::String(_))
         | ("i8", BloodstoneValue::I8(_))
         | ("i16", BloodstoneValue::I16(_))
@@ -1864,6 +1888,7 @@ fn _bloodstone_key_eq(left: &BloodstoneValue, right: &BloodstoneValue) -> bool {
     match (left, right) {
         (BloodstoneValue::Null, BloodstoneValue::Null) => true,
         (BloodstoneValue::Bool(left), BloodstoneValue::Bool(right)) => left == right,
+        (BloodstoneValue::Char(left), BloodstoneValue::Char(right)) => left == right,
         (BloodstoneValue::String(left), BloodstoneValue::String(right)) => left == right,
         (BloodstoneValue::I8(left), BloodstoneValue::I8(right)) => left == right,
         (BloodstoneValue::I16(left), BloodstoneValue::I16(right)) => left == right,
@@ -2259,6 +2284,7 @@ impl BloodstoneValue {
         match self {
             Self::Null => "null_type",
             Self::Bool(_) => "bool",
+            Self::Char(_) => "char",
             Self::String(_) => "string",
             Self::I8(_) => "i8",
             Self::I16(_) => "i16",
@@ -2290,6 +2316,7 @@ impl BloodstoneValue {
         match self {
             Self::Null => "null",
             Self::Bool(_) => "bool",
+            Self::Char(_) => "char",
             Self::String(_) => "string",
             Self::Array(_) => "array",
             Self::Map(_) => "map",
@@ -2312,6 +2339,7 @@ impl BloodstoneValue {
         match self {
             Self::Null => String::new(),
             Self::Bool(value) => value.to_string(),
+            Self::Char(value) => value.to_string(),
             Self::String(value) => value,
             Self::I8(value) => value.to_string(),
             Self::I16(value) => value.to_string(),
@@ -2368,6 +2396,7 @@ impl BloodstoneValue {
         match self {
             Self::Null => "null".into(),
             Self::Bool(value) => value.to_string(),
+            Self::Char(value) => format!("#<char {}>", bloodstone_quote(&value.to_string())),
             Self::String(value) => bloodstone_quote(&value),
             Self::I8(value) => format!("{value}i8"),
             Self::I16(value) => format!("{value}i16"),
