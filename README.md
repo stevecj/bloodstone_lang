@@ -751,11 +751,19 @@ quotes:
   use them are errors. Escape `#` in double-quoted strings to write a
   literal interpolation marker, for example `"\#{name}"`.
 
-`print` and `println` each print one value to standard output and return
-`null`. `println` appends a newline; `print` does not. When standard output
-is a terminal, output is line-buffered, and `print` also flushes at the end
-of each call. When output is redirected, `print` does not explicitly flush;
-the underlying stream may still flush for other reasons.
+`print(*values)` and `println(*lines)` print to standard output and return
+`null`. `print` writes its values without separators; with no values it
+does nothing. `println` writes each value followed by a newline; with no
+values it writes one newline. A value containing newlines can therefore
+produce multiple display lines.
+
+As with other variadic parameters, an array can be supplied by keyword,
+for example `println(lines = ['first', 'second'])`. An empty keyword array
+has the same effect as no arguments. A positional array is printed as one
+value, not unpacked. When standard output is a terminal, output is
+line-buffered, and `print` explicitly flushes once after each nonempty
+call. When output is redirected, `print` does not explicitly flush; the
+underlying stream may still flush for other reasons.
 
 Strings have a `concat` method that returns a new string without modifying the
 receiver. It accepts any number of string or numeric arguments; values are

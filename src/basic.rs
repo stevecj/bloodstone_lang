@@ -321,7 +321,7 @@ fn accepts_arity(required: usize, variadic: bool, actual: usize) -> bool {
     actual == required || (variadic && actual > required)
 }
 
-fn argument_names(arguments: &[Expression]) -> Vec<Option<String>> {
+pub(crate) fn argument_names(arguments: &[Expression]) -> Vec<Option<String>> {
     arguments
         .iter()
         .filter(|argument| !matches!(argument, Expression::Keyword(name, _) if name == "$context"))
@@ -346,7 +346,7 @@ fn validate_arguments(specs: &[ParameterSpec], names: &[Option<String>]) -> Resu
     arguments::bind(&parameters, names.iter().map(|name| (name.as_deref(), ()))).map(|_| ())
 }
 
-fn check_call(
+pub(crate) fn check_call(
     specs: &[ParameterSpec],
     names: &[Option<String>],
     subject: &str,
@@ -368,6 +368,18 @@ fn check_call(
         }
     }
     validate_arguments(specs, names).map_err(|error| format!("{subject}: {error}"))
+}
+
+pub(crate) fn print_parameter(name: &str) -> ParameterSpec {
+    ParameterSpec {
+        name: if name == "println" { "lines" } else { "values" }.into(),
+        default: None,
+        keyword_only: false,
+        variadic: true,
+        mutable: false,
+        callback: false,
+        id: 0,
+    }
 }
 
 fn emit_argument_setup(output: &mut String, specs: &[ParameterSpec]) {
@@ -6101,31 +6113,30 @@ impl<'a> Parser<'a> {
                             }
                             return Ok(Expression::ImplicitCall(name.to_owned(), arguments));
                         }
-                        if arguments.len() == 2
-                            && !matches!(arguments[0], Expression::Keyword(..))
-                            && matches!(&arguments[1], Expression::Keyword(name, _) if name == "$context")
+                        check_call(
+                            &[print_parameter(name)],
+                            &argument_names(&arguments),
+                            &format!("function '{name}'"),
+                            "",
+                        )
+                        .map_err(|message| Error {
+                            line,
+                            column,
+                            message,
+                        })?;
+                        if arguments.len() == 1 && !matches!(arguments[0], Expression::Keyword(..))
                         {
-                            return Ok(Expression::Invoke(
-                                Box::new(Expression::FunctionValue(name.to_owned())),
-                                arguments,
-                            ));
-                        }
-                        if arguments.len() != 1 || matches!(arguments[0], Expression::Keyword(..)) {
-                            return Err(Error {
-                                line,
-                                column,
-                                message: format!(
-                                    "function '{name}' expects 1 argument, got {}",
-                                    arguments.len()
-                                ),
+                            let value = Box::new(arguments.remove(0));
+                            return Ok(if name == "println" {
+                                Expression::BuiltinPrint(value)
+                            } else {
+                                Expression::BuiltinWrite(value)
                             });
                         }
-                        let value = Box::new(arguments.remove(0));
-                        return Ok(if name == "println" {
-                            Expression::BuiltinPrint(value)
-                        } else {
-                            Expression::BuiltinWrite(value)
-                        });
+                        return Ok(Expression::Invoke(
+                            Box::new(Expression::FunctionValue(name.to_owned())),
+                            arguments,
+                        ));
                     }
                     if self.current_method_kind == Some(MethodKind::Mixin)
                         && self.current_mixin.is_some()
@@ -7067,12 +7078,7 @@ mod tests {
             parsed("# comment\n println(\n 'a' # comment\n ) ; println(\"b\") # end"),
             ["a", "b"]
         );
-        for source in [
-            "println 'x'",
-            "println()",
-            "println('x') println('y')",
-            "println('x', 'y')",
-        ] {
+        for source in ["println 'x'", "println('x') println('y')"] {
             assert!(parse_body(source).is_err(), "{source}");
         }
         let error = compile("def main()\nprintln('x')\nprintln('y'").unwrap_err();

@@ -104,31 +104,112 @@ end
 }
 
 #[test]
+fn print_and_println_accept_variadic_arguments() {
+    let dir = TestDir::new();
+    let source = dir.path("variadic_print.bls");
+    fs::write(
+        &source,
+        r#"
+class Writer
+  def output()
+    print('method', ':')
+    println(lines = ['one', 'two'])
+  end
+end
+class Message
+  def $.str()
+    'object'
+  end
+end
+def evaluated(value)
+  print('eval', value, ';')
+  value
+end
+def main()
+  print()
+  print(values = [])
+  print('a', 2, ':')
+  print(values = ['b', 3])
+  print([1, 2])
+  println()
+  println(lines = [])
+  println('')
+  println('first', 4, 'last')
+  println(lines = ['keyword', 'lines'])
+  result: null_type = print('return', ':')
+  println(result)
+  result2: null_type = println()
+  writer = $b.print
+  writer(values = ['saved', ':'])
+  line = $b.println
+  line('function', 'value')
+  line(lines = [])
+  $b.println(lines = [Message.new(), true])
+  print(evaluated(1), evaluated(2))
+  println()
+  Writer.new().output()
+end
+"#,
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("variadic_print")),
+        b"a2:b3[1i8, 2i8]\n\n\nfirst\n4\nlast\nkeyword\nlines\nreturn:\n\nsaved:function\nvalue\n\nobject\ntrue\neval1;eval2;12\nmethod:one\ntwo\n"
+    );
+}
+
+#[test]
 fn print_rejects_invalid_arguments() {
     let dir = TestDir::new();
     let source = dir.path("invalid_print.bls");
-    for expression in ["print()", "print(1, 2)", "print(value = 1)"] {
+    for (expression, expected) in [
+        ("print(value = [])", "unexpected keyword argument 'value'"),
+        (
+            "println(values = [])",
+            "unexpected keyword argument 'values'",
+        ),
+        (
+            "print(1, values = [])",
+            "multiple values for argument 'values'",
+        ),
+        (
+            "println(1, lines = [])",
+            "multiple values for argument 'lines'",
+        ),
+        ("print(values = 1)", "type mismatch"),
+        ("println(lines = 1)", "type mismatch"),
+    ] {
         fs::write(&source, format!("def main()\n  {expression}\nend\n")).unwrap();
         let output = compiler().arg(&source).output().unwrap();
         assert!(!output.status.success(), "accepted {expression}");
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("function 'print' expects 1 argument"),
-            "{}",
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{expression}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
-
-    fs::write(
-        &source,
-        "def main()\n  write = $b.print\n  write(value = 1)\nend\n",
-    )
-    .unwrap();
-    assert_success(&compiler().arg(&source).output().unwrap());
-    let output = Command::new(dir.path("invalid_print")).output().unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("print does not accept keyword arguments")
-    );
+    for (expression, expected) in [
+        ("write(value = [])", "unexpected keyword argument 'value'"),
+        (
+            "write(1, values = [])",
+            "multiple values for argument 'values'",
+        ),
+        ("write(values = 1)", "expected array, got"),
+    ] {
+        fs::write(
+            &source,
+            format!("def main()\n  write = $b.print\n  {expression}\nend\n"),
+        )
+        .unwrap();
+        assert_success(&compiler().arg(&source).output().unwrap());
+        let output = Command::new(dir.path("invalid_print")).output().unwrap();
+        assert!(!output.status.success(), "{expression}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{expression}: {output:?}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -153,8 +234,8 @@ fn print_flushes_terminal_before_process_exit() {
 
     let dir = TestDir::new();
     for (name, statement) in [
-        ("direct", "print('prompt> ')"),
-        ("function", "writer = $b.print\n  writer('prompt> ')"),
+        ("direct", "print('prompt', '> ')"),
+        ("function", "writer = $b.print\n  writer('prompt', '> ')"),
     ] {
         let source = dir.path(&format!("{name}.bls"));
         fs::write(

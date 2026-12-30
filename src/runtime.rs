@@ -330,22 +330,47 @@ fn _bloodstone_receiver_context(receiver: BloodstoneValue) -> std::rc::Rc<Bloods
     })
 }
 
+fn _bloodstone_print_arguments(
+    name: &str,
+    parameter: &str,
+    arguments: Vec<BloodstoneValue>,
+) -> Vec<BloodstoneValue> {
+    let parameters = [arguments::Parameter {
+        name: parameter,
+        keyword_only: false,
+        has_default: false,
+        variadic: true,
+        callback: false,
+    }];
+    let mut bound = arguments::bind(
+        &parameters,
+        arguments.into_iter().map(|value| match value {
+            BloodstoneValue::Keyword(name, value) => (Some(name), *value),
+            value => (None, value),
+        }),
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("bloodstone: {name}: {error}");
+        std::process::exit(1);
+    });
+    match _bloodstone_variadic_argument(bound.values[0].take(), bound.rest) {
+        BloodstoneValue::Array(values) => values.into_values(),
+        _ => unreachable!(),
+    }
+}
+
 fn _bloodstone_builtin_println(
     _context: std::rc::Rc<BloodstoneContext>,
     arguments: Vec<BloodstoneValue>,
 ) -> BloodstoneValue {
-    if arguments
-        .iter()
-        .any(|value| matches!(value, BloodstoneValue::Keyword(..)))
-    {
-        eprintln!("bloodstone: println does not accept keyword arguments");
-        std::process::exit(1);
+    let arguments = _bloodstone_print_arguments("println", "lines", arguments);
+    if arguments.is_empty() {
+        println!();
+    } else {
+        for value in arguments {
+            println!("{}", value.text());
+        }
     }
-    _bloodstone_arity("println", 1, arguments.len());
-    println!(
-        "{}",
-        arguments.into_iter().next().expect("arity checked").text()
-    );
     BloodstoneValue::Null
 }
 
@@ -355,19 +380,16 @@ fn _bloodstone_builtin_print(
 ) -> BloodstoneValue {
     use std::io::{IsTerminal, Write};
 
-    if arguments
-        .iter()
-        .any(|value| matches!(value, BloodstoneValue::Keyword(..)))
-    {
-        eprintln!("bloodstone: print does not accept keyword arguments");
-        std::process::exit(1);
+    let arguments = _bloodstone_print_arguments("print", "values", arguments);
+    if arguments.is_empty() {
+        return BloodstoneValue::Null;
     }
-    _bloodstone_arity("print", 1, arguments.len());
-    let text = arguments.into_iter().next().expect("arity checked").text();
     let stdout = std::io::stdout();
     let is_terminal = stdout.is_terminal();
     let mut stdout = stdout.lock();
-    write!(stdout, "{text}").expect("failed printing to stdout");
+    for value in arguments {
+        write!(stdout, "{}", value.text()).expect("failed printing to stdout");
+    }
     if is_terminal {
         stdout.flush().expect("failed flushing stdout");
     }

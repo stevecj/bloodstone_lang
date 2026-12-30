@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::arguments;
 use super::basic::{
-    display_method_name, Class, Error, Expression, MethodKind, Mixin, ParameterSpec, Statement,
+    argument_names, check_call, display_method_name, print_parameter, Class, Error, Expression,
+    MethodKind, Mixin, ParameterSpec, Statement,
 };
 use super::numeric;
 
@@ -673,6 +674,28 @@ impl Checker {
                     "func" | "class" | "type" | "callable" | "any"
                 ) {
                     return Err(self.error(format!("{callable} is not callable")));
+                }
+                if let Expression::FunctionValue(name) = function.as_ref() {
+                    if matches!(name.as_str(), "print" | "println") {
+                        let spec = print_parameter(name);
+                        check_call(
+                            std::slice::from_ref(&spec),
+                            &argument_names(arguments),
+                            &format!("function '{name}'"),
+                            "",
+                        )
+                        .map_err(|message| self.error(message))?;
+                        self.arguments(
+                            arguments,
+                            &Signature {
+                                parameters: vec![(spec, "any".into())],
+                                result: "null_type".into(),
+                            },
+                            variables,
+                            class,
+                        )?;
+                        return Ok("null_type".into());
+                    }
                 }
                 for argument in arguments {
                     self.expression(argument, variables, class)?;
