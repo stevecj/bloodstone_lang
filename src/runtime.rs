@@ -17,6 +17,7 @@ enum BloodstoneValue {
     Progression(Box<BloodstoneProgression>),
     #[cfg(bloodstone_timestamp)]
     Timestamp(jiff::Timestamp),
+    File(std::rc::Rc<std::cell::RefCell<BloodstoneFile>>),
     Array(BloodstoneElements),
     Map(std::rc::Rc<std::cell::RefCell<BloodstoneMap>>),
     ClassRef(&'static str),
@@ -394,6 +395,212 @@ fn _bloodstone_builtin_print(
         stdout.flush().expect("failed flushing stdout");
     }
     BloodstoneValue::Null
+}
+
+fn _bloodstone_file_error(operation: &str, error: impl std::fmt::Display) -> ! {
+    let message = format!("std::file::{operation}: {error}");
+    _bloodstone_raise(_bloodstone_new_exception(
+        "error",
+        vec![BloodstoneValue::String(message)],
+    ))
+}
+
+fn _bloodstone_close_file(
+    file: &std::rc::Rc<std::cell::RefCell<BloodstoneFile>>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let file = file.borrow_mut().file.take();
+    if let Some(mut file) = file {
+        file.flush()
+    } else {
+        Ok(())
+    }
+}
+
+fn _bloodstone_write_file(file: &std::rc::Rc<std::cell::RefCell<BloodstoneFile>>, text: &str) {
+    use std::io::Write;
+
+    let result = {
+        let mut file = file.borrow_mut();
+        match file.file.as_mut() {
+            Some(file) => file
+                .write_all(text.as_bytes())
+                .map_err(|error| error.to_string()),
+            None => Err("file is closed".to_owned()),
+        }
+    };
+    if let Err(error) = result {
+        _bloodstone_file_error("write", error);
+    }
+}
+
+fn _bloodstone_file_receiver(
+    receiver: &BloodstoneValue,
+) -> std::rc::Rc<std::cell::RefCell<BloodstoneFile>> {
+    let BloodstoneValue::File(file) = receiver else {
+        unreachable!("file methods are only dispatched for file values")
+    };
+    file.clone()
+}
+
+fn _bloodstone_builtin_file_open(
+    _context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    let parameters = [
+        arguments::Parameter {
+            name: "path",
+            keyword_only: false,
+            has_default: false,
+            variadic: false,
+            callback: false,
+        },
+        arguments::Parameter {
+            name: "io_mode",
+            keyword_only: false,
+            has_default: false,
+            variadic: false,
+            callback: false,
+        },
+        arguments::Parameter {
+            name: "fn",
+            keyword_only: false,
+            has_default: true,
+            variadic: false,
+            callback: true,
+        },
+    ];
+    let mut bound = arguments::bind(
+        &parameters,
+        arguments.into_iter().map(|value| match value {
+            BloodstoneValue::Keyword(name, value) => (Some(name), *value),
+            value => (None, value),
+        }),
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("bloodstone: std::file::open: {error}");
+        std::process::exit(1);
+    });
+    let path = _bloodstone_check_type(
+        bound.values[0].take().expect("path argument is required"),
+        "string",
+    );
+    let BloodstoneValue::String(path) = path else {
+        unreachable!("string type check returns a string")
+    };
+    let io_mode = _bloodstone_check_type(
+        bound.values[1]
+            .take()
+            .expect("io_mode argument is required"),
+        "string",
+    );
+    let BloodstoneValue::String(io_mode) = io_mode else {
+        unreachable!("string type check returns a string")
+    };
+    let callback = bound.values[2]
+        .take()
+        .map(|callback| _bloodstone_check_type(callback, "callable"));
+
+    let mut options = std::fs::OpenOptions::new();
+    match io_mode.as_str() {
+        "w" | "wt" => {
+            options.write(true).create(true).truncate(true);
+        }
+        "a" | "at" => {
+            options.append(true).create(true);
+        }
+        "x" | "xt" => {
+            options.write(true).create_new(true);
+        }
+        _ => _bloodstone_file_error("open", format!("unsupported text output mode '{io_mode}'")),
+    }
+    let file = options
+        .open(&path)
+        .unwrap_or_else(|error| _bloodstone_file_error("open", error));
+    let file = BloodstoneValue::File(std::rc::Rc::new(std::cell::RefCell::new(BloodstoneFile {
+        file: Some(file),
+    })));
+    let Some(callback) = callback else {
+        return file;
+    };
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        _bloodstone_apply(callback, vec![file.clone()])
+    }));
+    let close_result = match &file {
+        BloodstoneValue::File(file) => _bloodstone_close_file(file),
+        _ => unreachable!(),
+    };
+    match outcome {
+        Ok(value) => {
+            close_result.unwrap_or_else(|error| _bloodstone_file_error("close", error));
+            value
+        }
+        Err(payload) => {
+            let _ = close_result;
+            std::panic::resume_unwind(payload)
+        }
+    }
+}
+
+fn _bloodstone_builtin_file_print(
+    context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    let values = _bloodstone_print_arguments("print", "values", arguments);
+    let file = _bloodstone_file_receiver(&context.receiver);
+    for value in values {
+        _bloodstone_write_file(&file, &value.text());
+    }
+    BloodstoneValue::Null
+}
+
+fn _bloodstone_builtin_file_println(
+    context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    let lines = _bloodstone_print_arguments("println", "lines", arguments);
+    let file = _bloodstone_file_receiver(&context.receiver);
+    if lines.is_empty() {
+        _bloodstone_write_file(&file, "\n");
+    } else {
+        for line in lines {
+            _bloodstone_write_file(&file, &line.text());
+            _bloodstone_write_file(&file, "\n");
+        }
+    }
+    BloodstoneValue::Null
+}
+
+fn _bloodstone_builtin_file_close(
+    context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    _bloodstone_arity("close", 0, arguments.len());
+    let file = _bloodstone_file_receiver(&context.receiver);
+    _bloodstone_close_file(&file).unwrap_or_else(|error| _bloodstone_file_error("close", error));
+    BloodstoneValue::Null
+}
+
+fn _bloodstone_builtin_file_opened(
+    context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    _bloodstone_arity("open?", 0, arguments.len());
+    let file = _bloodstone_file_receiver(&context.receiver);
+    let opened = file.borrow().file.is_some();
+    BloodstoneValue::Bool(opened)
+}
+
+fn _bloodstone_builtin_file_closed(
+    context: std::rc::Rc<BloodstoneContext>,
+    arguments: Vec<BloodstoneValue>,
+) -> BloodstoneValue {
+    _bloodstone_arity("closed?", 0, arguments.len());
+    let file = _bloodstone_file_receiver(&context.receiver);
+    let closed = file.borrow().file.is_none();
+    BloodstoneValue::Bool(closed)
 }
 
 macro_rules! bloodstone_builtin_method {
@@ -966,6 +1173,10 @@ impl BloodstoneMap {
 struct BloodstoneObject {
     class: &'static str,
     fields: std::collections::HashMap<&'static str, BloodstoneField>,
+}
+
+struct BloodstoneFile {
+    file: Option<std::fs::File>,
 }
 
 struct BloodstoneField {
@@ -1933,6 +2144,7 @@ impl BloodstoneValue {
             Self::Progression(_) => "progression",
             #[cfg(bloodstone_timestamp)]
             Self::Timestamp(_) => "std::time::timestamp",
+            Self::File(_) => "file",
             Self::Array(_) => "array",
             Self::Map(_) => "map",
             Self::ClassRef(_) => "class",
@@ -1956,6 +2168,7 @@ impl BloodstoneValue {
             Self::F32(_) | Self::F64(_) => "float",
             #[cfg(bloodstone_timestamp)]
             Self::Timestamp(_) => "std::time::timestamp",
+            Self::File(_) => "file",
             Self::ClassRef(_) => "class",
             Self::Type(_) => "type",
             Self::Object(value) => value.borrow().class,
@@ -1984,6 +2197,7 @@ impl BloodstoneValue {
             Self::Progression(value) => value.repr(),
             #[cfg(bloodstone_timestamp)]
             Self::Timestamp(value) => value.to_string(),
+            Self::File(_) => "#<file>".into(),
             Self::Array(values) => format!(
                 "[{}]",
                 values
@@ -2043,6 +2257,7 @@ impl BloodstoneValue {
                 value.as_second(),
                 value.subsec_nanosecond()
             ),
+            Self::File(_) => "#<file>".into(),
             Self::Array(values) => format!(
                 "[{}]",
                 values

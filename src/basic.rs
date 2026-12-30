@@ -382,6 +382,38 @@ pub(crate) fn print_parameter(name: &str) -> ParameterSpec {
     }
 }
 
+pub(crate) fn file_open_parameters() -> Vec<ParameterSpec> {
+    vec![
+        ParameterSpec {
+            name: "path".into(),
+            default: None,
+            keyword_only: false,
+            variadic: false,
+            mutable: false,
+            callback: false,
+            id: 0,
+        },
+        ParameterSpec {
+            name: "io_mode".into(),
+            default: None,
+            keyword_only: false,
+            variadic: false,
+            mutable: false,
+            callback: false,
+            id: 1,
+        },
+        ParameterSpec {
+            name: "fn".into(),
+            default: Some(Expression::Null),
+            keyword_only: false,
+            variadic: false,
+            mutable: false,
+            callback: true,
+            id: 2,
+        },
+    ]
+}
+
 fn emit_argument_setup(output: &mut String, specs: &[ParameterSpec]) {
     if specs
         .iter()
@@ -1266,6 +1298,11 @@ fn _bloodstone_get_member(receiver: BloodstoneValue, name: &str) -> BloodstoneVa
         }
     }
     let call: Option<fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue> = _bloodstone_timestamp_method(&receiver, name).or_else(|| match (&receiver, name) {
+        (BloodstoneValue::File(_), "print") => Some(_bloodstone_builtin_file_print),
+        (BloodstoneValue::File(_), "println") => Some(_bloodstone_builtin_file_println),
+        (BloodstoneValue::File(_), "close") => Some(_bloodstone_builtin_file_close),
+        (BloodstoneValue::File(_), "open?") => Some(_bloodstone_builtin_file_opened),
+        (BloodstoneValue::File(_), "closed?") => Some(_bloodstone_builtin_file_closed),
         (BloodstoneValue::String(_), "concat") => Some(_bloodstone_builtin_concat),
         (BloodstoneValue::String(_), "fmt") => Some(_bloodstone_builtin_fmt),
         (BloodstoneValue::Array(_) | BloodstoneValue::Map(_), "length") => Some(_bloodstone_builtin_length),
@@ -1447,7 +1484,7 @@ fn emit_dispatch(
         }
     }
     output.push_str("        _ => false,\n    }\n}\n");
-    output.push_str("#[allow(dead_code)]\nfn _bloodstone_function_value(name: &str) -> BloodstoneValue {\n    let call: fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue = match name {\n        \"println\" => _bloodstone_builtin_println,\n        \"print\" => _bloodstone_builtin_print,\n");
+    output.push_str("#[allow(dead_code)]\nfn _bloodstone_function_value(name: &str) -> BloodstoneValue {\n    let call: fn(std::rc::Rc<BloodstoneContext>, Vec<BloodstoneValue>) -> BloodstoneValue = match name {\n        \"println\" => _bloodstone_builtin_println,\n        \"print\" => _bloodstone_builtin_print,\n        \"std::file::open\" => _bloodstone_builtin_file_open,\n");
     for statement in statements {
         if let Statement::Function { name, .. } = statement {
             output.push_str(&format!(
@@ -4456,7 +4493,9 @@ impl<'a> Parser<'a> {
             let position = (self.offset, self.line, self.column);
             let name = self.identifier()?;
             self.skip_space()?;
-            if matches!(self.peek(), Some('=' | ':')) {
+            if self.peek() == Some('=')
+                || (self.peek() == Some(':') && !self.source[self.offset..].starts_with("::"))
+            {
                 if matches!(
                     name,
                     "null"
@@ -5453,13 +5492,7 @@ impl<'a> Parser<'a> {
     }
 
     fn standard_type_name(&mut self) -> Result<String, Error> {
-        let mut parts = vec![self.identifier()?.to_owned()];
-        while self.source[self.offset..].starts_with("::") {
-            self.advance();
-            self.advance();
-            parts.push(self.identifier()?.to_owned());
-        }
-        let name = parts.join("::");
+        let name = self.standard_name()?;
         if !matches!(
             name.as_str(),
             "std::time::timestamp" | "std::base_exception" | "std::exception"
@@ -5470,6 +5503,16 @@ impl<'a> Parser<'a> {
             self.uses_timestamp = true;
         }
         Ok(name)
+    }
+
+    fn standard_name(&mut self) -> Result<String, Error> {
+        let mut parts = vec![self.identifier()?.to_owned()];
+        while self.source[self.offset..].starts_with("::") {
+            self.advance();
+            self.advance();
+            parts.push(self.identifier()?.to_owned());
+        }
+        Ok(parts.join("::"))
     }
 
     fn identifier(&mut self) -> Result<&'a str, Error> {
@@ -5892,7 +5935,16 @@ impl<'a> Parser<'a> {
     fn primary(&mut self) -> Result<Expression, Error> {
         match self.peek() {
             Some('s') if self.source[self.offset..].starts_with("std::") => {
-                Ok(Expression::TypeValue(self.standard_type_name()?))
+                let name = self.standard_name()?;
+                match name.as_str() {
+                    "std::file::open" => Ok(Expression::FunctionValue(name)),
+                    "std::time::timestamp" => {
+                        self.uses_timestamp = true;
+                        Ok(Expression::TypeValue(name))
+                    }
+                    "std::base_exception" | "std::exception" => Ok(Expression::TypeValue(name)),
+                    _ => Err(self.error(format!("unknown standard type '{name}'"))),
+                }
             }
             Some('$') if self.source[self.offset..].starts_with("$b") => {
                 let name = self.builtin_name()?;

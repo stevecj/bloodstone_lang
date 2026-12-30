@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::arguments;
 use super::basic::{
-    argument_names, check_call, display_method_name, print_parameter, Class, Error, Expression,
-    MethodKind, Mixin, ParameterSpec, Statement,
+    argument_names, check_call, display_method_name, file_open_parameters, print_parameter, Class,
+    Error, Expression, MethodKind, Mixin, ParameterSpec, Statement,
 };
 use super::numeric;
 
@@ -676,6 +676,32 @@ impl Checker {
                     return Err(self.error(format!("{callable} is not callable")));
                 }
                 if let Expression::FunctionValue(name) = function.as_ref() {
+                    if name == "std::file::open" {
+                        let parameters = file_open_parameters();
+                        check_call(
+                            &parameters,
+                            &argument_names(arguments),
+                            "function 'std::file::open'",
+                            "",
+                        )
+                        .map_err(|message| self.error(message))?;
+                        let signature = Signature {
+                            parameters: parameters
+                                .into_iter()
+                                .map(|parameter| {
+                                    let ty = if parameter.callback {
+                                        "callable"
+                                    } else {
+                                        "string"
+                                    };
+                                    (parameter, ty.into())
+                                })
+                                .collect(),
+                            result: "any".into(),
+                        };
+                        self.arguments(arguments, &signature, variables, class)?;
+                        return Ok("any".into());
+                    }
                     if matches!(name.as_str(), "print" | "println") {
                         let spec = print_parameter(name);
                         check_call(

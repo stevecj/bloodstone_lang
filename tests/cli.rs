@@ -160,6 +160,122 @@ end
 }
 
 #[test]
+fn file_output_modes_methods_and_callback_lifetime() {
+    let dir = TestDir::new();
+    let source = dir.path("file_output.bls");
+    let write_path = dir.path("write.txt");
+    let append_path = dir.path("append.txt");
+    let exclusive_path = dir.path("exclusive.txt");
+    let unsupported_path = dir.path("unsupported.txt");
+    let callback_path = dir.path("callback.txt");
+    fs::write(&write_path, "old contents").unwrap();
+    fs::write(&append_path, "prefix").unwrap();
+    fs::write(
+        &source,
+        format!(
+            r#"
+def main()
+  file = std::file::open({write_path:?}, 'wt')
+  file.print('new', 2)
+  file.println()
+  file.println('one', 'two')
+  println(file.open?())
+  file.close()
+  file.close()
+  println(file.closed?())
+  try
+    file.print('closed')
+  catch error as problem
+    println(problem.message)
+  end
+
+  var appended = std::file::open({append_path:?}, 'a')
+  appended.print(' ')
+  appended.close()
+  appended = std::file::open({append_path:?}, 'at')
+  appended.print('suffix')
+  appended.close()
+
+  exclusive = std::file::open({exclusive_path:?}, 'xt')
+  exclusive.println('created')
+  exclusive.close()
+  var exclusive_failed = false
+  try
+    std::file::open({exclusive_path:?}, 'x')
+  catch error
+    exclusive_failed = true
+  end
+  println(exclusive_failed)
+
+  var unsupported_mode_failed = false
+  try
+    std::file::open({unsupported_path:?}, 'w+')
+  catch error
+    unsupported_mode_failed = true
+  end
+  println(unsupported_mode_failed)
+
+  returned = std::file::open({callback_path:?}, 'w') <- def $_(opened)
+    opened.println('callback')
+    opened
+  end
+  println(returned.closed?())
+end
+"#
+        ),
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("file_output")),
+        b"true\ntrue\nstd::file::write: file is closed\ntrue\ntrue\ntrue\n"
+    );
+    assert_eq!(fs::read(&write_path).unwrap(), b"new2\none\ntwo\n");
+    assert_eq!(fs::read(&append_path).unwrap(), b"prefix suffix");
+    assert_eq!(fs::read(&exclusive_path).unwrap(), b"created\n");
+    assert_eq!(fs::read(&callback_path).unwrap(), b"callback\n");
+    assert!(!unsupported_path.exists());
+}
+
+#[test]
+fn file_callback_closes_when_it_raises() {
+    let dir = TestDir::new();
+    let source = dir.path("file_callback_exception.bls");
+    let output = dir.path("callback_exception.txt");
+    fs::write(
+        &source,
+        format!(
+            r#"
+def main()
+  var escaped: any = null
+  try
+    std::file::open({output:?}, 'w') <- def $_(file)
+      escaped = file
+      file.print('before exception')
+      raise error.new('callback failed')
+    end
+  catch error
+  end
+  println(escaped.closed?())
+  try
+    escaped.println('after exception')
+  catch error as problem
+    println(problem.message)
+  end
+end
+"#
+        ),
+    )
+    .unwrap();
+    assert_success(&compiler().arg(&source).output().unwrap());
+    assert_eq!(
+        run_program(&dir.path("file_callback_exception")),
+        b"true\nstd::file::write: file is closed\n"
+    );
+    assert_eq!(fs::read(&output).unwrap(), b"before exception");
+}
+
+#[test]
 fn print_rejects_invalid_arguments() {
     let dir = TestDir::new();
     let source = dir.path("invalid_print.bls");

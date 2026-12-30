@@ -605,8 +605,8 @@ def main()
 end
 ```
 
-Runtime failures reported by the compiler's existing checks are not yet
-catchable; `raise` is currently the source of Bloodstone exceptions.
+Most runtime failures reported by existing checks are not yet catchable.
+File I/O failures are raised as `error` exceptions.
 
 Classes use `class` and `end`. Assignments in the class body declare
 immutable per-instance members and defaults. Prefix declarations with `var`
@@ -764,6 +764,20 @@ value, not unpacked. When standard output is a terminal, output is
 line-buffered, and `print` explicitly flushes once after each nonempty
 call. When output is redirected, `print` does not explicitly flush; the
 underlying stream may still flush for other reasons.
+
+`std::file::open(path, io_mode)` opens a text file for writing. The modes
+`w`, `a`, and `x` are supported, with an optional `t`: `w` creates or
+truncates, `a` creates or appends, and `x` creates only when the path does
+not already exist. Other modes, including `+` modes, are not supported yet.
+Text is written as UTF-8 without a byte-order mark.
+
+The returned file object provides `print` and `println` methods with the
+same argument behavior as the standard-output functions, along with
+`close()`, `open?()`, and `closed?()`. Closing is idempotent; writing to a
+closed file raises an `error`. An optional callback can be supplied with
+`<-`; the file is closed when the callback finishes, and `open` returns the
+callback's value. Without a callback, `open` returns the open file object,
+which callers should close explicitly.
 
 Strings have a `concat` method that returns a new string without modifying the
 receiver. It accepts any number of string or numeric arguments; values are
